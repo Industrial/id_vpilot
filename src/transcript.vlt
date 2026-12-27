@@ -13,6 +13,9 @@
 --                                      `gh pr create`)
 --   the end of a turn (turn_duration),
 --   or the next prompt                 Used: the turn's tokens, each model call once
+--   a permission-mode line, or a
+--   prompt line's permissionMode       ModeSet, when the mode changes
+--   an assistant line's model, effort ModelSet, when either changes
 --
 -- Any other line (attachments, snapshots, api-request lines, a subagent's
 -- sidechain) says nothing. Fixture: `src/fixtures/transcripts/read-bash.jsonl`,
@@ -35,6 +38,10 @@ pub data Tally
   pub used    (BTreeMap String (u64, u64, u64, u64, u64))
   pub tools   (HashMap String (String, String))
   pub last_ms u64
+  -- The permission mode, model and effort last said (each said again only
+  -- when it changes).
+  pub mode    String
+  pub shown   (String, String)
 
 str_at : &Value -> &str -> String
 str_at v key = (((v.get key).and_then (\x -> x.as_str ())).unwrap_or "").to_string ()
@@ -277,10 +284,15 @@ assistant_line tally v content at since =
     ()
   | _ = ()
   model = str_at (&m) "model"
-  | !model.is_empty () = t.model := model
+  | !model.is_empty () = t.model := model.clone ()
   | _                  = ()
+  effort = (([str_at v "effort", str_at v "perTurnEffort"].into_iter ()).find (\e -> !e.is_empty ())).unwrap_or_default ()
   parts = ((content.as_array ()).cloned ()).unwrap_or_default ()
   mut out = Vec::new ()
+  | !model.is_empty () && !model.starts_with '<' && t.shown != (model.clone (), effort.clone ()) =
+    t.shown := (model.clone (), effort.clone ())
+    out.push ((at, Fact::ModelSet model effort))
+  | _ = ()
   mut it = parts.iter ()
   loop
     Some p = it.next () else break
@@ -294,6 +306,20 @@ stepped tally v =
   at = (((v.get "timestamp").and_then (\x -> x.as_str ())).and_then (\s -> at_of s)).unwrap_or 0
   since = (at.saturating_sub t.last_ms) * ((at > 0 && t.last_ms > 0) as u64)
   t.last_ms := at.max t.last_ms
+  -- The mode: a permission-mode line, or a prompt line's permissionMode.
+  mode = str_at v "permissionMode"
+  mut first = Vec::new ()
+  | !mode.is_empty () && mode != t.mode && !flag_at v "isSidechain" =
+    t.mode := mode.clone ()
+    first.push ((at, Fact::ModeSet mode))
+  | _ = ()
+  (next, out) = said_by t v kind at since
+  first.extend out
+  (next, first)
+
+said_by : Tally -> &Value -> String -> u64 -> u64 -> (Tally, Vec (u64, Fact))
+said_by tally v kind at since =
+  mut t = tally
   meta = flag_at v "isMeta" || flag_at v "isSidechain"
   content = (((v.get "message").and_then (\m -> m.get "content")).cloned ()).unwrap_or Value::Null
   | kind == "user" && !meta      = user_line t v (&content) at
@@ -337,16 +363,18 @@ facts_in lines =
 test "a real session: the prompt, a Read and a Bash call with their output, the reply, the turn's tokens"
   (_, said) = facts_of (Tally::default ()) (&fixture_lines "transcripts/read-bash.jsonl")
   facts = (said.iter ().map (\p -> p.1.clone ())).collect () : Vec Fact
-  assert_eq! \-> facts[0] \-> Fact::Said ("user".to_string ()) ("Use the Read tool to read notes.txt, then use the Bash tool to run: wc -l notes.txt. Then reply with just the number.".to_string ())
-  assert_eq! \-> facts[1] \-> Fact::ToolUsed ("toolu_019VTjjFmE19TxcBuY2D8K4h".to_string ()) ("Read".to_string ()) (serde_json::json!({"file_path": "/home/user/work/notes.txt"}).to_string ())
-  assert_eq! \-> facts[2] \-> Fact::ToolOutput ("toolu_019VTjjFmE19TxcBuY2D8K4h".to_string ()) ("ok".to_string ()) ("1\talpha\n2\tbeta\n3\tgamma\n4\t".to_string ()) None
-  assert! \-> matches!(&facts[3], Fact::ToolUsed(_, t, i) if t == "Bash" && i.contains("wc -l notes.txt"))
-  assert_eq! \-> facts[4] \-> Fact::ToolOutput ("toolu_01TYJNGyTWPPY8Hqnas5pKC2".to_string ()) ("ok".to_string ()) ("3 notes.txt".to_string ()) (Some 0)
-  assert_eq! \-> facts[5] \-> Fact::Said ("assistant".to_string ()) ("3".to_string ())
+  assert_eq! \-> facts[0] \-> Fact::ModeSet ("default".to_string ())
+  assert_eq! \-> facts[1] \-> Fact::Said ("user".to_string ()) ("Use the Read tool to read notes.txt, then use the Bash tool to run: wc -l notes.txt. Then reply with just the number.".to_string ())
+  assert_eq! \-> facts[2] \-> Fact::ModelSet ("claude-haiku-5-5".to_string ()) ("medium".to_string ())
+  assert_eq! \-> facts[3] \-> Fact::ToolUsed ("toolu_019VTjjFmE19TxcBuY2D8K4h".to_string ()) ("Read".to_string ()) (serde_json::json!({"file_path": "/home/user/work/notes.txt"}).to_string ())
+  assert_eq! \-> facts[4] \-> Fact::ToolOutput ("toolu_019VTjjFmE19TxcBuY2D8K4h".to_string ()) ("ok".to_string ()) ("1\talpha\n2\tbeta\n3\tgamma\n4\t".to_string ()) None
+  assert! \-> matches!(&facts[5], Fact::ToolUsed(_, t, i) if t == "Bash" && i.contains("wc -l notes.txt"))
+  assert_eq! \-> facts[6] \-> Fact::ToolOutput ("toolu_01TYJNGyTWPPY8Hqnas5pKC2".to_string ()) ("ok".to_string ()) ("3 notes.txt".to_string ()) (Some 0)
+  assert_eq! \-> facts[7] \-> Fact::Said ("assistant".to_string ()) ("3".to_string ())
   -- Two model calls; the first one's usage is on two lines and counted once.
-  assert_eq! \-> facts[6] \-> Fact::Used ("claude-haiku-5-5".to_string ()) 4 198 63056 19500 (Some 4630)
-  assert_eq! \-> facts.len () \-> 7
-  assert_eq! \-> said[0].0 \-> 1798379215396
+  assert_eq! \-> facts[8] \-> Fact::Used ("claude-haiku-5-5".to_string ()) 4 198 63056 19500 (Some 4630)
+  assert_eq! \-> facts.len () \-> 9
+  assert_eq! \-> said[1].0 \-> 1798379215396
 
 test "times are the line's own"
   assert_eq! \-> at_of "1970-01-01T00:00:01.5Z" \-> Some 1500
@@ -380,3 +408,15 @@ test "a TodoWrite call, a subagent, a failed Bash call and a commit"
   assert! \-> facts.contains (&Fact::ToolOutput ("c".to_string ()) ("error".to_string ()) ("Exit code 1".to_string ()) (Some 1))
   assert! \-> facts.contains (&Fact::Committed ("abc1234".to_string ()) ("x".to_string ()))
   assert! \-> facts.contains (&Fact::Used ("claude-opus-5-5".to_string ()) 10 20 0 0 (Some 440))
+
+test "the permission mode and the model, each when it changes"
+  lines = [
+    serde_json::json!({"type": "permission-mode", "permissionMode": "default"}).to_string (),
+    serde_json::json!({"type": "permission-mode", "permissionMode": "default"}).to_string (),
+    serde_json::json!({"type": "assistant", "effort": "high", "message": {"model": "claude-opus-5-5", "content": []}}).to_string (),
+    serde_json::json!({"type": "assistant", "effort": "high", "message": {"model": "claude-opus-5-5", "content": []}}).to_string (),
+    serde_json::json!({"type": "assistant", "message": {"model": "<synthetic>", "content": []}}).to_string (),
+    serde_json::json!({"type": "user", "permissionMode": "plan", "message": {"content": "go on"}}).to_string (),
+    serde_json::json!({"type": "assistant", "effort": "low", "message": {"model": "claude-opus-5-5", "content": []}}).to_string (),
+  ].to_vec ()
+  assert_eq! \-> facts_in lines \-> [Fact::ModeSet ("default".to_string ()), Fact::ModelSet ("claude-opus-5-5".to_string ()) ("high".to_string ()), Fact::ModeSet ("plan".to_string ()), Fact::Said ("user".to_string ()) ("go on".to_string ()), Fact::ModelSet ("claude-opus-5-5".to_string ()) ("low".to_string ())].to_vec ()

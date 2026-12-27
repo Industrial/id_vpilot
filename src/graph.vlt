@@ -9,6 +9,7 @@
 --   Repository         path (a directory or a clone URL), part_of Host
 --   Branch             name, part_of Repository
 --   Session            id (vpilot's session id), dir, backend, ended (the reason)
+--                      permission_mode, model, effort (from the transcript; one open each)
 --                      runs_on Host     (open while the session lives; `via`: the backend)
 --                      runs_in Slot     (a VM session; open while it lives)
 --                      on_branch Branch
@@ -18,7 +19,8 @@
 --   ToolCall           part_of Turn (or Session), tool, tool_use_id,
 --                      input | input_ref, output | output_ref, status, exit (Bash)
 --                      read File, edited File, ran Command, fetched URL, spawned Subagent
---   PermissionRequest  part_of Turn (or Session), session Session, tool, what, allowed
+--   PermissionRequest  part_of Turn (or Session), session Session, tool, what, allowed,
+--                      always (the always-allow option), reason (a no's reason)
 --
 -- From the transcript (`src/transcript.vlt`):
 --
@@ -47,6 +49,7 @@
 -- `branch:PATH#NAME`, `s:ID` (a session), `s:ID/turn`, `s:ID/turn/tool:T`,
 -- `s:ID/turn/perm` (or `s:ID/perm` outside a turn), and the open edges
 -- `s:ID/runs_on`, `s:ID/runs_in`, `s:ID/working_on`, `s:ID/waits_for`.
+-- `s:ID/mode`, `s:ID/model`, `s:ID/effort` the session's open values.
 -- `s:ID/tool:T` is a tool call (the hooks and the transcript both name it),
 -- `s:ID/last` the last turn the hooks started, `s:ID/tt` the turn the
 -- transcript is in (set by each prompt line), `s:ID/item` a statement's
@@ -139,7 +142,11 @@ predicates = [
   spec "items" "Todo" "str" true,
   spec "done" "Todo" "int" true,
   spec "total" "Todo" "int" true,
-  spec "model" "Usage" "str" true,
+  spec "model" "" "str" true,
+  spec "effort" "Session" "str" true,
+  spec "permission_mode" "Session" "str" true,
+  spec "always" "PermissionRequest" "bool" true,
+  spec "reason" "PermissionRequest" "str" true,
   spec "input_tokens" "Usage" "int" true,
   spec "output_tokens" "Usage" "int" true,
   spec "cache_read_tokens" "Usage" "int" true,
@@ -204,7 +211,7 @@ plan_of known host s =
   | f is Fact::TurnStarted prompt            = turn_started known (&me) prompt
   | f is Fact::ToolCall tool id              = tool_called known (&me) tool id
   | f is Fact::PermissionRequested tool what = asked known (&me) tool what
-  | f is Fact::PermissionAnswered allow      = answered known (&me) (*allow)
+  | f is Fact::PermissionAnswered allow always reason = answered known (&me) (*allow) (*always) reason
   | f is Fact::TurnEnded reply               = turn_over known (&me) "ended" "reply" reply
   | f is Fact::TurnFailed message            = turn_over known (&me) "failed" "error" message
   | f is Fact::SessionEnded reason           = ended known (&me) reason
@@ -221,6 +228,8 @@ plan_of known host s =
   | f is Fact::Opened url n                  = opened known (&me) url (*n)
   | f is Fact::Queued n said                 = queued (&me) (*n) said
   | f is Fact::Dequeued n                    = dequeued known (&me) (*n)
+  | f is Fact::ModeSet mode                   = replaced known (&"{me}/mode") (&me) "permission_mode" (text mode)
+  | f is Fact::ModelSet model effort          = [replaced known (&"{me}/model") (&me) "model" (text model), replaced known (&"{me}/effort") (&me) "effort" (text effort)].concat ()
   | _                                        = Vec::new ()
 
 started : &BTreeSet String -> &str -> &str -> &str -> &str -> &str -> Vec Op
@@ -336,11 +345,15 @@ pending known me =
   | known.contains (&bare)    = Some bare
   | _                         = None
 
-answered : &BTreeSet String -> &str -> bool -> Vec Op
-answered known me allow =
+answered : &BTreeSet String -> &str -> bool -> bool -> &str -> Vec Op
+answered known me allow always reason =
   waits = "{me}/waits_for"
   | pending known me is Some key =
     mut ops = [say (&key) "allowed" (Obj::Flag allow)].to_vec ()
+    | always = ops.push (say (&key) "always" (Obj::Flag true))
+    | _      = ()
+    | !reason.is_empty () = ops.push (say (&key) "reason" (text reason))
+    | _                   = ()
     | known.contains (&waits) =
       ops.push (say (&waits) "answered" (Obj::Flag allow))
       ops.extend (closed known (&waits))
@@ -654,7 +667,7 @@ test "a turn, a tool call and a permission prompt: the open edges close when the
     at 2 (Fact::TurnStarted ("hi".to_string ())),
     at 3 (Fact::ToolCall ("Bash".to_string ()) ("t1".to_string ())),
     at 4 (Fact::PermissionRequested ("Bash".to_string ()) ("touch a".to_string ())),
-    at 5 (Fact::PermissionAnswered true),
+    at 5 (Fact::PermissionAnswered true false (String::new ())),
     at 6 (Fact::TurnEnded ("OK".to_string ())),
     at 7 (Fact::SessionEnded ("prompt_input_exit".to_string ())),
   ].to_vec ()
@@ -752,3 +765,23 @@ test "a todo list replaces the last one; a queued prompt is pending until it is 
   assert! \-> plans[3].contains (&named "s:v1/queued:1/edge" "s:v1" "queued" (to "s:v1/queued:1"))
   assert! \-> plans[4].contains (&Op::End ("s:v1/queued:1/edge".to_string ()))
   assert! \-> !known.contains "s:v1/queued:1"
+
+test "the session's mode, model and effort: one open value each; an answer's always and reason"
+  facts = [
+    at 1 (Fact::SessionStarted ("/w".to_string ()) ("host".to_string ()) None None None),
+    at 2 (Fact::ModeSet ("default".to_string ())),
+    at 3 (Fact::ModelSet ("claude-haiku-5-5".to_string ()) ("medium".to_string ())),
+    at 4 (Fact::ModeSet ("plan".to_string ())),
+    at 5 (Fact::PermissionRequested ("Bash".to_string ()) ("touch a".to_string ())),
+    at 6 (Fact::PermissionAnswered false false ("use b".to_string ())),
+    at 7 (Fact::PermissionRequested ("Bash".to_string ()) ("touch b".to_string ())),
+    at 8 (Fact::PermissionAnswered true true (String::new ())),
+  ].to_vec ()
+  (plans, _) = replay facts
+  assert_eq! \-> plans[1] \-> [named "s:v1/mode" "s:v1" "permission_mode" (text "default")].to_vec ()
+  assert! \-> plans[2].contains (&named "s:v1/model" "s:v1" "model" (text "claude-haiku-5-5"))
+  assert! \-> plans[2].contains (&named "s:v1/effort" "s:v1" "effort" (text "medium"))
+  assert_eq! \-> plans[3] \-> [Op::End ("s:v1/mode".to_string ()), Op::Forget ("s:v1/mode".to_string ()), named "s:v1/mode" "s:v1" "permission_mode" (text "plan")].to_vec ()
+  assert! \-> plans[5].contains (&say "s:v1/perm" "allowed" (Obj::Flag false))
+  assert! \-> plans[5].contains (&say "s:v1/perm" "reason" (text "use b"))
+  assert! \-> plans[7].contains (&say "s:v1/perm" "always" (Obj::Flag true))

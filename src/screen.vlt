@@ -108,6 +108,60 @@ permission_keys allow =
   | allow = ENTER.to_string ()
   | _     = ESC.to_string ()
 
+pub const TAB : &str = "\t"
+
+-- How the operator answers a permission prompt: yes; yes, and the prompt's
+-- "always allow" / "don't ask again" option; no (Esc: the turn ends); no,
+-- with a reason for Claude (the turn goes on with it).
+@derive Debug Clone PartialEq Eq
+pub data Choice
+  = Allow
+  | Always
+  | Deny
+  | Because String
+
+-- A permission prompt's options as drawn (`❯ 1. Yes`, `  2. Yes, and …`):
+-- each one's label (its first line), and which has the cursor.
+pub permission_options : &str -> (Vec String, usize)
+permission_options text =
+  lines = (text.lines ().skip_while (\l -> !l.contains "Do you want to proceed?")).collect () : Vec &str
+  rows = (lines.iter ().filter_map (\l -> option_of l)).collect () : Vec (bool, String)
+  at = ((rows.iter ()).position (\r -> r.0)).unwrap_or 0
+  ((rows.into_iter ().map (\r -> r.1)).collect (), at)
+
+option_of : &str -> Option (bool, String)
+option_of line =
+  t = line.trim_start ()
+  cursor = t.starts_with "❯"
+  rest = (t.trim_start_matches "❯").trim_start ()
+  (n, label) = (rest.split_once ". ")?
+  | !n.is_empty () && n.chars ().all (\c -> c.is_ascii_digit ()) = Some ((cursor, label.trim_end ().to_string ()))
+  | _                                                           = None
+
+-- The keys from the cursor to option `to`.
+moves : usize -> usize -> Vec String
+moves from to =
+  | to >= from = (std::iter::repeat_n (DOWN.to_string ()) (to - from)).collect ()
+  | _          = (std::iter::repeat_n (UP.to_string ()) (from - to)).collect ()
+
+-- The keys that make `choice` on the permission prompt `text` shows, one
+-- write each: Enter on "Yes" (where the prompt opens), Esc, the cursor moved
+-- to the "always" option and Enter, or to "No" and Tab (amend), the reason,
+-- Enter. An error when the prompt has no such option.
+pub choice_keys : &str -> &Choice -> Result (Vec String) String
+choice_keys text choice =
+  (labels, at) = permission_options text
+  always = (labels.iter ()).position (\l -> l.starts_with "Yes, and" && (l.contains "always" || l.contains "don't ask again"))
+  no = (labels.iter ()).position (\l -> l.starts_with "No")
+  | choice is Choice::Allow = Ok $ [ENTER.to_string ()].to_vec ()
+  | choice is Choice::Deny  = Ok $ [ESC.to_string ()].to_vec ()
+  | choice is Choice::Always && always is Some i = Ok $ [moves at i, [ENTER.to_string ()].to_vec ()].concat ()
+  | choice is Choice::Always = Err $ "the prompt has no always-allow option".to_string ()
+  | choice is Choice::Because why && no is Some i =
+    said = ((why.split_whitespace ()).collect () : Vec &str).join " "
+    Ok $ [moves at i, [TAB.to_string (), said, ENTER.to_string ()].to_vec ()].concat ()
+  | _ = Err $ "the prompt has no No option".to_string ()
+
 -- A prompt, typed into the input box: Ctrl-U clears what is there, the text
 -- goes in as typed (or as a bracketed paste when it has a newline, so the
 -- newline does not submit), then Enter submits. Separate writes: Claude Code
@@ -204,6 +258,21 @@ test "the multi-select MCP dialog: Esc clears it, Enter on Enable selected confi
 test "external CLAUDE.md imports are declined: Enter on No, else up to it"
   assert_eq! \-> dialog_keys (default_policy ()) (Screen::Imports true) \-> Some (ENTER.to_string ())
   assert_eq! \-> dialog_keys (default_policy ()) (Screen::Imports false) \-> Some (UP.to_string ())
+
+test "a permission prompt's options, and the keys for each answer"
+  text = (std::fs::read_to_string "{env!("CARGO_MANIFEST_DIR")}/src/fixtures/screens/permission.txt").expect "fixture"
+  (labels, at) = permission_options (&text)
+  assert_eq! \-> labels \-> (["Yes", "Yes, and always allow access to", "Yes, and switch to auto mode · auto mode handles these prompts for you", "No"].map (\l -> l.to_string ())).to_vec ()
+  assert_eq! \-> at \-> 0
+  assert_eq! \-> choice_keys (&text) (&Choice::Allow) \-> Ok ([ENTER.to_string ()].to_vec ())
+  assert_eq! \-> choice_keys (&text) (&Choice::Deny) \-> Ok ([ESC.to_string ()].to_vec ())
+  assert_eq! \-> choice_keys (&text) (&Choice::Always) \-> Ok (([DOWN, ENTER].map (\k -> k.to_string ())).to_vec ())
+  assert_eq! \-> choice_keys (&text) (&Choice::Because ("name it\nprobe2.txt".to_string ())) \-> Ok (([DOWN, DOWN, DOWN, TAB, "name it probe2.txt", ENTER].map (\k -> k.to_string ())).to_vec ())
+  -- The cursor elsewhere (an arrow key typed by hand): moved from there.
+  moved = (text.replace " ❯ 1. Yes" "   1. Yes").replace "   4. No" " ❯ 4. No"
+  assert_eq! \-> choice_keys (&moved) (&Choice::Always) \-> Ok (([UP, UP, ENTER].map (\k -> k.to_string ())).to_vec ())
+  plain = " Do you want to proceed?\n ❯ 1. Yes\n   2. No\n\n Esc to cancel"
+  assert! \-> (choice_keys plain (&Choice::Always)).is_err ()
 
 test "the MCP dialog: Enter takes the servers, Esc rejects them"
   assert_eq! \-> mcp_keys true \-> ENTER

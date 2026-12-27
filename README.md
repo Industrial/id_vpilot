@@ -55,7 +55,8 @@ vpilot start ~/src/thing -- --model haiku          # → {"id":"v1798…-1",…}
 vpilot ls                                          # ID  STATE  BACKEND  DIR
 vpilot send v1798…-1 "reply with OK"
 vpilot watch v1798…-1                              # events as JSON lines, until the session ends
-vpilot answer v1798…-1 allow                       # or deny, when a permission prompt is up
+vpilot answer v1798…-1 allow                       # or always, or deny, when a permission prompt is up
+vpilot answer v1798…-1 deny use probe2.txt instead # no, and Claude is told why (the turn goes on)
 vpilot screen v1798…-1                             # the terminal as it is
 vpilot reject-mcp v1798…-1                         # the MCP dialog: Esc (answer … allow takes the servers)
 vpilot keys v1798…-1 down enter                    # raw keys, for a dialog vpilot leaves to you
@@ -84,13 +85,13 @@ line back, or, for `watch`, one line per event until the session ends.
 
 | Request | Response |
 |---|---|
-| `{"op":"list"}` | `{"ok":true,"sessions":[{"id","dir","backend","branch","slot","state","claude_session","transcript","permission"}]}` |
+| `{"op":"list"}` | `{"ok":true,"sessions":[{"id","dir","backend","branch","slot","state","claude_session","transcript","permission"}]}` (`permission`: `{"tool","what","options"}` while a prompt is up, `options` its labels as drawn) |
 | `{"op":"start","dir":D,"branch":B?,"backend":"host"?,"args":[…]?}` | `{"id","dir","backend"}` |
 | `{"op":"start","slot":N,"branch":B,"backend":"vm"?,"base":REF?,"repo":URL?,"export":false?,"dir":HOST_REPO?,"args":[…]?}` | `{"id","dir","backend"}` (`vm` is the default when `slot` is given; `export` needs `dir`) |
 | `{"op":"send","id":I,"text":T}` | `{"ok":true,"id"}` when `idle`; `{"ok":true,"id","queued":N}` while a turn runs or waits for a permission: held, and typed when the input box is back (a `Pending` in the graph); refused otherwise |
 | `{"op":"input","id":I,"text":T,"attachments":[PATH…]?}` | as `send`, each path added as an `@PATH` mention (Claude Code attaches files and images that way) |
 | `{"op":"interrupt","id":I}` | `{"ok":true,"id"}`: Esc; the turn ends as `interrupted` (refused with no turn running) |
-| `{"op":"answer","id":I,"allow":true\|false}` | `{"ok":true,"id","allow"}`: a permission prompt, or the MCP dialog (allow Enter, deny Esc); refused with neither up |
+| `{"op":"answer","id":I,"allow":true\|false,"always":true?,"reason":R?}` | `{"ok":true,"id","allow","always"?,"reason"?}`: a permission prompt, or the MCP dialog (allow Enter, deny Esc); refused with neither up. On a permission prompt, `always` takes its "Yes, and always allow …" / "don't ask again" option and `reason` (with `allow:false`) its "No", amended (Tab) with the reason: Claude gets it as the tool's result and the turn goes on. The keys are read off the prompt as drawn (`vpilot ls` lists its `options`); refused when it has no such option |
 | `{"op":"keys","id":I,"keys":K}` | `{"ok":true,"id"}`: `K` is written as it is (the CLI turns the names below into bytes) |
 | `{"op":"screen","id":I}` | `{"ok":true,"id","screen":TEXT}` |
 | `{"op":"watch","id":I,"screen":false?}` | a stream of events (the history first) |
@@ -161,8 +162,8 @@ and the host's gateway); vpilot passes no credential.
 `--facts FILE` appends session facts as JSON lines: `session_started`
 (`dir`, `backend`, `repo`, `branch`, `slot`), `turn_started`, `turn_ended`,
 `turn_failed` (`error`), `tool_call`, `permission_requested`,
-`permission_answered`, `session_ended`, `turn_interrupted`, and from the
-transcript `said` (`role`, `text`), `thought`, `tool_used` (`input`),
+`permission_answered` (`allow`, `always`, `reason`), `session_ended`, `turn_interrupted`, and from the
+transcript `mode_set` (`mode`), `model_set` (`model`, `effort`), `said` (`role`, `text`), `thought`, `tool_used` (`input`),
 `tool_output` (`status`, `output`, `exit`), `spawned`, `todos`, `usage`,
 `committed`, `pushed`, `opened`; and `queued` / `dequeued`; each with `session` and
 `at_ms` (a transcript fact's is its line's own time). The
@@ -204,10 +205,10 @@ valid interval, so `AsOf::valid_at(t)` answers "what was true at t"):
 | `Slot` | `number` (int), `part_of` → Host |
 | `Repository` | `path` (str: the directory a session was started from, or the guest's clone URL), `part_of` → Host |
 | `Branch` | `name` (str), `part_of` → Repository |
-| `Session` | `id` (str: vpilot's session id, as in `vpilot ls`), `dir`, `backend` (str); `runs_on` → Host (open while the session lives; property `via`: the backend); `runs_in` → Slot (VM sessions, open while it lives); `on_branch` → Branch; `working_on` → Turn (open while the turn runs); `waits_for` → PermissionRequest (open until answered; property `answered`: bool); `ended` (str: the reason; `daemon_stopped` for a session a killed daemon left) |
+| `Session` | `id` (str: vpilot's session id, as in `vpilot ls`), `dir`, `backend` (str); from the transcript (0.6): `permission_mode` (`default`, `acceptEdits`, `plan`, `auto`, …), `model`, `effort` (str; one open value each, replaced when it changes); `runs_on` → Host (open while the session lives; property `via`: the backend); `runs_in` → Slot (VM sessions, open while it lives); `on_branch` → Branch; `working_on` → Turn (open while the turn runs); `waits_for` → PermissionRequest (open until answered; property `answered`: bool); `ended` (str: the reason; `daemon_stopped` for a session a killed daemon left) |
 | `Turn` | `part_of` → Session, `prompt`, `reply` or `error` (str), `outcome` (`ended`, `failed`, `interrupted`) |
 | `ToolCall` | `part_of` → Turn (or Session), `tool`, `tool_use_id` (str); from the transcript: `input` or `input_ref` (its JSON), `output` or `output_ref`, `status` (`ok`, `error`, `interrupted`), `exit` (int, Bash); `read` / `edited` → File, `ran` → Command, `fetched` → URL, `spawned` → Subagent |
-| `PermissionRequest` | `session` → Session, `part_of` → Turn (or Session), `tool`, `what` (str), `allowed` (bool) |
+| `PermissionRequest` | `session` → Session, `part_of` → Turn (or Session), `tool`, `what` (str), `allowed` (bool), `always` (bool, true: the "always allow" option; 0.6), `reason` (str: what a no with a reason told Claude; 0.6) |
 
 From the transcript (0.5): the daemon reads each session's Claude Code
 transcript (the path the SessionStart hook names; a VM session's from the

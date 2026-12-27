@@ -14,7 +14,7 @@
 
 import crate::event::Hook
 import crate::fact::Fact
-import crate::screen::{ESC, Policy, Screen, dialog_keys, mcp_keys, permission_keys}
+import crate::screen::{Choice, ESC, Policy, Screen, dialog_keys}
 
 @derive Debug Clone PartialEq Eq
 pub data State
@@ -29,7 +29,9 @@ pub data State
 pub data Input
   = Seen Screen
   | Hooked Hook
-  | Answered bool
+  -- The operator answers the prompt: the choice, and the keys that make it
+  -- (`screen::choice_keys`, or `mcp_keys` for the MCP dialog).
+  | Answered Choice (Vec String)
   -- The screen shows a new API error under the input box: a turn that ended
   -- without a Stop (or a StopFailure) hook.
   | Failed String
@@ -40,6 +42,8 @@ pub data Input
 @derive Debug Clone PartialEq Eq
 pub data Action
   = Keys String
+  -- Keys, one write each, a moment apart.
+  | Type (Vec String)
   | ReadTranscript
   -- Read the transcript until the turn's reply is in it: at Stop, Claude
   -- Code may not have written the assistant's line yet.
@@ -106,12 +110,23 @@ running_from s =
   | s is State::AwaitingPermission _ _ = s
   | _                                  = State::Running
 
-answered : State -> bool -> (State, Vec Action)
-answered s allow =
-  | s is State::AwaitingPermission _ _ && allow = (State::Running, [Action::Keys (permission_keys true), Action::Record (Fact::PermissionAnswered true)].to_vec ())
-  | s is State::AwaitingPermission _ _          = (State::Idle, [Action::Keys (permission_keys false), Action::Record (Fact::PermissionAnswered false)].to_vec ())
-  | s == State::Dialog ("mcp".to_string ())        = (s, [Action::Keys (mcp_keys allow)].to_vec ())
-  | _                                           = (s, Vec::new ())
+-- An answer: deny (Esc) ends the turn; allow, always and a reason go on
+-- with it (Claude gets the reason as the tool's result). On the MCP dialog
+-- only the keys.
+answered : State -> Choice -> Vec String -> (State, Vec Action)
+answered s choice keys =
+  allow = matches!(choice, Choice::Allow | Choice::Always)
+  always = choice == Choice::Always
+  reason = reason_of $ &choice
+  | s is State::AwaitingPermission _ _ && choice == Choice::Deny = (State::Idle, [Action::Type keys, Action::Record (Fact::PermissionAnswered false false (String::new ()))].to_vec ())
+  | s is State::AwaitingPermission _ _ = (State::Running, [Action::Type keys, Action::Record (Fact::PermissionAnswered allow always reason)].to_vec ())
+  | s == State::Dialog ("mcp".to_string ()) = (s, [Action::Type keys].to_vec ())
+  | _ = (s, Vec::new ())
+
+reason_of : &Choice -> String
+reason_of c =
+  | c is Choice::Because why = why.clone ()
+  | _                        = String::new ()
 
 -- One step.
 pub step : Policy -> State -> Input -> (State, Vec Action)
@@ -119,7 +134,7 @@ step p s input =
   | s is State::Stopped _      = (s, Vec::new ())
   | input is Input::Seen screen = seen p s screen
   | input is Input::Hooked h    = hooked s h
-  | input is Input::Answered a  = answered s a
+  | input is Input::Answered c k = answered s c k
   | input is Input::Failed m    = failed s m
   | input is Input::Interrupted  = interrupted s
   | _                          = (State::Stopped (exit_reason input), [Action::ReadTranscript].to_vec ())
@@ -140,6 +155,14 @@ awaiting s =
 
 @cfg test
 import crate::screen::{DOWN, ENTER, default_policy}
+
+@cfg test
+enter : Vec String
+enter = [ENTER.to_string ()].to_vec ()
+
+@cfg test
+esc : Vec String
+esc = [ESC.to_string ()].to_vec ()
 
 @cfg test
 run : Vec Input -> (State, Vec Action)
@@ -177,18 +200,18 @@ test "a permission prompt waits for the operator; allow types Enter, deny Esc"
   (waiting, _) = run $ base.clone ()
   assert_eq! \-> waiting \-> State::AwaitingPermission ("Bash".to_string ()) ("touch a".to_string ())
   mut allow = base.clone ()
-  allow.push (Input::Answered true)
+  allow.push (Input::Answered Choice::Allow (enter ()))
   (s1, a1) = run allow
   assert_eq! \-> s1 \-> State::Running
-  assert! \-> a1.contains (&Action::Keys (ENTER.to_string ()))
+  assert! \-> a1.contains (&Action::Type (enter ()))
   mut deny = base.clone ()
-  deny.push (Input::Answered false)
+  deny.push (Input::Answered Choice::Deny (esc ()))
   (s2, a2) = run deny
   assert_eq! \-> s2 \-> State::Idle
-  assert! \-> a2.contains (&Action::Keys (ESC.to_string ()))
+  assert! \-> a2.contains (&Action::Type (esc ()))
 
 test "an answer with no prompt up types nothing"
-  (s, acts) = run $ [Input::Seen Screen::Ready, Input::Answered true].to_vec ()
+  (s, acts) = run $ [Input::Seen Screen::Ready, Input::Answered Choice::Allow (enter ())].to_vec ()
   assert_eq! \-> s \-> State::Idle
   assert! \-> acts.is_empty ()
 
@@ -229,14 +252,14 @@ test "the MCP dialog is answered like a prompt: allow Enter, deny Esc"
   (s, _) = run (dialog.clone ())
   assert! \-> awaiting (&s)
   mut deny = dialog.clone ()
-  deny.push (Input::Answered false)
+  deny.push (Input::Answered Choice::Deny (esc ()))
   (s2, a2) = run deny
   assert_eq! \-> s2 \-> State::Dialog ("mcp".to_string ())
-  assert_eq! \-> a2.last () \-> Some (&Action::Keys (ESC.to_string ()))
+  assert_eq! \-> a2.last () \-> Some (&Action::Type (esc ()))
   mut allow = dialog.clone ()
-  allow.push (Input::Answered true)
+  allow.push (Input::Answered Choice::Allow (enter ()))
   (_, a3) = run allow
-  assert_eq! \-> a3.last () \-> Some (&Action::Keys (ENTER.to_string ()))
+  assert_eq! \-> a3.last () \-> Some (&Action::Type (enter ()))
   assert! \-> !awaiting (&State::Idle)
 
 test "an interrupt sends Esc and ends the turn; with no turn running it does nothing"
@@ -247,3 +270,13 @@ test "an interrupt sends Esc and ends the turn; with no turn running it does not
   (s2, acts2) = step (default_policy ()) State::Idle Input::Interrupted
   assert_eq! \-> s2 \-> State::Idle
   assert! \-> acts2.is_empty ()
+
+test "always and a reason: the keys given, the turn goes on, the fact says which"
+  waiting = State::AwaitingPermission ("Bash".to_string ()) ("touch a".to_string ())
+  keys = [DOWN.to_string (), ENTER.to_string ()].to_vec ()
+  (s, acts) = step (default_policy ()) (waiting.clone ()) (Input::Answered Choice::Always (keys.clone ()))
+  assert_eq! \-> s \-> State::Running
+  assert_eq! \-> acts \-> [Action::Type keys, Action::Record (Fact::PermissionAnswered true true (String::new ()))].to_vec ()
+  (s2, acts2) = step (default_policy ()) waiting (Input::Answered (Choice::Because ("use b".to_string ())) (enter ()))
+  assert_eq! \-> s2 \-> State::Running
+  assert! \-> acts2.contains (&Action::Record (Fact::PermissionAnswered false false ("use b".to_string ())))

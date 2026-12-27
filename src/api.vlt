@@ -8,7 +8,9 @@
 --   {"op":"start","slot":N,"branch":B,"backend":"vm"?,"base":REF?,"repo":URL?,
 --    "export":false?,"dir":HOST_REPO?,"args":[..]?}   (vm is the default with a slot)
 --   {"op":"send","id":I,"text":T}
---   {"op":"answer","id":I,"allow":true|false}
+--   {"op":"answer","id":I,"allow":true|false,"always":true?,"reason":R?}
+--     (always: the prompt's always-allow option; reason: no, and Claude is
+--     told why, the turn goes on)
 --   {"op":"keys","id":I,"keys":K}
 --   {"op":"screen","id":I}
 --   {"op":"watch","id":I,"screen":true|false?}
@@ -23,6 +25,7 @@
 import serde_json::{Value, json}
 
 import crate::launch::Guest
+import crate::screen::Choice
 
 @derive Debug Clone PartialEq Eq
 pub data Start
@@ -37,7 +40,7 @@ pub data Request
   = List
   | Begin Start
   | Send String String
-  | Answer String bool
+  | Answer String Choice
   | Keys String String
   | Show String
   | Watch String bool
@@ -62,7 +65,7 @@ request_of v =
   | op == "list"   = Ok Request::List
   | op == "start"  = Ok $ Request::Begin ((start_of v)?)
   | op == "send"   = Ok $ Request::Send ((field v "id")?) ((field v "text")?)
-  | op == "answer" = Ok $ Request::Answer ((field v "id")?) $ flag v "allow"
+  | op == "answer" = Ok $ Request::Answer ((field v "id")?) $ choice_of v
   | op == "keys"   = Ok $ Request::Keys ((field v "id")?) ((field v "keys")?)
   | op == "screen" = Ok $ Request::Show ((field v "id")?)
   | op == "watch"  = Ok $ Request::Watch ((field v "id")?) $ flag v "screen"
@@ -131,7 +134,7 @@ request_json r =
   | r is Request::List          = json!({"op": "list"})
   | r is Request::Begin s       = start_json s
   | r is Request::Send id text  = json!({"op": "send", "id": id, "text": text})
-  | r is Request::Answer id a   = json!({"op": "answer", "id": id, "allow": a})
+  | r is Request::Answer id c   = answer_json id c
   | r is Request::Keys id k     = json!({"op": "keys", "id": id, "keys": k})
   | r is Request::Show id       = json!({"op": "screen", "id": id})
   | r is Request::Watch id s    = json!({"op": "watch", "id": id, "screen": s})
@@ -190,7 +193,7 @@ test "every request round-trips through its line"
     backend = "host".to_string (),
     args = ["--model".to_string (), "haiku".to_string ()].to_vec (),
     vm = None,
-  }), Request::Send ("v1".to_string ()) ("hi".to_string ()), Request::Answer ("v1".to_string ()) false, Request::Keys ("v1".to_string ()) ("\r".to_string ()), Request::Show ("v1".to_string ()), Request::Watch ("v1".to_string ()) true, Request::Stop ("v1".to_string ())].to_vec ()
+  }), Request::Send ("v1".to_string ()) ("hi".to_string ()), Request::Answer ("v1".to_string ()) Choice::Deny, Request::Keys ("v1".to_string ()) ("\r".to_string ()), Request::Show ("v1".to_string ()), Request::Watch ("v1".to_string ()) true, Request::Stop ("v1".to_string ())].to_vec ()
   mut it = rs.iter ()
   loop
     Some r = it.next () else break
@@ -252,3 +255,30 @@ test "an input's attachments are @ mentions after its text"
   assert_eq! \-> attached "look" (&["/w/a.png".to_string (), "/w/b.rs".to_string ()]) \-> "look @/w/a.png @/w/b.rs"
   assert_eq! \-> parse_request (&json!({"op": "input", "id": "v1", "text": "t", "attachments": ["/a"]}).to_string ()) \-> Ok (Request::Input ("v1".to_string ()) ("t".to_string ()) (["/a".to_string ()].to_vec ()))
   assert_eq! \-> parse_request (&json!({"op": "interrupt", "id": "v1"}).to_string ()) \-> Ok (Request::Interrupt ("v1".to_string ()))
+
+-- An answer's choice from its fields: a reason makes it a no with a reason,
+-- always an always-allow; else allow or deny.
+pub choice_of : &Value -> Choice
+choice_of v =
+  reason = (((v.get "reason").and_then (\x -> x.as_str ())).unwrap_or "").trim ().to_string ()
+  | !flag v "allow" && !reason.is_empty () = Choice::Because reason
+  | flag v "allow" && flag v "always"      = Choice::Always
+  | flag v "allow"                         = Choice::Allow
+  | _                                      = Choice::Deny
+
+answer_json : &String -> &Choice -> Value
+answer_json id c =
+  | c is Choice::Allow     = json!({"op": "answer", "id": id, "allow": true})
+  | c is Choice::Always    = json!({"op": "answer", "id": id, "allow": true, "always": true})
+  | c is Choice::Deny      = json!({"op": "answer", "id": id, "allow": false})
+  | c is Choice::Because r = json!({"op": "answer", "id": id, "allow": false, "reason": r})
+
+test "an answer's choices, both ways"
+  each = [Choice::Allow, Choice::Always, Choice::Deny, Choice::Because ("use b".to_string ())].to_vec ()
+  mut it = each.into_iter ()
+  loop
+    Some c = it.next () else break
+    r = Request::Answer ("v1".to_string ()) c
+    assert_eq! \-> request_of (&request_json (&r)) \-> Ok r
+  assert_eq! \-> choice_of (&json!({"allow": false, "always": true})) \-> Choice::Deny
+  assert_eq! \-> choice_of (&json!({"allow": true, "reason": "x"})) \-> Choice::Allow
