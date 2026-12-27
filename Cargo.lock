@@ -1109,7 +1109,7 @@ checksum = "913a7d294ad056474749152107309fdee3ec17d2482d1ab70fdc61a81c64b9a3"
 [[package]]
 name = "id_effect"
 version = "0.13.0"
-source = "git+file:///home/tom/.dotfiles/.tmp/id_v/id_effect?rev=ad857244a15954b718c1d829fcfb5530469d2f64#ad857244a15954b718c1d829fcfb5530469d2f64"
+source = "git+https://github.com/Industrial/id_effect?rev=69ed6993aac902f680fa10801408478bf3c19f82#69ed6993aac902f680fa10801408478bf3c19f82"
 dependencies = [
  "flume",
  "futures",
@@ -1125,7 +1125,7 @@ dependencies = [
 [[package]]
 name = "id_effect_authz"
 version = "0.13.0"
-source = "git+file:///home/tom/.dotfiles/.tmp/id_v/id_effect?rev=ad857244a15954b718c1d829fcfb5530469d2f64#ad857244a15954b718c1d829fcfb5530469d2f64"
+source = "git+https://github.com/Industrial/id_effect?rev=69ed6993aac902f680fa10801408478bf3c19f82#69ed6993aac902f680fa10801408478bf3c19f82"
 dependencies = [
  "axum",
  "id_effect",
@@ -1139,7 +1139,7 @@ dependencies = [
 [[package]]
 name = "id_effect_axum"
 version = "0.13.0"
-source = "git+file:///home/tom/.dotfiles/.tmp/id_v/id_effect?rev=ad857244a15954b718c1d829fcfb5530469d2f64#ad857244a15954b718c1d829fcfb5530469d2f64"
+source = "git+https://github.com/Industrial/id_effect?rev=69ed6993aac902f680fa10801408478bf3c19f82#69ed6993aac902f680fa10801408478bf3c19f82"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -1172,7 +1172,7 @@ dependencies = [
 [[package]]
 name = "id_effect_cli"
 version = "0.13.0"
-source = "git+file:///home/tom/.dotfiles/.tmp/id_v/id_effect?rev=ad857244a15954b718c1d829fcfb5530469d2f64#ad857244a15954b718c1d829fcfb5530469d2f64"
+source = "git+https://github.com/Industrial/id_effect?rev=69ed6993aac902f680fa10801408478bf3c19f82#69ed6993aac902f680fa10801408478bf3c19f82"
 dependencies = [
  "clap",
  "id_effect",
@@ -1182,7 +1182,7 @@ dependencies = [
 [[package]]
 name = "id_effect_config"
 version = "0.13.0"
-source = "git+file:///home/tom/.dotfiles/.tmp/id_v/id_effect?rev=ad857244a15954b718c1d829fcfb5530469d2f64#ad857244a15954b718c1d829fcfb5530469d2f64"
+source = "git+https://github.com/Industrial/id_effect?rev=69ed6993aac902f680fa10801408478bf3c19f82#69ed6993aac902f680fa10801408478bf3c19f82"
 dependencies = [
  "figment",
  "id_effect",
@@ -1196,7 +1196,7 @@ dependencies = [
 [[package]]
 name = "id_effect_events"
 version = "0.13.0"
-source = "git+file:///home/tom/.dotfiles/.tmp/id_v/id_effect?rev=ad857244a15954b718c1d829fcfb5530469d2f64#ad857244a15954b718c1d829fcfb5530469d2f64"
+source = "git+https://github.com/Industrial/id_effect?rev=69ed6993aac902f680fa10801408478bf3c19f82#69ed6993aac902f680fa10801408478bf3c19f82"
 dependencies = [
  "id_effect",
  "id_effect_sql",
@@ -1209,7 +1209,7 @@ dependencies = [
 [[package]]
 name = "id_effect_graph"
 version = "0.13.0"
-source = "git+file:///home/tom/.dotfiles/.tmp/id_v/id_effect?rev=ad857244a15954b718c1d829fcfb5530469d2f64#ad857244a15954b718c1d829fcfb5530469d2f64"
+source = "git+https://github.com/Industrial/id_effect?rev=69ed6993aac902f680fa10801408478bf3c19f82#69ed6993aac902f680fa10801408478bf3c19f82"
 dependencies = [
  "id_effect",
  "id_effect_authz",
@@ -1224,12 +1224,12 @@ dependencies = [
 [[package]]
 name = "id_effect_macro"
 version = "0.13.0"
-source = "git+file:///home/tom/.dotfiles/.tmp/id_v/id_effect?rev=ad857244a15954b718c1d829fcfb5530469d2f64#ad857244a15954b718c1d829fcfb5530469d2f64"
+source = "git+https://github.com/Industrial/id_effect?rev=69ed6993aac902f680fa10801408478bf3c19f82#69ed6993aac902f680fa10801408478bf3c19f82"
 
 [[package]]
 name = "id_effect_platform"
 version = "0.13.0"
-source = "git+file:///home/tom/.dotfiles/.tmp/id_v/id_effect?rev=ad857244a15954b718c1d829fcfb5530469d2f64#ad857244a15954b718c1d829fcfb5530469d2f64"
+source = "git+https://github.com/Industrial/id_effect?rev=69ed6993aac902f680fa10801408478bf3c19f82#69ed6993aac902f680fa10801408478bf3c19f82"
 dependencies = [
  "bytes",
  "http",
@@ -1245,7 +1245,7 @@ dependencies = [
 [[package]]
 name = "id_effect_proc_macro"
 version = "0.13.0"
-source = "git+file:///home/tom/.dotfiles/.tmp/id_v/id_effect?rev=ad857244a15954b718c1d829fcfb5530469d2f64#ad857244a15954b718c1d829fcfb5530469d2f64"
+source = "git+https://github.com/Industrial/id_effect?rev=69ed6993aac902f680fa10801408478bf3c19f82#69ed6993aac902f680fa10801408478bf3c19f82"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1255,7 +1255,7 @@ dependencies = [
 [[package]]
 name = "id_effect_resilience"
 version = "0.13.0"
-source = "git+file:///home/tom/.dotfiles/.tmp/id_v/id_effect?rev=ad857244a15954b718c1d829fcfb5530469d2f64#ad857244a15954b718c1d829fcfb5530469d2f64"
+source = "git+https://github.com/Industrial/id_effect?rev=69ed6993aac902f680fa10801408478bf3c19f82#69ed6993aac902f680fa10801408478bf3c19f82"
 dependencies = [
  "id_effect",
 ]
@@ -1263,7 +1263,7 @@ dependencies = [
 [[package]]
 name = "id_effect_rpc"
 version = "0.13.0"
-source = "git+file:///home/tom/.dotfiles/.tmp/id_v/id_effect?rev=ad857244a15954b718c1d829fcfb5530469d2f64#ad857244a15954b718c1d829fcfb5530469d2f64"
+source = "git+https://github.com/Industrial/id_effect?rev=69ed6993aac902f680fa10801408478bf3c19f82#69ed6993aac902f680fa10801408478bf3c19f82"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -1293,7 +1293,7 @@ dependencies = [
 [[package]]
 name = "id_effect_rpc_macros"
 version = "0.13.0"
-source = "git+file:///home/tom/.dotfiles/.tmp/id_v/id_effect?rev=ad857244a15954b718c1d829fcfb5530469d2f64#ad857244a15954b718c1d829fcfb5530469d2f64"
+source = "git+https://github.com/Industrial/id_effect?rev=69ed6993aac902f680fa10801408478bf3c19f82#69ed6993aac902f680fa10801408478bf3c19f82"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1303,7 +1303,7 @@ dependencies = [
 [[package]]
 name = "id_effect_sql"
 version = "0.13.0"
-source = "git+file:///home/tom/.dotfiles/.tmp/id_v/id_effect?rev=ad857244a15954b718c1d829fcfb5530469d2f64#ad857244a15954b718c1d829fcfb5530469d2f64"
+source = "git+https://github.com/Industrial/id_effect?rev=69ed6993aac902f680fa10801408478bf3c19f82#69ed6993aac902f680fa10801408478bf3c19f82"
 dependencies = [
  "id_effect",
  "id_effect_proc_macro",
@@ -1317,7 +1317,7 @@ dependencies = [
 [[package]]
 name = "id_effect_tokio"
 version = "0.13.0"
-source = "git+file:///home/tom/.dotfiles/.tmp/id_v/id_effect?rev=ad857244a15954b718c1d829fcfb5530469d2f64#ad857244a15954b718c1d829fcfb5530469d2f64"
+source = "git+https://github.com/Industrial/id_effect?rev=69ed6993aac902f680fa10801408478bf3c19f82#69ed6993aac902f680fa10801408478bf3c19f82"
 dependencies = [
  "id_effect",
  "tokio",

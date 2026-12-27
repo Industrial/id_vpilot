@@ -44,11 +44,11 @@ serde_json = "1"
 # above on the same rev (one id_effect per build). crates.io gets vpilot without the graph:
 # `bin/crates-io cargo package` builds the crate from a copy of this manifest with this block
 # and the two below removed.
-id_effect_graph = { git = "file:///home/tom/.dotfiles/.tmp/id_v/id_effect", rev = "ad857244a15954b718c1d829fcfb5530469d2f64", features = ["rpc"], optional = true }
-id_effect_rpc = { git = "file:///home/tom/.dotfiles/.tmp/id_v/id_effect", rev = "ad857244a15954b718c1d829fcfb5530469d2f64", features = ["ws"], optional = true }
-id_effect_authz = { git = "file:///home/tom/.dotfiles/.tmp/id_v/id_effect", rev = "ad857244a15954b718c1d829fcfb5530469d2f64", features = ["axum"], optional = true }
-id_effect_axum = { git = "file:///home/tom/.dotfiles/.tmp/id_v/id_effect", rev = "ad857244a15954b718c1d829fcfb5530469d2f64", optional = true }
-id_effect_tokio = { git = "file:///home/tom/.dotfiles/.tmp/id_v/id_effect", rev = "ad857244a15954b718c1d829fcfb5530469d2f64", optional = true }
+id_effect_graph = { git = "https://github.com/Industrial/id_effect", rev = "69ed6993aac902f680fa10801408478bf3c19f82", features = ["rpc"], optional = true }
+id_effect_rpc = { git = "https://github.com/Industrial/id_effect", rev = "69ed6993aac902f680fa10801408478bf3c19f82", features = ["ws"], optional = true }
+id_effect_authz = { git = "https://github.com/Industrial/id_effect", rev = "69ed6993aac902f680fa10801408478bf3c19f82", features = ["axum"], optional = true }
+id_effect_axum = { git = "https://github.com/Industrial/id_effect", rev = "69ed6993aac902f680fa10801408478bf3c19f82", optional = true }
+id_effect_tokio = { git = "https://github.com/Industrial/id_effect", rev = "69ed6993aac902f680fa10801408478bf3c19f82", optional = true }
 axum = { version = "0.8.9", optional = true }
 tokio-tungstenite = { version = "=0.29.0", default-features = false, features = ["handshake"], optional = true }
 
@@ -57,8 +57,8 @@ default = ["graph"]
 graph = ["dep:id_effect_graph", "dep:id_effect_rpc", "dep:id_effect_authz", "dep:id_effect_axum", "dep:id_effect_tokio", "dep:axum", "dep:tokio-tungstenite"]
 
 [patch.crates-io]
-id_effect = { git = "file:///home/tom/.dotfiles/.tmp/id_v/id_effect", rev = "ad857244a15954b718c1d829fcfb5530469d2f64" }
-id_effect_cli = { git = "file:///home/tom/.dotfiles/.tmp/id_v/id_effect", rev = "ad857244a15954b718c1d829fcfb5530469d2f64" }
+id_effect = { git = "https://github.com/Industrial/id_effect", rev = "69ed6993aac902f680fa10801408478bf3c19f82" }
+id_effect_cli = { git = "https://github.com/Industrial/id_effect", rev = "69ed6993aac902f680fa10801408478bf3c19f82" }
 # <<< graph
 
 [dev-dependencies]

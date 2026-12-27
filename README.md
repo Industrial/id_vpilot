@@ -35,7 +35,8 @@ behaviour (a child session does not save its transcript). Your own settings,
 hooks, MCP servers and login apply as they always do.
 
 At start-up vpilot accepts the workspace-trust dialog (you named the
-directory) and rejects a project's new MCP servers (it enables none). Any
+directory), rejects a project's new MCP servers (it enables none) and declines
+external CLAUDE.md imports (it adds no context). Any
 other dialog waits for you: `vpilot screen` shows it, `vpilot keys` answers it.
 Should the MCP dialog stay up (state `dialog:mcp`), `vpilot answer ID allow`
 takes the servers (Enter) and `vpilot reject-mcp ID` (or `answer ID deny`)
@@ -190,17 +191,17 @@ valid interval, so `AsOf::valid_at(t)` answers "what was true at t"):
 | `Slot` | `number` (int), `part_of` → Host |
 | `Repository` | `path` (str: the directory a session was started from, or the guest's clone URL), `part_of` → Host |
 | `Branch` | `name` (str), `part_of` → Repository |
-| `Session` | `vpilot_id`, `dir`, `backend` (str); `runs_on` → Host (open while the session lives; property `via`: the backend); `runs_in` → Slot (VM sessions, open while it lives); `on_branch` → Branch; `working_on` → Turn (open while the turn runs); `waits_for` → PermissionRequest (open until answered; property `answered`: bool); `ended` (str: the reason; `daemon_stopped` for a session a killed daemon left) |
+| `Session` | `id` (str: vpilot's session id, as in `vpilot ls`), `dir`, `backend` (str); `runs_on` → Host (open while the session lives; property `via`: the backend); `runs_in` → Slot (VM sessions, open while it lives); `on_branch` → Branch; `working_on` → Turn (open while the turn runs); `waits_for` → PermissionRequest (open until answered; property `answered`: bool); `ended` (str: the reason; `daemon_stopped` for a session a killed daemon left) |
 | `Turn` | `part_of` → Session, `prompt`, `reply` or `error` (str), `outcome` (`ended`, `failed`, `interrupted`) |
 | `ToolCall` | `part_of` → Turn (or Session), `tool`, `tool_use_id` (str) |
-| `PermissionRequest` | `part_of` → Turn (or Session), `tool`, `what` (str), `allowed` (bool) |
+| `PermissionRequest` | `session` → Session, `part_of` → Turn (or Session), `tool`, `what` (str), `allowed` (bool) |
 
 Sessions now:
 
 ```rust
 Query::find([v("id"), v("dir")])
   .when(kind(v("s"), "Session"))
-  .when(edge(v("s"), "vpilot_id", v("id")))
+  .when(edge(v("s"), "id", v("id")))
   .when(edge(v("s"), "runs_on", v("_host")))
   .when(edge(v("s"), "dir", v("dir")))
 ```

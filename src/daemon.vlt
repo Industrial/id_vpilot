@@ -25,7 +25,7 @@ import crate::common::VpilotError
 import crate::common::VpilotError::{Closed, Usage}
 import crate::event::{Hook, HookEvent, name_of, parse_entry, replies_of}
 import crate::fact::{Fact, Facts, Stamped}
-import crate::fsm::{Action, Input, State, awaiting, state_name, step}
+import crate::fsm::{Action, Input, State, awaiting, starting, state_name, step}
 import crate::launch::{COLS, Launch, ROWS, hook_command, session_id}
 import crate::screen::{Policy, Screen, api_errors, prompt_keys, recognise, replies}
 
@@ -284,11 +284,36 @@ acted d c acts =
 
 act : Daemon -> Cell -> Action -> Effect () VpilotError HNil
 act d c a =
+  | a is Action::Keys k && starting (&state_of (&c)) = (c.term.0.write (k.clone ().into_bytes ())).flat_map (move \_ -> nudged c k)
   | a is Action::Keys k   = c.term.0.write (k.into_bytes ())
   | a is Action::ReadTranscript = (transcribed d c).map (\_ -> ())
   | a is Action::AwaitReply     = awaited_reply d c
   | a is Action::Report m        = (publish d c (Event::Failed m)).widen ()
   | a is Action::Record f = (record d (c.launch.id.clone ()) f).widen ()
+
+-- A start-up dialog's keys again, a second apart, while the screen still shows
+-- the dialog they answered (keys typed while it was still drawing are lost):
+-- at most eight times, on a fiber of its own (the pump goes on reading).
+nudged : Cell -> String -> Effect () VpilotError HNil
+nudged c k =
+  at = (with_live (&c) (\l -> l.seen)).unwrap_or Screen::Other
+  schedule = (Schedule::spaced (Duration::from_millis 1000)).intersect (Schedule::recurs 8)
+  c2 = c.clone ()
+  attempts = ((Effect::retry (move \-> nudge_once (c2.clone ()) at (k.clone ())) schedule).catch (\_ -> succeed (()))) : Effect () VpilotError HNil
+  effect!
+    let _fiber = ~attempts.fork_daemon();
+    ()
+
+nudge_once : Cell -> Screen -> String -> Effect () VpilotError HNil
+nudge_once c at k =
+  c2 = c.clone ()
+  (sleep (Duration::from_millis 1000)).flat_map (move \_ -> still_up c2 at k)
+
+still_up : Cell -> Screen -> String -> Effect () VpilotError HNil
+still_up c at k = suspend $ move \->
+  now = (with_live (&c) (\l -> l.seen)).unwrap_or Screen::Other
+  | now == at && starting (&state_of (&c)) = (c.term.0.write (k.into_bytes ())).flat_map (\_ -> fail $ VpilotError::Io ("the dialog is still up".to_string ()))
+  | _                                      = succeed (())
 
 -- The transcript's new lines: the assistant's text, as Reply events.
 -- Lazy: nothing happens until the effect runs.

@@ -8,7 +8,7 @@
 --   Slot               number, part_of Host
 --   Repository         path (a directory or a clone URL), part_of Host
 --   Branch             name, part_of Repository
---   Session            vpilot_id, dir, backend, ended (the reason)
+--   Session            id (vpilot's session id), dir, backend, ended (the reason)
 --                      runs_on Host     (open while the session lives; `via`: the backend)
 --                      runs_in Slot     (a VM session; open while it lives)
 --                      on_branch Branch
@@ -16,7 +16,7 @@
 --                      waits_for PermissionRequest (open until answered; `answered`: allow)
 --   Turn               part_of Session, prompt, reply | error, outcome (ended, failed, interrupted)
 --   ToolCall           part_of Turn (or Session), tool, tool_use_id
---   PermissionRequest  part_of Turn (or Session), tool, what, allowed
+--   PermissionRequest  part_of Turn (or Session), session Session, tool, what, allowed
 --
 -- `via` and `answered` are statement properties: statements about the
 -- `runs_on` and `waits_for` statements.
@@ -59,7 +59,7 @@ predicates = [
   spec "number" "Slot" "int" true,
   spec "path" "Repository" "str" true,
   spec "part_of" "" "" true,
-  spec "vpilot_id" "Session" "str" true,
+  spec "id" "Session" "str" true,
   spec "dir" "Session" "str" true,
   spec "backend" "Session" "str" true,
   spec "ended" "Session" "str" true,
@@ -78,6 +78,7 @@ predicates = [
   spec "tool_use_id" "ToolCall" "str" true,
   spec "what" "PermissionRequest" "str" true,
   spec "allowed" "PermissionRequest" "bool" true,
+  spec "session" "PermissionRequest" "kind:Session" true,
 ].to_vec ()
 
 -- What a statement points at: something with a key, or a value.
@@ -141,7 +142,7 @@ started known host me id dir backend =
     ops.push (say "host" "name" (text host))
   | _ = ()
   ops.push (make me "Session")
-  ops.push (say me "vpilot_id" (text id))
+  ops.push (say me "id" (text id))
   ops.push (say me "dir" (text dir))
   ops.push (say me "backend" (text backend))
   on = "{me}/runs_on"
@@ -230,6 +231,7 @@ asked known me tool what =
   mut ops = closed known (&"{me}/waits_for")
   ops.push (make (&key) "PermissionRequest")
   ops.push (say (&key) "part_of" (to (&up)))
+  ops.push (say (&key) "session" (to me))
   ops.push (say (&key) "tool" (text tool))
   ops.push (say (&key) "what" (text what))
   ops.push (named (&"{me}/waits_for") me "waits_for" (to (&key)))
@@ -357,6 +359,7 @@ test "a turn, a tool call and a permission prompt: the open edges close when the
   assert! \-> plans[1].contains (&named "s:v1/working_on" "s:v1" "working_on" (to "s:v1/turn"))
   assert! \-> plans[2].contains (&say "s:v1/turn/tool:t1" "part_of" (to "s:v1/turn"))
   assert! \-> plans[3].contains (&named "s:v1/waits_for" "s:v1" "waits_for" (to "s:v1/turn/perm"))
+  assert! \-> plans[3].contains (&say "s:v1/turn/perm" "session" (to "s:v1"))
   assert_eq! \-> plans[4] \-> [say "s:v1/turn/perm" "allowed" (Obj::Flag true), say "s:v1/waits_for" "answered" (Obj::Flag true), Op::End ("s:v1/waits_for".to_string ()), Op::Forget ("s:v1/waits_for".to_string ()), Op::Forget ("s:v1/turn/perm".to_string ())].to_vec ()
   assert! \-> plans[5].contains (&say "s:v1/turn" "reply" (text "OK"))
   assert! \-> plans[5].contains (&Op::End ("s:v1/working_on".to_string ()))

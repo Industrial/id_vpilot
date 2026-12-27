@@ -484,12 +484,12 @@ lived = rust
           let turns = Query::find([v("p"), v("r"), v("o")])
               .when(kind(v("t"), "Turn"))
               .when(edge(v("t"), "part_of", v("s")))
-              .when(edge(v("s"), "vpilot_id", "v1"))
+              .when(edge(v("s"), "id", "v1"))
               .when(edge(v("t"), "prompt", v("p")))
               .when(edge(v("t"), "reply", v("r")))
               .when(edge(v("t"), "outcome", v("o")));
           let running = Query::find([v("id"), v("h")])
-              .when(edge(v("s"), "vpilot_id", v("id")))
+              .when(edge(v("s"), "id", v("id")))
               .when(edge(v("s"), "runs_on", v("x")))
               .when(edge(v("x"), "name", v("h")));
           let waiting = Query::find([v("w")]).when(edge(v("s"), "waits_for", v("r"))).when(edge(v("r"), "what", v("w")));
@@ -509,6 +509,7 @@ lived = rust
               .when(edge(v("x"), "part_of", v("r")))
               .when(edge(v("r"), "path", v("p")));
           let ended = Query::find([v("why")]).when(edge(v("s"), "ended", v("why")));
+          let asked_by = Query::find([v("id")]).when(kind(v("r"), "PermissionRequest")).when(edge(v("r"), "session", v("s"))).when(edge(v("s"), "id", v("id")));
           let at = |ms: i64| AsOf::valid_at(Timestamp(ms));
           let queries = vec![
               turns,
@@ -520,6 +521,7 @@ lived = rust
               tools,
               branch,
               ended,
+              asked_by,
           ];
           let mut eff: Effect<Vec<Vec<String>>, VpilotError, HNil> = succeed(Vec::new());
           for q in queries {
@@ -545,6 +547,7 @@ test "a session's facts become its statements: turns, tools, the permission it w
     assert_eq! \-> r[6] \-> ["\"Bash\" \"t1\"".to_string ()].to_vec ()
     assert_eq! \-> r[7] \-> ["\"b1\" \"/src/thing\"".to_string ()].to_vec ()
     assert_eq! \-> r[8] \-> ["\"prompt_input_exit\"".to_string ()].to_vec ()
+    assert_eq! \-> r[9] \-> ["\"v1\"".to_string ()].to_vec ()
   | got is other = panic! \-> "the session in the graph: {other | ?}"
 
 -- A killed daemon's graph, opened again: the host found, the session it
@@ -560,7 +563,7 @@ reopened dir = rust
           graph_facts(d2, "drakkar".to_string()).flat_map(|again| {
               let had_host = again.keys.try_lock().map(|k| k.contains_key("host")).unwrap_or(false);
               let graph = again.graph.clone();
-              let running = Query::find([v("id")]).when(edge(v("s"), "vpilot_id", v("id"))).when(edge(v("s"), "runs_on", v("_h")));
+              let running = Query::find([v("id")]).when(edge(v("s"), "id", v("id"))).when(edge(v("s"), "runs_on", v("_h")));
               let working = Query::find([v("why")]).when(edge(v("s"), "ended", v("why")));
               let g2 = graph.clone();
               rows_of(graph, running).flat_map(move |r| rows_of(g2, working).map(move |w| (r, w, had_host)))
@@ -620,7 +623,7 @@ over_loopback = rust
       });
       let refused = connect(addr, "wrong").await.is_err();
       let atlas = connect(addr, "t0ken").await.expect("connect");
-      let sessions = || Query::find([v("id")]).when(edge(v("_s"), "vpilot_id", v("id")));
+      let sessions = || Query::find([v("id")]).when(edge(v("_s"), "id", v("id")));
 
       run(g.publish(a_session("v1", 1000).remove(0))).await;
       let now = ids(&run(atlas.query(sessions())).await.rows);
@@ -673,14 +676,14 @@ graph_query at token_file what = rust
       ["sessions"] => vec![
           Query::find([v("s"), v("id"), v("dir"), v("backend")])
               .when(kind(v("s"), "Session"))
-              .when(edge(v("s"), "vpilot_id", v("id")))
+              .when(edge(v("s"), "id", v("id")))
               .when(edge(v("s"), "dir", v("dir")))
               .when(edge(v("s"), "backend", v("backend"))),
           Query::find([v("s"), v("h")]).when(edge(v("s"), "runs_on", v("x"))).when(edge(v("x"), "name", v("h"))),
           Query::find([v("s"), v("why")]).when(edge(v("s"), "ended", v("why"))),
       ],
       ["turns", id] => {
-          let mine = |q: Query| q.when(kind(v("t"), "Turn")).when(edge(v("t"), "part_of", v("s"))).when(edge(v("s"), "vpilot_id", id.to_string()));
+          let mine = |q: Query| q.when(kind(v("t"), "Turn")).when(edge(v("t"), "part_of", v("s"))).when(edge(v("s"), "id", id.to_string()));
           vec![
               mine(Query::find([v("t"), v("prompt")]).when(edge(v("t"), "prompt", v("prompt")))),
               mine(Query::find([v("t"), v("outcome")]).when(edge(v("t"), "outcome", v("outcome")))),

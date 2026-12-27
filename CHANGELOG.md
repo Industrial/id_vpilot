@@ -15,6 +15,14 @@
   bearer is `atlas.HOST`, reading this host's sessions. NixOS options
   `graph`, `graphListen`, `graphToken`.
 - `session_started` facts carry `repo`, `branch` and `slot`.
+- The external CLAUDE.md imports dialog (a project under a CLAUDE.md that
+  imports files outside it) is declined at start-up, like new MCP servers;
+  before, the session waited in its start-up dialog. The multi-select MCP
+  dialog is confirmed with none enabled after Esc clears it, and a start-up
+  dialog's keys are typed again (a second apart, at most eight times) while
+  the dialog they answer is still up: keys typed while it was drawing were lost.
+- The graph's Session has `id` (vpilot's session id); a PermissionRequest has
+  a `session` edge to its Session.
 - id_effect comes from git (the rev with id_effect_graph's remote surface);
   the crates.io crate is built without the graph (`bin/crates-io`).
 
