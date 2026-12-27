@@ -19,7 +19,7 @@ import id_effect::{Concurrency, Deferred, Effect, FiberHandle, HNil, Never, Queu
 
 import serde_json::{Value, json}
 
-import crate::api::{Event, Start, event_json, ok_with, wanted}
+import crate::api::{Event, Request, Start, event_json, ok_with, request_json, wanted}
 import crate::backend::{BackendTool, Term}
 import crate::common::VpilotError
 import crate::common::VpilotError::{Closed, Usage}
@@ -27,7 +27,7 @@ import crate::event::{Hook, HookEvent, name_of, parse_entry, replies_of}
 import crate::fact::{Fact, Facts, Stamped}
 import crate::fsm::{Action, Input, State, awaiting, starting, state_name, step}
 import crate::launch::{COLS, Launch, ROWS, hook_command, session_id}
-import crate::screen::{Policy, Screen, api_errors, partial_of, prompt_keys, recognise, replies}
+import crate::screen::{Choice, Policy, Screen, api_errors, choice_keys, mcp_keys, partial_of, permission_options, prompt_keys, recognise, replies}
 import crate::transcript::{Tally, facts_of}
 
 -- Wall-clock milliseconds, for facts and events.
@@ -343,6 +343,7 @@ act : Daemon -> Cell -> Action -> Effect () VpilotError HNil
 act d c a =
   | a is Action::Keys k && starting (&state_of (&c)) = (c.term.0.write (k.clone ().into_bytes ())).flat_map (move \_ -> nudged c k)
   | a is Action::Keys k   = c.term.0.write (k.into_bytes ())
+  | a is Action::Type ks  = typed (c.term.clone ()) ks
   | a is Action::ReadTranscript = (transcribed d c).map (\_ -> ())
   | a is Action::AwaitReply     = awaited_reply d c
   | a is Action::Report m        = (publish d c (Event::Failed m)).widen ()
@@ -688,13 +689,39 @@ interrupt d id =
     | !matches!(state_of (&c), State::Running | State::AwaitingPermission(_, _)) = fail $ Usage "{id} has no turn running"
     | _ = (apply d c Input::Interrupted).map (move \_ -> ok_with (json!({"id": id})))
 
--- answer: allow or deny the pending permission prompt, or the MCP dialog.
-pub answer : Daemon -> String -> bool -> Effect Value VpilotError HNil
-answer d id allow =
+-- answer: the pending permission prompt (allow, always, deny, or deny with a
+-- reason: the keys read off the prompt as drawn), or the MCP dialog (allow
+-- or always takes its servers, deny rejects them).
+pub answer : Daemon -> String -> Choice -> Effect Value VpilotError HNil
+answer d id choice =
   | cell_of (&d) (&id) is Err e = fail e
   | cell_of (&d) (&id) is Ok c  =
-    | !awaiting (&state_of (&c)) = fail $ Usage "{id} has no prompt to answer (a permission prompt or the MCP dialog)"
-    | _                          = (apply d c (Input::Answered allow)).map (move \_ -> ok_with (json!({"id": id, "allow": allow})))
+    s = state_of $ &c
+    shown = text_now $ &c
+    keys = keys_for (&s) (&shown) (&choice)
+    reply = answer_reply (&id) (&choice)
+    | !awaiting (&s) = fail $ Usage "{id} has no prompt to answer (a permission prompt or the MCP dialog)"
+    | keys is Err why = fail $ Usage "{id}: {why}"
+    | _               = (apply d c (Input::Answered choice (keys.unwrap_or_default ()))).map (move \_ -> ok_with reply)
+
+keys_for : &State -> &str -> &Choice -> Result (Vec String) String
+keys_for s shown choice =
+  | s is State::AwaitingPermission _ _ = choice_keys shown choice
+  | choice is Choice::Because _        = Err $ "the MCP dialog takes no reason".to_string ()
+  | _                                  = Ok $ [mcp_keys (*choice != Choice::Deny)].to_vec ()
+
+answer_reply : &str -> &Choice -> Value
+answer_reply id c =
+  mut v = (request_json (&Request::Answer (id.to_string ()) (c.clone ())))
+  | v.as_object_mut () is Some o =
+    o.remove "op"
+    ()
+  | _ = ()
+  v
+
+-- The terminal's text now.
+text_now : &Cell -> String
+text_now c = ((c.parser.lock ().ok ()).map (\p -> p.screen ().contents ())).unwrap_or_default ()
 
 -- keys: raw keys, for a dialog vpilot does not know.
 pub keys : Daemon -> String -> String -> Effect Value VpilotError HNil
@@ -706,8 +733,20 @@ summary_of : &Cell -> Value
 summary_of c =
   got = with_live c (\l -> (state_name (&l.state), l.claude_session.clone (), l.transcript.clone (), pending_of (&l.state)))
   (state, claude, transcript, pending) = got.unwrap_or ((state_name (&State::Stopped (String::new ())), String::new (), String::new (), Value::Null))
+  pending = with_options pending (&text_now c)
   slot = (c.launch.vm.clone ()).map (\g -> g.slot)
   json!({"id": c.launch.id, "dir": c.launch.dir, "backend": c.launch.backend, "branch": c.launch.branch, "slot": slot, "state": state, "claude_session": claude, "transcript": transcript, "permission": pending})
+
+-- The pending prompt, with its options as drawn (what `always` takes).
+with_options : Value -> &str -> Value
+with_options pending shown =
+  mut v = pending
+  labels = (permission_options shown).0
+  | v.as_object_mut () is Some o =
+    o.insert ("options".to_string ()) (Value::from labels)
+    ()
+  | _ = ()
+  v
 
 pending_of : &State -> Value
 pending_of s =
@@ -925,7 +964,7 @@ scenario sc d =
     seen.push(state_now(&d, &id));
     ~ingest(d.clone(), hook_line(&id, "permission-PermissionRequest"));
     seen.push(state_now(&d, &id));
-    let refused = ~answer(d.clone(), id.clone(), false);
+    let refused = ~answer(d.clone(), id.clone(), Choice::Deny);
     seen.push(state_now(&d, &id));
     let (_w, history, _live) = ~watch(d.clone(), id.clone(), false);
     ~out.offer::<VpilotError, HNil>(None);
@@ -955,8 +994,8 @@ test "a whole session against a scripted terminal: dialogs, a turn, a permission
     assert_eq! \-> listed["sessions"][0]["claude_session"] \-> "73383f5f-1079-45e7-a406-f3f4bd566f24"
     assert_eq! \-> after["sessions"].as_array ().map (\a -> a.len ()) \-> Some 0
     kinds = ((recorded_of (&rec)).iter ().map (\f -> (kind_of (&f.fact)).to_string ())).collect () : Vec String
-    assert! \-> kinds.contains (&"said".to_string ()) && kinds.contains (&"usage".to_string ())
-    hooks = ((kinds.iter ().filter (\k -> *k != "said" && *k != "usage")).cloned ()).collect () : Vec String
+    assert! \-> kinds.contains (&"said".to_string ()) && kinds.contains (&"usage".to_string ()) && kinds.contains (&"mode_set".to_string ())
+    hooks = ((kinds.iter ().filter (\k -> !matches!(k.as_str (), "said" | "usage" | "mode_set" | "model_set"))).cloned ()).collect () : Vec String
     assert_eq! \-> hooks \-> (["session_started", "turn_started", "turn_ended", "permission_requested", "permission_answered", "session_ended"].map (\k -> k.to_string ())).to_vec ()
     launched = crate::backend::launched_of $ &sc
     assert_eq! \-> launched[0].settings \-> "/run/v/sessions/v5-1/settings.json"
@@ -1173,3 +1212,12 @@ test "a prompt sent while a turn runs is queued and sent when the turn ends; an 
     assert! \-> kinds.contains (&"turn_interrupted".to_string ())
     assert! \-> kinds.contains (&"dequeued".to_string ())
   | exit is other = panic! \-> "the queued prompt: {other | ?}"
+
+test "an answer's keys: read off the permission prompt; the MCP dialog takes no reason"
+  shown = " Do you want to proceed?\n ❯ 1. Yes\n   2. Yes, and don't ask again for ls commands\n   3. No\n\n Esc to cancel · Tab to amend"
+  waiting = State::AwaitingPermission ("Bash".to_string ()) ("ls".to_string ())
+  assert_eq! \-> keys_for (&waiting) shown (&Choice::Always) \-> Ok ([crate::screen::DOWN.to_string (), crate::screen::ENTER.to_string ()].to_vec ())
+  mcp = State::Dialog ("mcp".to_string ())
+  assert_eq! \-> keys_for (&mcp) "" (&Choice::Always) \-> Ok ([crate::screen::ENTER.to_string ()].to_vec ())
+  assert! \-> (keys_for (&mcp) "" (&Choice::Because ("x".to_string ()))).is_err ()
+  assert_eq! \-> answer_reply "v1" (&Choice::Because ("x".to_string ())) \-> json!({"id": "v1", "allow": false, "reason": "x"})

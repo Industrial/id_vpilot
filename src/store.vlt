@@ -534,7 +534,7 @@ a_session id t = [
   stamped id (t + 10) (Fact::TurnStarted ("reply with OK".to_string ())),
   stamped id (t + 20) (Fact::ToolCall ("Bash".to_string ()) ("t1".to_string ())),
   stamped id (t + 30) (Fact::PermissionRequested ("Bash".to_string ()) ("touch a".to_string ())),
-  stamped id (t + 40) (Fact::PermissionAnswered true),
+  stamped id (t + 40) (Fact::PermissionAnswered true false (String::new ())),
   stamped id (t + 50) (Fact::TurnEnded ("OK".to_string ())),
   stamped id (t + 60) (Fact::SessionEnded ("prompt_input_exit".to_string ())),
 ].to_vec ()
@@ -776,6 +776,9 @@ graph_query at token_file what = rust
               .when(edge(v("s"), "backend", v("backend"))),
           Query::find([v("s"), v("h")]).when(edge(v("s"), "runs_on", v("x"))).when(edge(v("x"), "name", v("h"))),
           Query::find([v("s"), v("why")]).when(edge(v("s"), "ended", v("why"))),
+          Query::find([v("s"), v("m")]).when(kind(v("s"), "Session")).when(edge(v("s"), "model", v("m"))),
+          Query::find([v("s"), v("e")]).when(edge(v("s"), "effort", v("e"))),
+          Query::find([v("s"), v("p")]).when(edge(v("s"), "permission_mode", v("p"))),
       ],
       ["turns", id] => {
           let mine = |q: Query| q.when(kind(v("t"), "Turn")).when(edge(v("t"), "part_of", v("s"))).when(edge(v("s"), "id", id.to_string()));
@@ -838,6 +841,9 @@ graph_query at token_file what = rust
                           "id": cols[0], "dir": cols[1], "backend": cols[2],
                           "runs_on": rest[0].get(k).map(|c| c[0].clone()),
                           "ended": rest[1].get(k).map(|c| c[0].clone()),
+                          "model": rest[2].get(k).map(|c| c[0].clone()),
+                          "effort": rest[3].get(k).map(|c| c[0].clone()),
+                          "permission_mode": rest[4].get(k).map(|c| c[0].clone()),
                       })
                   } else {
                       serde_json::json!({

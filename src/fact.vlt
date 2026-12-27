@@ -19,7 +19,7 @@ pub data Fact
   | TurnFailed String
   | ToolCall String String
   | PermissionRequested String String
-  | PermissionAnswered bool
+  | PermissionAnswered bool bool String
   | SessionEnded String
   | TurnInterrupted
   | Said String String
@@ -34,12 +34,14 @@ pub data Fact
   | Opened String u64
   | Queued u64 String
   | Dequeued u64
+  | ModeSet String
+  | ModelSet String String
 
 -- SessionStarted: the directory it runs in, the backend, the repository it
 -- was started from (a directory or a URL), the branch and the slot, where known. TurnStarted: the prompt.
 -- TurnEnded: the last assistant message. TurnFailed: the API error that
 -- ended the turn instead. ToolCall: the tool and its
--- tool_use_id. PermissionRequested: the tool and what it asks. SessionEnded:
+-- tool_use_id. PermissionRequested: the tool and what it asks. PermissionAnswered: allowed, always (the prompt's always-allow option), and the reason given with a no ("" for none). SessionEnded:
 -- why.
 --
 -- From the transcript (`src/transcript.vlt`), stamped with the line's own
@@ -57,6 +59,9 @@ pub data Fact
 -- request (URL, number) a Bash call's output showed.
 -- Queued / Dequeued: a prompt held while a turn ran (its number and text),
 -- and sent.
+-- ModeSet: the permission mode (default, acceptEdits, plan, auto, …) as a
+-- `permission-mode` line sets it. ModelSet: the model and effort the
+-- assistant lines name, when either changes.
 
 -- A fact about one vpilot session, at a time (milliseconds since the epoch).
 @derive Debug Clone PartialEq Eq
@@ -73,7 +78,7 @@ kind_of f =
   | f is Fact::TurnFailed _            = "turn_failed"
   | f is Fact::ToolCall _ _            = "tool_call"
   | f is Fact::PermissionRequested _ _ = "permission_requested"
-  | f is Fact::PermissionAnswered _    = "permission_answered"
+  | f is Fact::PermissionAnswered _ _ _ = "permission_answered"
   | f is Fact::SessionEnded _          = "session_ended"
   | f is Fact::TurnInterrupted         = "turn_interrupted"
   | f is Fact::Said _ _                = "said"
@@ -88,6 +93,8 @@ kind_of f =
   | f is Fact::Opened _ _              = "opened"
   | f is Fact::Queued _ _              = "queued"
   | f is Fact::Dequeued _              = "dequeued"
+  | f is Fact::ModeSet _               = "mode_set"
+  | f is Fact::ModelSet _ _            = "model_set"
 
 fields_of : &Fact -> serde_json::Value
 fields_of f =
@@ -97,7 +104,7 @@ fields_of f =
   | f is Fact::TurnFailed message          = serde_json::json!({"error": message})
   | f is Fact::ToolCall tool id             = serde_json::json!({"tool": tool, "tool_use_id": id})
   | f is Fact::PermissionRequested tool what = serde_json::json!({"tool": tool, "what": what})
-  | f is Fact::PermissionAnswered allow     = serde_json::json!({"allow": allow})
+  | f is Fact::PermissionAnswered allow always reason = serde_json::json!({"allow": allow, "always": always, "reason": reason})
   | f is Fact::SessionEnded reason          = serde_json::json!({"reason": reason})
   | f is Fact::TurnInterrupted               = serde_json::json!({})
   | f is Fact::Said role text               = serde_json::json!({"role": role, "text": text})
@@ -112,6 +119,8 @@ fields_of f =
   | f is Fact::Opened url n                 = serde_json::json!({"url": url, "number": n})
   | f is Fact::Queued n text                = serde_json::json!({"n": n, "text": text})
   | f is Fact::Dequeued n                   = serde_json::json!({"n": n})
+  | f is Fact::ModeSet mode                 = serde_json::json!({"mode": mode})
+  | f is Fact::ModelSet model effort        = serde_json::json!({"model": model, "effort": effort})
 
 -- A fact as one JSON object: `{"session", "at_ms", "kind", ...fields}`.
 pub fact_json : &Stamped -> serde_json::Value
