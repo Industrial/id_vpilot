@@ -464,7 +464,7 @@ dependencies = [
 
 [[package]]
 name = "id_vpilot"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "id_effect",
  "id_effect_cli",
