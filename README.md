@@ -145,7 +145,7 @@ implementation.
 ```nix
 {
   inputs.id_vpilot = {
-    url = "github:Industrial/id_vpilot/v0.1.0";
+    url = "github:Industrial/id_vpilot/v0.2.0";
     inputs.nixpkgs.follows = "nixpkgs";
   };
   # in a host's configuration:
