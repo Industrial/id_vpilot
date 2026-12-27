@@ -342,7 +342,7 @@ without it (`bin/crates-io`), and there `--graph` does nothing.
 ```nix
 {
   inputs.id_vpilot = {
-    url = "github:Industrial/id_vpilot/v0.6.2";
+    url = "github:Industrial/id_vpilot/v0.7.0";
     inputs.nixpkgs.follows = "nixpkgs";
   };
   # in a host's configuration:
@@ -370,7 +370,7 @@ cargo install id_vpilot
 ```
 
 The crates.io crate has no graph (its id_effect_graph dependency is git-only for
-now); `cargo install --git https://github.com/Industrial/id_vpilot --tag v0.6.2`
+now); `cargo install --git https://github.com/Industrial/id_vpilot --tag v0.7.0`
 or the flake has it.
 
 ## Development

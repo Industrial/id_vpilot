@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.7.0 (2026-12-27)
+
+- Branching conversations: `fork ID [TURN]`, `resume ID`, `retry ID TURN`
+  and `edit ID TURN TEXT` (API ops and CLI verbs) start a new session from
+  another one's conversation, running or ended, with
+  `claude --resume … --fork-session`. A fork or redo at a turn resumes a copy
+  of the transcript cut there; retry and edit type the prompt once the branch
+  is idle. `turns ID` lists a session's turns by prompt uuid. Ended sessions
+  keep their origin in `STATE_DIR/origins/`. VM sessions are not branched
+  yet (#28).
+- Graph: `Turn` `prompt_uuid`; `Session` `forked_from` → Turn (or Session)
+  and `resumed_from` → Session; a branch's first Turn `edits` / `retries` →
+  the Turn it redoes. Facts `prompted` and `forked`. `graph sessions` and
+  `graph turns` show them.
+- Fixed: a background subagent's permission prompt, allowed while its
+  session was idle, left the session `running`.
+
 ## 0.6.2 (2026-12-27)
 
 - Exact partial text: vpilot's hooks add Claude Code's MessageDisplay hook,
