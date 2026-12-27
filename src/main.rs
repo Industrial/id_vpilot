@@ -1,5 +1,4 @@
-//! Entry point. The program comes with the first release.
+//! Entry point: the program is Voltaic (`src/app.vlt`).
 fn main() -> std::process::ExitCode {
-    eprintln!("vpilot: not yet");
-    std::process::ExitCode::FAILURE
+    id_vpilot::app::main_code()
 }

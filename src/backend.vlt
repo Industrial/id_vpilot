@@ -1,0 +1,326 @@
+-- Where a session runs: the backend seam. A backend is
+--
+--   a PTY-ish byte stream   `spawn` gives a `Terminal`: read what claude
+--                           draws, write keys, hang up
+--   a hook event channel    `prepare` writes vpilot's settings with the hook
+--                           command the session's hooks run; that command
+--                           hands each event to the daemon's hook socket
+--   a transcript reader     `transcript` reads the session's JSONL from an offset
+--
+-- `Host` is the backend for this machine: claude in a PTY of the daemon's.
+-- A VM backend (vagent's microVMs) implements the same class: its `spawn`
+-- attaches to the guest's terminal, its `prepare` points the hooks at a vsock
+-- forwarder, its `transcript` reads the guest's share.
+--
+-- `Scripted` is the backend for tests: a terminal that plays recorded screens
+-- and records what was typed, a transcript held in memory.
+
+import std::collections::VecDeque
+import std::fs
+import std::io::{Read, Seek, SeekFrom}
+import std::os::unix::fs::PermissionsExt
+import std::sync::{Arc, Mutex}
+
+import id_effect::{Effect, HNil, Never, Queue, fail, succeed, suspend}
+
+import crate::common::VpilotError
+import crate::common::VpilotError::{Io, Spawn, Usage}
+import crate::common::lifted
+import crate::event::complete_lines
+import crate::launch::{Launch, claude_argv, clean_env, settings_json, valid_branch, worktree_of}
+
+-- A terminal with a program on its other end.
+pub class Terminal
+  read : &Self -> Effect (Option (Vec u8)) VpilotError HNil
+  write : &Self -> Vec u8 -> Effect () VpilotError HNil
+  hang_up : &Self -> Effect String Never HNil
+
+-- read: the next bytes the program wrote; None once it has gone.
+-- write: bytes for the program, as keys.
+-- hang_up: end the program if it is still there, reap it, and say how it ended.
+
+pub newtype Term = Term (pub Arc (dyn Terminal + Send + Sync))
+
+instance Clone Term
+  clone : &Self -> Self
+  clone it = Term $ Arc::clone $ &it.0
+
+pub class Backend
+  name : &Self -> String
+  prepare : &Self -> Launch -> Effect Launch VpilotError HNil
+  spawn : &Self -> Launch -> Effect Term VpilotError HNil
+  transcript : &Self -> String -> usize -> Effect (Vec String, usize) VpilotError HNil
+  release : &Self -> Launch -> Effect () Never HNil
+
+-- name: what `start --backend` calls it.
+-- prepare: the session's workspace (a git worktree for a branch) and settings
+--   file; the launch as it will be spawned.
+-- spawn: claude, started in its terminal.
+-- transcript: the complete lines of a transcript from a byte offset, and the next offset.
+-- release: whatever prepare made that is the session's alone (the settings),
+--   however the session ended. A worktree is the operator's work and stays.
+
+pub newtype BackendTool = BackendTool (pub Arc (dyn Backend + Send + Sync))
+
+instance Clone BackendTool
+  clone : &Self -> Self
+  clone it = BackendTool $ Arc::clone $ &it.0
+
+-- The host: claude in a PTY of the daemon's own.
+@derive Debug Clone
+pub data Host
+  pub state_dir String
+  pub git       String
+
+pub host : String -> String -> Host
+host state_dir git = Host {
+  state_dir,
+  git,
+}
+
+-- The settings file's directory, private to the operator.
+written_settings : &Launch -> Result () String
+written_settings l =
+  dir = ((std::path::Path::new (&l.settings)).parent ()).map (\p -> p.to_path_buf ())
+  | dir is Some d =
+    ((fs::create_dir_all (&d)).map_err (\e -> "creating {d.display ()}: {e}"))?
+    ((fs::set_permissions (&d) (fs::Permissions::from_mode 0o700)).map_err (\e -> "chmod {d.display ()}: {e}"))?
+  | _ = ()
+  (fs::write (&l.settings) (settings_json (&l.hook_command))).map_err (\e -> "writing {l.settings}: {e}")
+
+ran_git : &str -> Vec String -> Result () String
+ran_git git args =
+  out = (((((std::process::Command::new git).args (&args)).stdin (std::process::Stdio::null ())).output ()).map_err (\e -> "running {git}: {e}"))?
+  | out.status.success () = Ok ()
+  | _                     = Err "{git} {args.join " "}: {(String::from_utf8_lossy (&out.stderr)).trim ()}"
+
+-- A branch: a new worktree of the directory, on the branch (made from HEAD
+-- when it does not exist yet).
+worktree : &Host -> &Launch -> String -> Result String String
+worktree h l branch =
+  (valid_branch $ &branch)?
+  path = worktree_of (&h.state_dir) (&l.id)
+  made = ran_git (&h.git) $ ["-C".to_string (), l.dir.clone (), "worktree".to_string (), "add".to_string (), "-b".to_string (), branch.clone (), path.clone ()].to_vec ()
+  | made.is_ok () = Ok path
+  | _             =
+    (ran_git (&h.git) $ ["-C".to_string (), l.dir.clone (), "worktree".to_string (), "add".to_string (), path.clone (), branch].to_vec ())?
+    Ok path
+
+prepared : Host -> Launch -> Result Launch String
+prepared h l =
+  | !(std::path::Path::new (&l.dir)).is_dir () =
+    return Err "{l.dir} is not a directory"
+  mut out = l.clone ()
+  | l.branch.clone () is Some b = out.dir := (worktree (&h) (&l) b)?
+  | _                           = ()
+  (written_settings $ &out)?
+  Ok out
+
+-- The lines of `path` from byte `offset`.
+read_from : &str -> usize -> Result (Vec String, usize) String
+read_from path offset =
+  mut file = ((fs::File::open path).map_err (\e -> "opening {path}: {e}"))?
+  len = ((file.metadata ()).map (\m -> m.len ())).unwrap_or 0
+  at = (u64::try_from offset).unwrap_or 0
+  | len <= at =
+    return Ok (Vec::new (), offset)
+  ((file.seek (SeekFrom::Start at)).map_err (\e -> "seeking {path}: {e}"))?
+  mut text = String::new ()
+  ((file.read_to_string (&mut text)).map_err (\e -> "reading {path}: {e}"))?
+  (lines, used) = complete_lines (&text) 0
+  Ok (lines, offset + used)
+
+name (it Host) = "host".to_string ()
+
+prepare (it Host) l =
+  h = it.clone ()
+  suspend $ move \-> lifted $ (prepared h l).map_err (\e -> Usage e)
+
+spawn (it Host) l = spawned l
+
+transcript (it Host) path offset = suspend $ move \-> lifted $ (read_from (&path) offset).map_err (\e -> Io e)
+
+release (it Host) l =
+  settings = l.settings.clone ()
+  suspend $ move \->
+    | (std::path::Path::new (&settings)).parent () is Some d = (fs::remove_dir_all d).ok ()
+    | _                                                      = None
+    succeed (())
+
+-- The live terminal: the PTY's two halves and the child.
+pub data HostTerm
+  reader (Arc (tokio::sync::Mutex pty_process::OwnedReadPty))
+  writer (Arc (tokio::sync::Mutex pty_process::OwnedWritePty))
+  child  (Arc (tokio::sync::Mutex tokio::process::Child))
+
+-- claude in a new PTY, in the launch's directory, with the clean environment.
+-- Inside `from_async`: registering the PTY needs the runtime's reactor.
+spawned : Launch -> Effect Term VpilotError HNil
+spawned l =
+  argv = claude_argv $ &l
+  env  = clean_env $ std::env::vars ().collect ()
+  rust
+    id_effect::from_async(move || async move {
+        let (pty, pts) = pty_process::open().map_err(|e| Spawn(format!("opening a pty: {e}")))?;
+        pty.resize(pty_process::Size::new(l.rows, l.cols)).map_err(|e| Spawn(format!("sizing the pty: {e}")))?;
+        let child = pty_process::Command::new(&argv[0])
+            .args(&argv[1..])
+            .env_clear()
+            .envs(env)
+            .current_dir(&l.dir)
+            .kill_on_drop(true)
+            .spawn(pts)
+            .map_err(|e| Spawn(format!("starting {}: {e}", argv[0])))?;
+        let (reader, writer) = pty.into_split();
+        let term: Arc<dyn Terminal + Send + Sync> = Arc::new(HostTerm {
+            reader: Arc::new(tokio::sync::Mutex::new(reader)),
+            writer: Arc::new(tokio::sync::Mutex::new(writer)),
+            child: Arc::new(tokio::sync::Mutex::new(child)),
+        });
+        Ok(Term(term))
+    })
+
+read (it HostTerm) =
+  r = Arc::clone $ &it.reader
+  rust
+    id_effect::from_async(move || async move {
+        use tokio::io::AsyncReadExt;
+        let mut buf = vec![0u8; 65536];
+        let mut half = r.lock().await;
+        // EIO is how Linux reports a PTY whose other end has closed.
+        match half.read(&mut buf).await {
+            Ok(0) | Err(_) => Ok(None),
+            Ok(n) => {
+                buf.truncate(n);
+                Ok(Some(buf))
+            }
+        }
+    })
+
+write (it HostTerm) bytes =
+  w = Arc::clone $ &it.writer
+  rust
+    id_effect::from_async(move || async move {
+        use tokio::io::AsyncWriteExt;
+        let mut half = w.lock().await;
+        half.write_all(&bytes).await.map_err(|e| Io(format!("writing to the terminal: {e}")))?;
+        half.flush().await.map_err(|e| Io(format!("writing to the terminal: {e}")))
+    })
+
+hang_up (it HostTerm) =
+  c = Arc::clone $ &it.child
+  rust
+    id_effect::from_async(move || async move {
+        let mut child = c.lock().await;
+        if let Ok(Some(status)) = child.try_wait() {
+            return Ok(status.to_string());
+        }
+        let _ = child.start_kill();
+        Ok(match child.wait().await {
+            Ok(status) => status.to_string(),
+            Err(e) => format!("lost: {e}"),
+        })
+    })
+
+-- A scripted terminal: `read` takes the next chunk from `output` (None ends
+-- the program), every `write` is kept in `typed`.
+@derive Clone
+pub data ScriptedTerm
+  pub output (Queue (Option (Vec u8)))
+  pub typed  (Arc (Mutex (Vec String)))
+
+pub typed_of : &ScriptedTerm -> Vec String
+typed_of t = (t.typed.lock ().map (\v -> v.clone ())).unwrap_or_default ()
+
+read (it ScriptedTerm) =
+  q = it.output.clone ()
+  (q.take ()).catch (\_ -> succeed None)
+
+write (it ScriptedTerm) bytes =
+  | it.typed.lock () is Ok held =
+    mut v = held
+    v.push ((String::from_utf8_lossy (&bytes)).to_string ())
+    succeed (())
+  | _ = succeed (())
+
+hang_up (it ScriptedTerm) =
+  q = it.output.clone ()
+  (q.offer None).map (\_ -> "hung up".to_string ())
+
+-- A scripted backend: spawns its one terminal, with a transcript of `lines`.
+@derive Clone
+pub data Scripted
+  pub term     ScriptedTerm
+  pub lines    (Arc (Mutex (Vec String)))
+  pub launched (Arc (Mutex (VecDeque Launch)))
+  pub refuse   bool
+
+pub scripted : Scripted
+scripted = Scripted {
+  term = ScriptedTerm {
+    output = Queue::unbounded (),
+    typed = Arc::new $ Mutex::new $ Vec::new (),
+  },
+  lines = Arc::new $ Mutex::new $ Vec::new (),
+  launched = Arc::new $ Mutex::new $ VecDeque::new (),
+  refuse = false,
+}
+
+pub launched_of : &Scripted -> Vec Launch
+launched_of s = (s.launched.lock ().map (\v -> v.iter ().cloned ().collect ())).unwrap_or_default ()
+
+name (it Scripted) = "scripted".to_string ()
+
+prepare (it Scripted) l =
+  | it.launched.lock () is Ok held =
+    mut v = held
+    v.push_back (l.clone ())
+    succeed l
+  | _ = succeed l
+
+spawn (it Scripted) _l =
+  t = it.term.clone ()
+  | it.refuse = fail $ Spawn $ "scripted refusal".to_string ()
+  | _         = succeed $ Term $ Arc::new t
+
+transcript (it Scripted) _path offset =
+  lines = (it.lines.lock ().map (\v -> v.clone ())).unwrap_or_default ()
+  | offset >= lines.len () = succeed (Vec::new (), offset)
+  | _                      = succeed (((lines.get (std::ops::RangeFrom { start = offset })).unwrap_or (&[])).to_vec (), lines.len ())
+
+release (it Scripted) _l = succeed (())
+
+test "a transcript is read in complete lines from an offset"
+  dir = (std::env::temp_dir ()).join "vpilot-transcript-{std::process::id ()}"
+  (fs::create_dir_all $ &dir).expect "scratch"
+  p = (dir.join "t.jsonl").to_string_lossy ().to_string ()
+  (fs::write (&p) "\u{7b}\"a\":1\u{7d}\n\u{7b}\"b\":").expect "write"
+  (first, at) = (read_from (&p) 0).expect "read"
+  assert_eq! \-> first.len () \-> 1
+  (fs::write (&p) "\u{7b}\"a\":1\u{7d}\n\u{7b}\"b\":2\u{7d}\n").expect "write"
+  (second, at2) = (read_from (&p) at).expect "read"
+  assert_eq! \-> second \-> ["\u{7b}\"b\":2\u{7d}".to_string ()].to_vec ()
+  assert_eq! \-> at2 \-> 16
+  (fs::remove_dir_all $ &dir).ok ()
+
+test "the host writes a private settings file with only the hooks"
+  dir = (std::env::temp_dir ()).join "vpilot-settings-{std::process::id ()}"
+  l = crate::launch::Launch {
+    id = "v1-1".to_string (),
+    dir = dir.to_string_lossy ().to_string (),
+    branch = None,
+    backend = "host".to_string (),
+    claude = "claude".to_string (),
+    args = Vec::new (),
+    settings = (dir.join "s/settings.json").to_string_lossy ().to_string (),
+    hook_command = "vpilot hook".to_string (),
+    rows = 40,
+    cols = 120,
+  }
+  (fs::create_dir_all $ &dir).expect "scratch"
+  out = (prepared (host ((dir.to_string_lossy ()).to_string ()) ("git".to_string ())) l).expect "prepared"
+  text = (fs::read_to_string $ &out.settings).expect "settings"
+  assert! \-> text.contains "vpilot hook"
+  mode = ((fs::metadata (dir.join "s")).expect "meta").permissions ().mode ()
+  assert_eq! \-> mode % 512 \-> 448
+  (fs::remove_dir_all $ &dir).ok ()

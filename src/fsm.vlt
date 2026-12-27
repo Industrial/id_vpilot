@@ -36,6 +36,9 @@ pub data Input
 pub data Action
   = Keys String
   | ReadTranscript
+  -- Read the transcript until the turn's reply is in it: at Stop, Claude
+  -- Code may not have written the assistant's line yet.
+  | AwaitReply
   | Record Fact
 
 -- The state's name in the API.
@@ -71,7 +74,7 @@ hooked s h =
   | h is Hook::PreToolUse tool id          = (running_from s, [Action::Record (Fact::ToolCall tool id)].to_vec ())
   | h is Hook::PostToolUse _ _             = (State::Running, [Action::ReadTranscript].to_vec ())
   | h is Hook::PermissionRequest tool what = (State::AwaitingPermission (tool.clone ()) (what.clone ()), [Action::Record (Fact::PermissionRequested tool what)].to_vec ())
-  | h is Hook::Stop text                   = (State::Idle, [Action::ReadTranscript, Action::Record (Fact::TurnEnded text)].to_vec ())
+  | h is Hook::Stop text                   = (State::Idle, [Action::AwaitReply, Action::Record (Fact::TurnEnded text)].to_vec ())
   | h is Hook::SessionEnd reason           = (State::Stopped reason, [Action::ReadTranscript].to_vec ())
   | _                                      = (s, Vec::new ())
 
@@ -132,7 +135,7 @@ test "a turn: prompt, tool call, stop"
   assert! \-> acts.contains (&Action::Record (Fact::TurnStarted ("hi".to_string ())))
   assert! \-> acts.contains (&Action::Record (Fact::ToolCall ("Bash".to_string ()) ("t1".to_string ())))
   assert! \-> acts.contains (&Action::Record (Fact::TurnEnded ("OK".to_string ())))
-  assert! \-> acts.contains (&Action::ReadTranscript)
+  assert! \-> acts.contains (&Action::AwaitReply)
 
 test "a permission prompt waits for the operator; allow types Enter, deny Esc"
   base = [Input::Seen Screen::Ready, Input::Hooked (Hook::UserPromptSubmit ("x".to_string ())), Input::Hooked (Hook::PreToolUse ("Bash".to_string ()) ("t".to_string ())), Input::Hooked (Hook::PermissionRequest ("Bash".to_string ()) ("touch a".to_string ())), Input::Seen Screen::Permission].to_vec ()

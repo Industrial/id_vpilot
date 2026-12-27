@@ -6,6 +6,10 @@
 //! `event` (hook events, transcript lines), `fsm` (the session state
 //! machine), `launch` (the command line, environment and hooks-only
 //! settings), `api` (the socket's lines) and `fact` (facts and their sink).
+//!
+//! Around it: `backend` (the Backend and Terminal capabilities, host and
+//! scripted), `daemon` (sessions as acquire/use/release, every request),
+//! `server` (the sockets), `cli` (options) and `app` (the program).
 
 // Lints on the *shape* of Voltaic's emitted Rust, not on decisions in the
 // source (the set the id_v* tools share).
@@ -41,3 +45,8 @@ voltaic!(fact);
 voltaic!(fsm);
 voltaic!(launch);
 voltaic!(api);
+voltaic!(backend);
+voltaic!(daemon);
+voltaic!(server);
+voltaic!(cli);
+voltaic!(app);
