@@ -67,6 +67,26 @@ dialog_keys p s =
   | s is Screen::Mcp && p.mcp           = Some $ ENTER.to_string ()
   | _                                   = None
 
+-- The keys that answer the MCP-approval dialog: Enter takes the selected
+-- first option (this and all future servers of the project), Esc rejects all.
+pub mcp_keys : bool -> String
+mcp_keys allow =
+  | allow = ENTER.to_string ()
+  | _     = ESC.to_string ()
+
+-- The API errors on the screen (Claude Code shows `API Error: …` under the
+-- turn it ended): how many lines show one, and the last of them.
+pub api_errors : &str -> (usize, String)
+api_errors text =
+  shown = ((text.lines ().filter_map (\l -> api_error_in l)).collect ()) : Vec String
+  (shown.len (), (shown.last ().cloned ()).unwrap_or_default ())
+
+api_error_in : &str -> Option String
+api_error_in line =
+  at = line.find "API Error"
+  | at is Some i = (line.get (std::ops::RangeFrom { start = i })).map (\t -> t.trim_end ().to_string ())
+  | _            = None
+
 -- The keys that answer a permission prompt: Enter takes the selected
 -- "1. Yes"; Esc cancels, which Claude Code reports as an interrupted turn.
 pub permission_keys : bool -> String
@@ -152,3 +172,14 @@ test "vt100 renders a recorded dialog the recognisers know"
   mut p = vt100::Parser::new 40 120 0
   p.process ("\u{1b}[2J\u{1b}[1;1H Accessing workspace:\r\n ❯ No, exit\r\n   Yes, I trust this folder\r\n".as_bytes ())
   assert_eq! \-> recognise (&text_of (p.screen ())) \-> Screen::Trust false
+
+test "an API error under the input box is found, and counted"
+  text = (std::fs::read_to_string "{env!("CARGO_MANIFEST_DIR")}/src/fixtures/screens/api-error.txt").expect "fixture"
+  assert_eq! \-> recognise (&text) \-> Screen::Ready
+  assert_eq! \-> api_errors (&text) \-> (1, "API Error: 401 Invalid bearer token".to_string ())
+  idle = (std::fs::read_to_string "{env!("CARGO_MANIFEST_DIR")}/src/fixtures/screens/idle.txt").expect "fixture"
+  assert_eq! \-> api_errors (&idle) \-> (0, String::new ())
+
+test "the MCP dialog: Enter takes the servers, Esc rejects them"
+  assert_eq! \-> mcp_keys true \-> ENTER
+  assert_eq! \-> mcp_keys false \-> ESC

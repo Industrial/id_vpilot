@@ -9,7 +9,7 @@
 -- environment is the daemon's, minus Claude Code's session markers.
 
 -- The hook events vpilot listens to.
-pub const HOOK_EVENTS : [&str; 8] = ["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "PermissionRequest", "Notification", "Stop", "SessionEnd"]
+pub const HOOK_EVENTS : [&str; 9] = ["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "PermissionRequest", "Notification", "Stop", "StopFailure", "SessionEnd"]
 
 -- Seconds Claude Code gives a hook. `vpilot hook` hands its event to a local
 -- socket and exits; it never holds a turn up for long.

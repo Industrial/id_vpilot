@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.3.0 (2026-12-27)
+
+- A turn that an API error ends is back to `idle`: the `StopFailure` hook
+  (now installed) or a new `API Error: …` line above the input box gives one
+  `error` event (`message`) and a `turn_failed` fact. Before, the session
+  stayed `running`.
+- `answer` works on the MCP-approval dialog (allow Enter, deny Esc);
+  `vpilot reject-mcp ID` is `answer ID deny`.
+- `vpilot keys`: `space` and `backspace` named; a backslash escape such as
+  `'\e'` is refused instead of typed as text.
+
 ## 0.2.0 (2026-12-27)
 
 - The VM backend: `start --slot N --branch B [--base REF] [--repo URL]

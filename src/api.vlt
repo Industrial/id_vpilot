@@ -147,11 +147,13 @@ pub data Event
   = StateIs String
   | Hooked String String
   | Reply String
+  | Failed String
   | Screen String
   | Ended String
 
 -- StateIs: the state's name. Hooked: a hook event's name and its detail line.
--- Reply: assistant text from the transcript. Screen: the terminal's text.
+-- Reply: assistant text from the transcript. Failed: the API error that
+-- ended a turn (no reply follows). Screen: the terminal's text.
 -- Ended: the session is over, and why.
 
 pub event_json : &str -> u64 -> &Event -> Value
@@ -159,6 +161,7 @@ event_json session at_ms e =
   | e is Event::StateIs s       = json!({"session": session, "at_ms": at_ms, "event": "state", "state": s})
   | e is Event::Hooked name what = json!({"session": session, "at_ms": at_ms, "event": "hook", "hook": name, "detail": what})
   | e is Event::Reply text      = json!({"session": session, "at_ms": at_ms, "event": "reply", "text": text})
+  | e is Event::Failed message   = json!({"session": session, "at_ms": at_ms, "event": "error", "message": message})
   | e is Event::Screen text     = json!({"session": session, "at_ms": at_ms, "event": "screen", "text": text})
   | e is Event::Ended why       = json!({"session": session, "at_ms": at_ms, "event": "end", "reason": why})
 

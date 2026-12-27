@@ -7,7 +7,8 @@
 --   vpilot [--socket P] start [HOST_REPO] --slot N --branch B [--base REF] [--repo URL] [--export] [-- CLAUDE_ARGS...]
 --   vpilot [--socket P] send ID TEXT...
 --   vpilot [--socket P] answer ID allow|deny
---   vpilot [--socket P] keys ID KEY...            (enter, esc, up, down, tab, or text)
+--   vpilot [--socket P] keys ID KEY...            (enter, esc, up, down, tab, space, backspace, or text)
+--   vpilot [--socket P] reject-mcp ID             (the MCP dialog: Esc)
 --   vpilot [--socket P] screen ID
 --   vpilot [--socket P] watch ID [--screen]
 --   vpilot [--socket P] stop ID
@@ -16,7 +17,7 @@ import serde_json::{Value, json}
 
 import crate::api::{Request, start_of}
 
-pub const USAGE : &str = "usage: vpilot daemon [--socket P] [--hook-socket P] [--claude PROG] [--vagent PROG] [--state-dir D] [--runtime-dir D] [--facts FILE]\n       vpilot [--socket P] ls\n       vpilot [--socket P] start DIR [--branch B] [--backend host] [-- CLAUDE_ARGS...]\n       vpilot [--socket P] start [HOST_REPO] --slot N --branch B [--base REF] [--repo URL] [--export] [-- CLAUDE_ARGS...]\n       vpilot [--socket P] send ID TEXT...\n       vpilot [--socket P] answer ID allow|deny\n       vpilot [--socket P] keys ID KEY...   (enter, esc, up, down, tab, or text)\n       vpilot [--socket P] screen ID\n       vpilot [--socket P] watch ID [--screen]\n       vpilot [--socket P] stop ID\n       vpilot hook --socket P --session ID  (what Claude Code's hooks run)\n  daemon  drive claude sessions; serve the API on --socket ($XDG_RUNTIME_DIR/vpilot/api.sock)\n  ls      the sessions and their states\n  start   claude in DIR (or a new worktree of DIR on --branch), typed for and read by the daemon;\n          with --slot, in vagent's microVM N on a new branch B (--export pushes it from HOST_REPO)\n  send    a prompt; answer  the pending permission prompt; keys  raw keys\n  screen  the terminal as it is; watch  the session's events as JSON lines; stop  /exit, then hang up"
+pub const USAGE : &str = "usage: vpilot daemon [--socket P] [--hook-socket P] [--claude PROG] [--vagent PROG] [--state-dir D] [--runtime-dir D] [--facts FILE]\n       vpilot [--socket P] ls\n       vpilot [--socket P] start DIR [--branch B] [--backend host] [-- CLAUDE_ARGS...]\n       vpilot [--socket P] start [HOST_REPO] --slot N --branch B [--base REF] [--repo URL] [--export] [-- CLAUDE_ARGS...]\n       vpilot [--socket P] send ID TEXT...\n       vpilot [--socket P] answer ID allow|deny   (a permission prompt, or the MCP dialog)\n       vpilot [--socket P] keys ID KEY...   (enter, esc, up, down, tab, space, backspace, or text; no backslash escapes)\n       vpilot [--socket P] reject-mcp ID    (the MCP dialog: Esc, reject every server; answer ID allow takes them)\n       vpilot [--socket P] screen ID\n       vpilot [--socket P] watch ID [--screen]\n       vpilot [--socket P] stop ID\n       vpilot hook --socket P --session ID  (what Claude Code's hooks run)\n  daemon  drive claude sessions; serve the API on --socket ($XDG_RUNTIME_DIR/vpilot/api.sock)\n  ls      the sessions and their states\n  start   claude in DIR (or a new worktree of DIR on --branch), typed for and read by the daemon;\n          with --slot, in vagent's microVM N on a new branch B (--export pushes it from HOST_REPO)\n  send    a prompt; answer  the pending permission prompt; keys  raw keys\n  screen  the terminal as it is; watch  the session's events as JSON lines; stop  /exit, then hang up"
 
 @derive Debug Clone PartialEq Eq
 pub data DaemonOptions
@@ -67,15 +68,26 @@ without_nulls v = rust
       other => other,
   }
 
--- A key by name, or the text itself.
-pub key_of : &str -> String
+-- A key by name (enter, esc, up, down, tab, space, backspace), or the text
+-- itself. A backslash escape (`\\e`, `\\n`, `\\x1b`, ...) is refused: the shell
+-- passes it through as two characters, which would be typed as text.
+pub key_of : &str -> Result String String
 key_of k =
-  | k == "enter" = "\r".to_string ()
-  | k == "esc"   = "\u{1b}".to_string ()
-  | k == "up"    = "\u{1b}[A".to_string ()
-  | k == "down"  = "\u{1b}[B".to_string ()
-  | k == "tab"   = "\t".to_string ()
-  | _            = k.to_string ()
+  | k == "enter"     = Ok $ "\r".to_string ()
+  | k == "esc"       = Ok $ "\u{1b}".to_string ()
+  | k == "up"        = Ok $ "\u{1b}[A".to_string ()
+  | k == "down"      = Ok $ "\u{1b}[B".to_string ()
+  | k == "tab"       = Ok $ "\t".to_string ()
+  | k == "space"     = Ok $ " ".to_string ()
+  | k == "backspace" = Ok $ "\u{7f}".to_string ()
+  | escape_like k    = Err "keys: {k} is not a key: name it (enter, esc, up, down, tab, space, backspace)"
+  | _                = Ok $ k.to_string ()
+
+-- A backslash followed by a letter or digit: what a C or shell escape looks like.
+escape_like : &str -> bool
+escape_like k =
+  cs = (k.chars ().collect ()) : Vec char
+  (cs.windows 2).any (\w -> w[0] == '\\' && w[1].is_ascii_alphanumeric ())
 
 -- The parsed command line (argv without the program name).
 pub parse_args : &[String] -> DaemonOptions -> Result Command String
@@ -144,8 +156,9 @@ parse_args args base =
     | _                                = Err "answer: {word} is not allow or deny"
   | verb == "keys"   =
     id = (need 1 "a session")?
-    ks = ((words.iter ().skip 2).map (\k -> key_of k)).collect () : Vec String
-    client $ Request::Keys id (ks.concat ())
+    ks = ((words.iter ().skip 2).map (\k -> key_of k)).collect () : Result (Vec String) String
+    client $ Request::Keys id ((ks?).concat ())
+  | verb == "reject-mcp" = client $ Request::Answer ((need 1 "a session")?) false
   | verb == "screen" = client $ Request::Show ((need 1 "a session")?)
   | verb == "watch"  = client $ Request::Watch ((need 1 "a session")?) screens
   | verb == "stop"   = client $ Request::Stop ((need 1 "a session")?)
@@ -200,6 +213,11 @@ test "client verbs"
   assert_eq! \-> parse_args (&strs (&["--socket", "/s", "send", "v1", "reply", "with", "OK"])) (opts ()) \-> Ok (Command::Client (s.clone ()) (Request::Send ("v1".to_string ()) ("reply with OK".to_string ())))
   assert_eq! \-> parse_args (&strs (&["--socket", "/s", "answer", "v1", "deny"])) (opts ()) \-> Ok (Command::Client (s.clone ()) (Request::Answer ("v1".to_string ()) false))
   assert_eq! \-> parse_args (&strs (&["--socket", "/s", "keys", "v1", "down", "enter"])) (opts ()) \-> Ok (Command::Client (s.clone ()) (Request::Keys ("v1".to_string ()) ("\u{1b}[B\r".to_string ())))
+  assert_eq! \-> parse_args (&strs (&["--socket", "/s", "keys", "v1", "esc"])) (opts ()) \-> Ok (Command::Client (s.clone ()) (Request::Keys ("v1".to_string ()) ("\u{1b}".to_string ())))
+  assert! \-> (parse_args (&strs (&["keys", "v1", "\\e"])) (opts ())).is_err ()
+  assert! \-> (parse_args (&strs (&["keys", "v1", "\\x1b"])) (opts ())).is_err ()
+  assert_eq! \-> parse_args (&strs (&["--socket", "/s", "keys", "v1", "a\\"])) (opts ()) \-> Ok (Command::Client (s.clone ()) (Request::Keys ("v1".to_string ()) ("a\\".to_string ())))
+  assert_eq! \-> parse_args (&strs (&["--socket", "/s", "reject-mcp", "v1"])) (opts ()) \-> Ok (Command::Client (s.clone ()) (Request::Answer ("v1".to_string ()) false))
   assert_eq! \-> parse_args (&strs (&["--socket", "/s", "watch", "v1", "--screen"])) (opts ()) \-> Ok (Command::Client (s.clone ()) (Request::Watch ("v1".to_string ()) true))
   assert_eq! \-> parse_args (&strs (&["--socket", "/s", "ls"])) (opts ()) \-> Ok (Command::Client (s.clone ()) Request::List)
 
