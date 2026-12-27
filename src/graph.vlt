@@ -159,6 +159,11 @@ predicates = [
   spec "pushed" "Session" "kind:Commit" false,
   spec "opened" "Session" "kind:PullRequest" false,
   spec "queued" "Session" "kind:Pending" false,
+  spec "prompt_uuid" "Turn" "str" true,
+  spec "forked_from" "Session" "" true,
+  spec "resumed_from" "Session" "kind:Session" true,
+  spec "edits" "Turn" "kind:Turn" true,
+  spec "retries" "Turn" "kind:Turn" true,
 ].to_vec ()
 
 -- What a statement points at: something with a key, or a value.
@@ -208,7 +213,7 @@ plan_of known host s =
   me = "s:{s.session}"
   ak = "{me}/agent:{s.agent}"
   | s.agent.is_empty () || !known.contains (&ak) = plan_in known host s
-  | matches!(s.fact, Fact::ModeSet(_) | Fact::ModelSet(_, _)) = Vec::new ()
+  | matches!(s.fact, Fact::ModeSet(_) | Fact::ModelSet(_, _) | Fact::Prompted(_)) = Vec::new ()
   | _ =
     up = "{me}/up"
     mut inside = known.clone ()
@@ -246,6 +251,8 @@ plan_in known host s =
   | f is Fact::Opened url n                  = opened known (&me) url (*n)
   | f is Fact::Queued n said                 = queued (&me) (*n) said
   | f is Fact::Dequeued n                    = dequeued known (&me) (*n)
+  | f is Fact::Prompted uuid                  = prompted known (&me) uuid
+  | f is Fact::Forked from at how turn        = forked known (&me) from at how turn
   | f is Fact::ModeSet mode                   = replaced known (&"{me}/mode") (&me) "permission_mode" (text mode)
   | f is Fact::ModelSet model effort          = [replaced known (&"{me}/model") (&me) "model" (text model), replaced known (&"{me}/effort") (&me) "effort" (text effort)].concat ()
   | _                                        = Vec::new ()
@@ -258,6 +265,7 @@ started known host me id dir backend =
     ops.push (say "host" "name" (text host))
   | _ = ()
   ops.push (make me "Session")
+  ops.push (Op::Alias "session:{id}" (me.to_string ()))
   ops.push (say me "id" (text id))
   ops.push (say me "dir" (text dir))
   ops.push (say me "backend" (text backend))
@@ -332,8 +340,54 @@ turn_started known me prompt =
   ops.push (say (&turn) "part_of" (to me))
   ops.push (say (&turn) "prompt" (text prompt))
   ops.push (named (&"{me}/working_on") me "working_on" (to (&turn)))
-  ops.push (Op::Alias "{me}/last" turn)
+  ops.push (Op::Alias "{me}/last" (turn.clone ()))
+  ops.extend (redone known me (&turn))
   ops
+
+-- A branch's first turn: what it edits or retries (set by its Forked fact).
+redone : &BTreeSet String -> &str -> &str -> Vec Op
+redone known me turn =
+  mut ops = Vec::new ()
+  mut it = ["edits", "retries"].iter ()
+  loop
+    Some p = it.next () else break
+    k = "{me}/{p}"
+    | known.contains (&k) =
+      ops.push (say turn p (to (&k)))
+      ops.push (Op::Forget k)
+    | _ = ()
+  ops
+
+-- A prompt line's uuid: the transcript's turn is `turn:UUID` from now on.
+prompted : &BTreeSet String -> &str -> &str -> Vec Op
+prompted known me uuid =
+  tt = "{me}/tt"
+  | known.contains (&tt) = [say (&tt) "prompt_uuid" (text uuid), Op::Alias "turn:{uuid}" tt].to_vec ()
+  | _                    = Vec::new ()
+
+-- Where a session was started from: the turn it forked at (else the
+-- session), or the session it resumes; an edit or retry also marks the turn
+-- its first turn redoes.
+forked : &BTreeSet String -> &str -> &str -> &str -> &str -> &str -> Vec Op
+forked known me from at how turn =
+  source = "session:{from}"
+  at_turn = "turn:{at}"
+  redo = "turn:{turn}"
+  mut ops = Vec::new ()
+  | how == "resume" && known.contains (&source) = ops.push (say me "resumed_from" (to (&source)))
+  | how != "resume" && !at.is_empty () && known.contains (&at_turn) = ops.push (say me "forked_from" (to (&at_turn)))
+  | how != "resume" && known.contains (&source) = ops.push (say me "forked_from" (to (&source)))
+  | _ = ()
+  edge = how_edge how
+  | !edge.is_empty () && known.contains (&redo) = ops.push (Op::Alias "{me}/{edge}" redo)
+  | _ = ()
+  ops
+
+how_edge : &str -> &str
+how_edge how =
+  | how == "edit"  = "edits"
+  | how == "retry" = "retries"
+  | _              = ""
 
 interrupted : &BTreeSet String -> &str -> Vec Op
 interrupted known me =
@@ -722,7 +776,8 @@ test "a turn, a tool call and a permission prompt: the open edges close when the
   assert! \-> plans[5].contains (&Op::End ("s:v1/working_on".to_string ()))
   assert! \-> plans[6].contains (&say "s:v1" "ended" (text "prompt_input_exit"))
   assert! \-> plans[6].contains (&Op::End ("s:v1/runs_on".to_string ()))
-  assert_eq! \-> known \-> ["host".to_string ()].into_iter ().collect ()
+  -- An ended session stays findable by its id (a later fork or resume of it).
+  assert_eq! \-> known \-> ["host".to_string (), "session:v1".to_string ()].into_iter ().collect ()
 
 test "a turn an API error ended keeps the error; a new turn over an open one interrupts it"
   facts = [
@@ -872,3 +927,51 @@ test "a VM session's files are its repository's: the same File a host session of
   })
   assert! \-> !host.contains (&make "file:/src/thing/Cargo.toml" "File")
   assert_eq! \-> host_path (&known) "s:v2" "/work/repo/x" \-> "/work/repo/x"
+
+test "a fork hangs off the turn it forked at; an edit's first turn edits the old one"
+  old = [
+    at 1 (Fact::SessionStarted ("/w".to_string ()) ("host".to_string ()) None None None),
+    at 2 (Fact::TurnStarted ("say APPLE".to_string ())),
+    at 3 (Fact::Said ("user".to_string ()) ("say APPLE".to_string ())),
+    at 4 (Fact::Prompted ("u1".to_string ())),
+    at 5 (Fact::TurnEnded ("APPLE".to_string ())),
+    at 6 (Fact::TurnStarted ("say BANANA".to_string ())),
+    at 7 (Fact::Said ("user".to_string ()) ("say BANANA".to_string ())),
+    at 8 (Fact::Prompted ("u2".to_string ())),
+    at 9 (Fact::SessionEnded ("prompt_input_exit".to_string ())),
+  ].to_vec ()
+  (plans, known) = replay old
+  assert! \-> plans[0].contains (&Op::Alias ("session:v1".to_string ()) ("s:v1".to_string ()))
+  assert_eq! \-> plans[3] \-> [say "s:v1/tt" "prompt_uuid" (text "u1"), Op::Alias ("turn:u1".to_string ()) ("s:v1/tt".to_string ())].to_vec ()
+  assert! \-> known.contains "turn:u1" && known.contains "turn:u2" && known.contains "session:v1"
+  -- v2 edits turn u2: forked after u1, its first turn edits u2.
+  mut k = known.clone ()
+  mut edit = Vec::new ()
+  mut it = [
+    Fact::SessionStarted ("/w".to_string ()) ("host".to_string ()) None None None,
+    Fact::Forked ("v1".to_string ()) ("u1".to_string ()) ("edit".to_string ()) ("u2".to_string ()),
+    Fact::TurnStarted ("say CHERRY".to_string ()),
+  ].into_iter ()
+  loop
+    Some f = it.next () else break
+    ops = plan_of (&k) "drakkar" (&Stamped {
+      session = "v2".to_string (),
+      at_ms = 10,
+      agent = String::new (),
+      fact = f,
+    })
+    k := after (&k) (&ops)
+    edit.push ops
+  assert! \-> edit[1].contains (&say "s:v2" "forked_from" (to "turn:u1"))
+  assert! \-> edit[1].contains (&Op::Alias ("s:v2/edits".to_string ()) ("turn:u2".to_string ()))
+  assert! \-> edit[2].contains (&say "s:v2/turn" "edits" (to "s:v2/edits"))
+  -- A resume points at the session; a fork of all of it too.
+  mut k3 = known.clone ()
+  k3.insert ("s:v3".to_string ())
+  resumed = plan_of (&k3) "drakkar" (&Stamped {
+    session = "v3".to_string (),
+    at_ms = 11,
+    agent = String::new (),
+    fact = Fact::Forked ("v1".to_string ()) (String::new ()) ("resume".to_string ()) (String::new ()),
+  })
+  assert_eq! \-> resumed \-> [say "s:v3" "resumed_from" (to "session:v1")].to_vec ()

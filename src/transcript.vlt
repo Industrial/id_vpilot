@@ -274,6 +274,8 @@ user_line tally v content at =
   | results.is_empty () && !prompt.is_empty () =
     out.extend (flushed (&mut t) at)
     out.push ((at, Fact::Said ("user".to_string ()) (prompt.join "\n")))
+    | !(str_at v "uuid").is_empty () = out.push ((at, Fact::Prompted (str_at v "uuid")))
+    | _                              = ()
   | _ = ()
   mut it = results.iter ()
   loop
@@ -372,15 +374,16 @@ test "a real session: the prompt, a Read and a Bash call with their output, the 
   facts = (said.iter ().map (\p -> p.1.clone ())).collect () : Vec Fact
   assert_eq! \-> facts[0] \-> Fact::ModeSet ("default".to_string ())
   assert_eq! \-> facts[1] \-> Fact::Said ("user".to_string ()) ("Use the Read tool to read notes.txt, then use the Bash tool to run: wc -l notes.txt. Then reply with just the number.".to_string ())
-  assert_eq! \-> facts[2] \-> Fact::ModelSet ("claude-haiku-5-5".to_string ()) ("medium".to_string ())
-  assert_eq! \-> facts[3] \-> Fact::ToolUsed ("toolu_019VTjjFmE19TxcBuY2D8K4h".to_string ()) ("Read".to_string ()) (serde_json::json!({"file_path": "/home/user/work/notes.txt"}).to_string ())
-  assert_eq! \-> facts[4] \-> Fact::ToolOutput ("toolu_019VTjjFmE19TxcBuY2D8K4h".to_string ()) ("ok".to_string ()) ("1\talpha\n2\tbeta\n3\tgamma\n4\t".to_string ()) None
-  assert! \-> matches!(&facts[5], Fact::ToolUsed(_, t, i) if t == "Bash" && i.contains("wc -l notes.txt"))
-  assert_eq! \-> facts[6] \-> Fact::ToolOutput ("toolu_01TYJNGyTWPPY8Hqnas5pKC2".to_string ()) ("ok".to_string ()) ("3 notes.txt".to_string ()) (Some 0)
-  assert_eq! \-> facts[7] \-> Fact::Said ("assistant".to_string ()) ("3".to_string ())
+  assert_eq! \-> facts[2] \-> Fact::Prompted ("aeaba834-8afc-4aca-b9c8-6aa75301460c".to_string ())
+  assert_eq! \-> facts[3] \-> Fact::ModelSet ("claude-haiku-5-5".to_string ()) ("medium".to_string ())
+  assert_eq! \-> facts[4] \-> Fact::ToolUsed ("toolu_019VTjjFmE19TxcBuY2D8K4h".to_string ()) ("Read".to_string ()) (serde_json::json!({"file_path": "/home/user/work/notes.txt"}).to_string ())
+  assert_eq! \-> facts[5] \-> Fact::ToolOutput ("toolu_019VTjjFmE19TxcBuY2D8K4h".to_string ()) ("ok".to_string ()) ("1\talpha\n2\tbeta\n3\tgamma\n4\t".to_string ()) None
+  assert! \-> matches!(&facts[6], Fact::ToolUsed(_, t, i) if t == "Bash" && i.contains("wc -l notes.txt"))
+  assert_eq! \-> facts[7] \-> Fact::ToolOutput ("toolu_01TYJNGyTWPPY8Hqnas5pKC2".to_string ()) ("ok".to_string ()) ("3 notes.txt".to_string ()) (Some 0)
+  assert_eq! \-> facts[8] \-> Fact::Said ("assistant".to_string ()) ("3".to_string ())
   -- Two model calls; the first one's usage is on two lines and counted once.
-  assert_eq! \-> facts[8] \-> Fact::Used ("claude-haiku-5-5".to_string ()) 4 198 63056 19500 (Some 4630)
-  assert_eq! \-> facts.len () \-> 9
+  assert_eq! \-> facts[9] \-> Fact::Used ("claude-haiku-5-5".to_string ()) 4 198 63056 19500 (Some 4630)
+  assert_eq! \-> facts.len () \-> 10
   assert_eq! \-> said[1].0 \-> 1798379215396
 
 test "times are the line's own"

@@ -41,6 +41,7 @@ daemon_for o exe graph =
     exe,
     hook_socket = o.hook_socket.clone (),
     runtime_dir = o.runtime_dir.clone (),
+    state_dir = o.state_dir.clone (),
     policy = default_policy (),
   }
   facts = facts_for (&o.facts) graph

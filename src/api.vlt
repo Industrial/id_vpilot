@@ -47,6 +47,18 @@ pub data Request
   | Stop String
   | Interrupt String
   | Input String String (Vec String)
+  | Branched Branch
+  | Turns String
+
+-- A new session from another one's conversation (`from`, its vpilot id):
+-- how is fork, resume, retry or edit; turn the prompt uuid it forks at or
+-- redoes ("" for a fork of all of it); text an edit's new prompt.
+@derive Debug Clone PartialEq Eq
+pub data Branch
+  pub from String
+  pub how  String
+  pub turn String
+  pub text String
 
 field : &Value -> &str -> Result String String
 field v key =
@@ -71,6 +83,8 @@ request_of v =
   | op == "watch"  = Ok $ Request::Watch ((field v "id")?) $ flag v "screen"
   | op == "stop"   = Ok $ Request::Stop ((field v "id")?)
   | op == "interrupt" = Ok $ Request::Interrupt ((field v "id")?)
+  | op == "fork" || op == "resume" || op == "retry" || op == "edit" = Ok $ Request::Branched ((branch_of v (&op))?)
+  | op == "turns"  = Ok $ Request::Turns ((field v "id")?)
   | op == "input"  = Ok $ Request::Input ((field v "id")?) ((field v "text")?) (strings_of ((v.get "attachments").unwrap_or (&Value::Null)))
   | _              = Err "unknown op \"{op}\""
 
@@ -141,6 +155,8 @@ request_json r =
   | r is Request::Stop id       = json!({"op": "stop", "id": id})
   | r is Request::Interrupt id  = json!({"op": "interrupt", "id": id})
   | r is Request::Input id t a  = json!({"op": "input", "id": id, "text": t, "attachments": a})
+  | r is Request::Branched b    = branch_json b
+  | r is Request::Turns id      = json!({"op": "turns", "id": id})
 
 pub ok_with : Value -> Value
 ok_with fields =
@@ -269,6 +285,23 @@ choice_of v =
   | flag v "allow"                         = Choice::Allow
   | _                                      = Choice::Deny
 
+pub branch_of : &Value -> &str -> Result Branch String
+branch_of v op =
+  turn = (((v.get "turn").and_then (\x -> x.as_str ())).unwrap_or "").to_string ()
+  text = (((v.get "text").and_then (\x -> x.as_str ())).unwrap_or "").to_string ()
+  | (op == "retry" || op == "edit") && turn.is_empty () = Err "\"turn\" is required for {op}"
+  | op == "edit" && text.trim ().is_empty () = Err $ "\"text\" is required for edit".to_string ()
+  | op == "resume" && !turn.is_empty () = Err $ "resume takes no \"turn\": a resume goes on from the end".to_string ()
+  | _ = Ok $ Branch {
+    from = (field v "id")?,
+    how = op.to_string (),
+    turn,
+    text,
+  }
+
+branch_json : &Branch -> Value
+branch_json b = json!({"op": b.how, "id": b.from, "turn": b.turn, "text": b.text})
+
 answer_json : &String -> &Choice -> Value
 answer_json id c =
   | c is Choice::Allow     = json!({"op": "answer", "id": id, "allow": true})
@@ -302,3 +335,18 @@ test "a partial says where its text came from"
   assert_eq! \-> hooked["final"] \-> false
   drawn = event_json "v1" 1 (&Event::Partial ("a".to_string ()) (String::new ()) false)
   assert_eq! \-> drawn["source"] \-> "screen"
+
+test "branch requests: fork, resume, retry and edit, both ways"
+  b = \how turn text -> Request::Branched (Branch {
+    from = "v1".to_string (),
+    how = (how : &str).to_string (),
+    turn = (turn : &str).to_string (),
+    text = (text : &str).to_string (),
+  })
+  mut it = [b "fork" "" "", b "fork" "u1" "", b "resume" "" "", b "retry" "u2" "", b "edit" "u2" "say CHERRY", Request::Turns ("v1".to_string ())].into_iter ()
+  loop
+    Some r = it.next () else break
+    assert_eq! \-> parse_request (&((request_json (&r)).to_string ())) \-> Ok r
+  assert! \-> (parse_request (&((json!({"op": "retry", "id": "v1"})).to_string ()))).is_err ()
+  assert! \-> (parse_request (&((json!({"op": "edit", "id": "v1", "turn": "u1"})).to_string ()))).is_err ()
+  assert! \-> (parse_request (&((json!({"op": "resume", "id": "v1", "turn": "u1"})).to_string ()))).is_err ()
