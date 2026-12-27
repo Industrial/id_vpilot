@@ -7,7 +7,8 @@ what happens from Claude Code's own structured channels:
 - **input** goes through the PTY, as keys: the session is exactly a terminal
   session, the TUI you would get by typing `claude` yourself;
 - **events** come from Claude Code's hooks (SessionStart, UserPromptSubmit,
-  PreToolUse, PostToolUse, PermissionRequest, Notification, Stop, SessionEnd),
+  PreToolUse, PostToolUse, PermissionRequest, Notification, MessageDisplay,
+  Stop, StopFailure, SessionEnd),
   which run `vpilot hook` and hand each event to the daemon;
 - **output** is read from the session's transcript (`~/.claude/projects/…/<session>.jsonl`),
   never scraped off the screen. A vt100 screen model is kept only to get past
@@ -108,7 +109,7 @@ A refusal is `{"ok":false,"error":E}`. Events (`watch`) all carry
 | `error` | `message`: the API error that ended a turn (the state goes back to `idle`) |
 | `screen` | `text`: the terminal's text (with `"screen":true` only; at most every 250 ms) |
 | `end` | `reason` |
-| `partial` | `text`: the assistant text the screen shows while a turn runs (see the graph section) |
+| `partial` | `text` (the assistant message so far), `message_id`, `final`, `source` (`hook` or `screen`): see the graph section |
 
 `vpilot keys ID KEY...` takes key names: `enter`, `esc`, `up`, `down`, `tab`,
 `space`, `backspace`; any other word is typed as text. A backslash escape
@@ -254,14 +255,22 @@ GET http://127.0.0.1:7817/blobs/HEX      Authorization: Bearer TOKEN
 → 200 text/plain (the text) | 404 | 401
 ```
 
-Partial text is not a statement: while a turn runs, `watch` sends
-`{"event":"partial","session":ID,"text":T}`, the assistant text the
-terminal shows (the last `● ` block above the input box that is not a tool's
-row), at most every 100 ms while it changes. It is the screen's, so lines
-are wrapped where the terminal wrapped them and markdown is as drawn; the
-`reply` event (and the Message) after it is the exact text. In a live haiku
-session the first partial of a 200-word reply came 1.7 s before the Stop
-hook, growing every 100 to 200 ms.
+Partial text is not a statement: while an assistant message streams, `watch`
+sends `{"event":"partial","session":ID,"text":T,"message_id":M,"final":B,"source":S}`,
+`text` the message so far. Two sources:
+
+| Source | What | Latency |
+|---|---|---|
+| `hook` (0.6) | Claude Code's MessageDisplay hook: the exact text (markdown as written, no wrapping), in batches of whole lines as they complete, every text message of the turn under its own `message_id`; `final` on the last batch | each completed line, as Claude Code draws it (one hook process per batch; a VM session adds the relay's 100 ms poll). Live (haiku, 2.1.330): a line every 150 to 250 ms, the first 1.3 s before Stop |
+| `screen` | the terminal: the last `● ` block above the input box that is not a tool's row, wrapped where the terminal wrapped it and markdown as drawn; only the last text block of a turn | at most every 100 ms while it changes. Live: the first partial of a 200-word reply 1.7 s before Stop |
+
+Once a session's Claude Code has sent a MessageDisplay batch, partials come
+from the hook only (its batches are not `hook` events); the screen is the fallback for a Claude Code without it.
+The transcript is no source of streamed text: it gets each content block
+whole, when it is done (the `reply` event and the Message). `--output-format
+stream-json --include-partial-messages` streams tokens, but only with
+`--print`, not in the TUI vpilot drives. vpilot's hook prints nothing, so
+what Claude Code displays is unchanged.
 
 A turn's conversation, in order (`vpilot graph messages ID` prints it):
 

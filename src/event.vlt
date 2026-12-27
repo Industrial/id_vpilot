@@ -20,6 +20,7 @@ pub data Hook
   | Stop String
   | StopFailure String String
   | SessionEnd String
+  | MessageDisplay String u64 bool String
   | OtherHook String
 
 -- SessionStart: the transcript path and the model.
@@ -27,7 +28,9 @@ pub data Hook
 -- PermissionRequest: the tool and a one-line summary of what it asks to do.
 -- Stop: the last assistant message. StopFailure (an API error ended the
 -- turn instead): the error's kind (rate_limit, authentication_failed, ...)
--- and its message. SessionEnd: the reason.
+-- and its message. SessionEnd: the reason. MessageDisplay: a batch of an
+-- assistant message as it streams (its message_id, the batch's index,
+-- whether it is the last, the text: whole lines but for the last batch).
 
 -- A hook event with the session it belongs to (Claude Code's session id).
 @derive Debug Clone PartialEq Eq
@@ -72,6 +75,7 @@ hook_of v =
   | name == "Stop"              = Hook::Stop $ str_of v "last_assistant_message"
   | name == "StopFailure"       = Hook::StopFailure (str_of v "error") (failure_of v)
   | name == "SessionEnd"        = Hook::SessionEnd $ str_of v "reason"
+  | name == "MessageDisplay"    = Hook::MessageDisplay (str_of v "message_id") (((v.get "index").and_then (\x -> x.as_u64 ())).unwrap_or 0) (((v.get "final").and_then (\x -> x.as_bool ())).unwrap_or false) (str_of v "delta")
   | _                           = Hook::OtherHook name
 
 -- A hook event from the text a hook got on stdin.
@@ -124,6 +128,7 @@ name_of h =
   | h is Hook::Stop _                = "Stop".to_string ()
   | h is Hook::StopFailure _ _       = "StopFailure".to_string ()
   | h is Hook::SessionEnd _          = "SessionEnd".to_string ()
+  | h is Hook::MessageDisplay _ _ _ _ = "MessageDisplay".to_string ()
   | h is Hook::OtherHook n           = n.clone ()
 
 -- One transcript line, by what it says.
@@ -279,3 +284,7 @@ test "a hook a subagent's tool call fired names the agent"
   assert_eq! \-> ev.agent_id \-> "ag1"
   main = ((parse_hook (&fixture "hooks/permission-PreToolUse.json")).expect "p").agent_id
   assert_eq! \-> main \-> ""
+
+test "a MessageDisplay batch"
+  text = serde_json::json!({"session_id": "s", "transcript_path": "/t.jsonl", "hook_event_name": "MessageDisplay", "turn_id": "t", "message_id": "m1", "index": 2, "final": true, "delta": "end"}).to_string ()
+  assert_eq! \-> ((parse_hook (&text)).expect "hook").hook \-> Hook::MessageDisplay ("m1".to_string ()) 2 true ("end".to_string ())
