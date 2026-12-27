@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.6.2 (2026-12-27)
+
+- Exact partial text: vpilot's hooks add Claude Code's MessageDisplay hook,
+  and `partial` events carry the message so far as streamed (whole lines),
+  with `message_id`, `final` and `source` (`hook`; `screen` for the
+  fallback, a Claude Code without the hook).
+- Fixed: a VM session's files carried the guest path (`/work/repo/…`) and no
+  Repository. They are now stored under the session's Repository path (the
+  host path for a HOST_REPO session), the same File a host session makes.
+
 ## 0.6.1 (2026-12-27)
 
 - Subagent transcripts in the graph: a subagent's own transcript is read
