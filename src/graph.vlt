@@ -32,6 +32,7 @@
 --   Usage              part_of Turn, model, input_tokens, output_tokens, cache_read_tokens,
 --                      cache_write_tokens, cost_micros (an estimate at list prices)
 --   File               path, part_of Repository (the longest repository path it is under)
+--                      (a VM session's /work/repo/REL as REPO/REL: the host's path)
 --   Command            text | text_ref
 --   URL                url
 --   Commit             sha, subject;  Session committed / pushed Commit
@@ -223,7 +224,7 @@ plan_in : &BTreeSet String -> &str -> &Stamped -> Vec Op
 plan_in known host s =
   me = "s:{s.session}"
   f = &s.fact
-  | f is Fact::SessionStarted dir backend repo branch slot = [started known host (&me) (&s.session) dir backend, placed known (&me) repo branch (*slot)].concat ()
+  | f is Fact::SessionStarted dir backend repo branch slot = [started known host (&me) (&s.session) dir backend, placed known (&me) repo branch (*slot), guest_root (&me) backend repo].concat ()
   | !known.contains (&me)                    = Vec::new ()
   | f is Fact::TurnStarted prompt            = turn_started known (&me) prompt
   | f is Fact::ToolCall tool id              = tool_called known (&me) tool id
@@ -296,6 +297,25 @@ placed known me repo branch slot =
     | _ = ()
   | _ = ()
   ops
+
+-- A VM session's guest clone (`/work/repo`) is its repository: the key
+-- `s:ID/guest:REPO` (an alias of the Repository) says which, so the files
+-- it touches are the repository's own (`REPO/relative`), the same File a
+-- host session of that repository makes.
+guest_root : &str -> &str -> &Option String -> Vec Op
+guest_root me backend repo =
+  | backend == "vm" && repo is Some r = [Op::Alias "{me}/guest:{r}" "repo:{r}"].to_vec ()
+  | _                                 = Vec::new ()
+
+-- A path as the host knows it: a guest clone's path under its repository.
+pub host_path : &BTreeSet String -> &str -> &str -> String
+host_path known me path =
+  prefix = "{me}/guest:"
+  root = (known.iter ()).find_map (\k -> k.strip_prefix (&prefix))
+  rest = path.strip_prefix "/work/repo/"
+  | root is Some r && rest is Some p = "{r}/{p}"
+  | root is Some r && path == "/work/repo" = r.to_string ()
+  | _ = path.to_string ()
 
 -- An edge that is open, ended and forgotten; nothing when it is not open.
 closed : &BTreeSet String -> &str -> Vec Op
@@ -483,7 +503,7 @@ str_in v key = (((v.get key).and_then (\x -> x.as_str ())).unwrap_or "").to_stri
 -- What a tool call touched, by its input.
 touched : &BTreeSet String -> &str -> &str -> &str -> &Value -> Vec Op
 touched known me call tool input =
-  file = [str_in input "file_path", str_in input "notebook_path"].concat ()
+  file = host_path known me (&[str_in input "file_path", str_in input "notebook_path"].concat ())
   command = str_in input "command"
   url = str_in input "url"
   fk = "file:{file}"
@@ -831,3 +851,24 @@ test "a subagent's transcript: its messages and tool calls are part of the Subag
   call = plan_of (&known) "drakkar" (&in_agent (Fact::ToolUsed ("t2".to_string ()) ("Read".to_string ()) (serde_json::json!({"file_path": "/w/a"}).to_string ())))
   assert! \-> call.contains (&say "s:v1/tool:t2" "part_of" (to "s:v1/up"))
   assert! \-> (plan_of (&known) "drakkar" (&in_agent (Fact::ModelSet ("m".to_string ()) ("e".to_string ())))).is_empty ()
+
+test "a VM session's files are its repository's: the same File a host session of it makes"
+  facts = [
+    at 1 (Fact::SessionStarted ("/work".to_string ()) ("vm".to_string ()) (Some ("/src/thing".to_string ())) (Some ("b1".to_string ())) (Some 1)),
+    at 2 (Fact::ToolUsed ("t1".to_string ()) ("Read".to_string ()) (serde_json::json!({"file_path": "/work/repo/Cargo.toml"}).to_string ())),
+  ].to_vec ()
+  (plans, known) = replay facts
+  assert! \-> plans[0].contains (&Op::Alias ("s:v1/guest:/src/thing".to_string ()) ("repo:/src/thing".to_string ()))
+  assert! \-> plans[1].contains (&make "file:/src/thing/Cargo.toml" "File")
+  assert! \-> plans[1].contains (&say "file:/src/thing/Cargo.toml" "path" (text "/src/thing/Cargo.toml"))
+  assert! \-> plans[1].contains (&say "file:/src/thing/Cargo.toml" "part_of" (to "repo:/src/thing"))
+  assert! \-> plans[1].contains (&say "s:v1/tool:t1" "read" (to "file:/src/thing/Cargo.toml"))
+  -- A host session of the same repository reads the same File.
+  host = plan_of (&known) "drakkar" (&Stamped {
+    session = "v1".to_string (),
+    at_ms = 3,
+    agent = String::new (),
+    fact = Fact::ToolUsed ("t2".to_string ()) ("Read".to_string ()) (serde_json::json!({"file_path": "/src/thing/Cargo.toml"}).to_string ()),
+  })
+  assert! \-> !host.contains (&make "file:/src/thing/Cargo.toml" "File")
+  assert_eq! \-> host_path (&known) "s:v2" "/work/repo/x" \-> "/work/repo/x"
