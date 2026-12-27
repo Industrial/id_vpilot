@@ -1,0 +1,166 @@
+-- A session's state machine:
+--
+--   starting ──dialog screen──▶ dialog ──input box──▶ idle ◀──Stop── running
+--      │                                               │   UserPromptSubmit ▲ │
+--      └──────────────input box────────────────────────┘                    │ │ PermissionRequest
+--                                                           answer(allow) ──┘ ▼
+--                                    idle ◀── answer(deny) ── awaiting-permission
+--   any ──SessionEnd / the process exits──▶ stopped
+--
+-- Inputs are what the screen shows (only dialogs and the input box), the hook
+-- events, the operator's answers and the process's end. Outputs are actions:
+-- keys to type, "read the transcript's new lines", and facts to publish. Pure:
+-- the daemon runs the actions.
+
+import crate::event::Hook
+import crate::fact::Fact
+import crate::screen::{Policy, Screen, dialog_keys, permission_keys}
+
+@derive Debug Clone PartialEq Eq
+pub data State
+  = Starting
+  | Dialog String
+  | Idle
+  | Running
+  | AwaitingPermission String String
+  | Stopped String
+
+@derive Debug Clone PartialEq Eq
+pub data Input
+  = Seen Screen
+  | Hooked Hook
+  | Answered bool
+  | Exited String
+
+@derive Debug Clone PartialEq Eq
+pub data Action
+  = Keys String
+  | ReadTranscript
+  | Record Fact
+
+-- The state's name in the API.
+pub state_name : &State -> String
+state_name s =
+  | s is State::Starting                 = "starting".to_string ()
+  | s is State::Dialog d                 = "dialog:{d}"
+  | s is State::Idle                     = "idle".to_string ()
+  | s is State::Running                  = "running".to_string ()
+  | s is State::AwaitingPermission _ _   = "awaiting-permission".to_string ()
+  | s is State::Stopped _                = "stopped".to_string ()
+
+-- Before the input box is up: the start-up dialogs.
+starting : &State -> bool
+starting s = matches!(s, State::Starting | State::Dialog(_))
+
+keys_for : Policy -> Screen -> Vec Action
+keys_for p s =
+  | dialog_keys p s is Some k = [Action::Keys k].to_vec ()
+  | _                         = Vec::new ()
+
+seen : Policy -> State -> Screen -> (State, Vec Action)
+seen p s screen =
+  | starting (&s) && matches!(screen, Screen::Trust(_)) = (State::Dialog ("trust".to_string ()), keys_for p screen)
+  | starting (&s) && screen == Screen::Mcp         = (State::Dialog ("mcp".to_string ()), keys_for p screen)
+  | starting (&s) && screen == Screen::Ready       = (State::Idle, Vec::new ())
+  | s == State::Running && screen == Screen::Permission = (State::AwaitingPermission (String::new ()) (String::new ()), Vec::new ())
+  | _                                              = (s, Vec::new ())
+
+hooked : State -> Hook -> (State, Vec Action)
+hooked s h =
+  | h is Hook::UserPromptSubmit prompt     = (State::Running, [Action::Record (Fact::TurnStarted prompt)].to_vec ())
+  | h is Hook::PreToolUse tool id          = (running_from s, [Action::Record (Fact::ToolCall tool id)].to_vec ())
+  | h is Hook::PostToolUse _ _             = (State::Running, [Action::ReadTranscript].to_vec ())
+  | h is Hook::PermissionRequest tool what = (State::AwaitingPermission (tool.clone ()) (what.clone ()), [Action::Record (Fact::PermissionRequested tool what)].to_vec ())
+  | h is Hook::Stop text                   = (State::Idle, [Action::ReadTranscript, Action::Record (Fact::TurnEnded text)].to_vec ())
+  | h is Hook::SessionEnd reason           = (State::Stopped reason, [Action::ReadTranscript].to_vec ())
+  | _                                      = (s, Vec::new ())
+
+-- A tool call starts a turn's work; it does not undo a pending permission prompt.
+running_from : State -> State
+running_from s =
+  | s is State::AwaitingPermission _ _ = s
+  | _                                  = State::Running
+
+answered : State -> bool -> (State, Vec Action)
+answered s allow =
+  | s is State::AwaitingPermission _ _ && allow = (State::Running, [Action::Keys (permission_keys true), Action::Record (Fact::PermissionAnswered true)].to_vec ())
+  | s is State::AwaitingPermission _ _          = (State::Idle, [Action::Keys (permission_keys false), Action::Record (Fact::PermissionAnswered false)].to_vec ())
+  | _                                           = (s, Vec::new ())
+
+-- One step.
+pub step : Policy -> State -> Input -> (State, Vec Action)
+step p s input =
+  | s is State::Stopped _      = (s, Vec::new ())
+  | input is Input::Seen screen = seen p s screen
+  | input is Input::Hooked h    = hooked s h
+  | input is Input::Answered a  = answered s a
+  | _                          = (State::Stopped (exit_reason input), [Action::ReadTranscript].to_vec ())
+
+exit_reason : Input -> String
+exit_reason i =
+  | i is Input::Exited why = why
+  | _                      = String::new ()
+
+-- Whether `answer` has a prompt to answer.
+pub awaiting : &State -> bool
+awaiting s = matches!(s, State::AwaitingPermission(_, _))
+
+@cfg test
+import crate::screen::{DOWN, ENTER, ESC, default_policy}
+
+@cfg test
+run : Vec Input -> (State, Vec Action)
+run inputs =
+  mut s = State::Starting
+  mut all = Vec::new ()
+  mut it = inputs.into_iter ()
+  loop
+    Some i = it.next () else break
+    (next, acts) = step (default_policy ()) s i
+    s := next
+    all.extend acts
+  (s, all)
+
+test "start-up: trust accepted in two keys, MCP servers rejected, then idle"
+  (s, acts) = run $ [Input::Seen (Screen::Trust false), Input::Seen (Screen::Trust true), Input::Seen Screen::Mcp, Input::Seen Screen::Ready].to_vec ()
+  assert_eq! \-> s \-> State::Idle
+  assert_eq! \-> acts \-> [Action::Keys (DOWN.to_string ()), Action::Keys (ENTER.to_string ()), Action::Keys (ESC.to_string ())].to_vec ()
+
+test "a turn: prompt, tool call, stop"
+  (s, acts) = run $ [Input::Seen Screen::Ready, Input::Hooked (Hook::UserPromptSubmit ("hi".to_string ())), Input::Hooked (Hook::PreToolUse ("Bash".to_string ()) ("t1".to_string ())), Input::Hooked (Hook::Stop ("OK".to_string ()))].to_vec ()
+  assert_eq! \-> s \-> State::Idle
+  assert! \-> acts.contains (&Action::Record (Fact::TurnStarted ("hi".to_string ())))
+  assert! \-> acts.contains (&Action::Record (Fact::ToolCall ("Bash".to_string ()) ("t1".to_string ())))
+  assert! \-> acts.contains (&Action::Record (Fact::TurnEnded ("OK".to_string ())))
+  assert! \-> acts.contains (&Action::ReadTranscript)
+
+test "a permission prompt waits for the operator; allow types Enter, deny Esc"
+  base = [Input::Seen Screen::Ready, Input::Hooked (Hook::UserPromptSubmit ("x".to_string ())), Input::Hooked (Hook::PreToolUse ("Bash".to_string ()) ("t".to_string ())), Input::Hooked (Hook::PermissionRequest ("Bash".to_string ()) ("touch a".to_string ())), Input::Seen Screen::Permission].to_vec ()
+  (waiting, _) = run $ base.clone ()
+  assert_eq! \-> waiting \-> State::AwaitingPermission ("Bash".to_string ()) ("touch a".to_string ())
+  mut allow = base.clone ()
+  allow.push (Input::Answered true)
+  (s1, a1) = run allow
+  assert_eq! \-> s1 \-> State::Running
+  assert! \-> a1.contains (&Action::Keys (ENTER.to_string ()))
+  mut deny = base.clone ()
+  deny.push (Input::Answered false)
+  (s2, a2) = run deny
+  assert_eq! \-> s2 \-> State::Idle
+  assert! \-> a2.contains (&Action::Keys (ESC.to_string ()))
+
+test "an answer with no prompt up types nothing"
+  (s, acts) = run $ [Input::Seen Screen::Ready, Input::Answered true].to_vec ()
+  assert_eq! \-> s \-> State::Idle
+  assert! \-> acts.is_empty ()
+
+test "a session ends on SessionEnd or exit, and stays ended"
+  (s, _) = run $ [Input::Seen Screen::Ready, Input::Hooked (Hook::SessionEnd ("prompt_input_exit".to_string ())), Input::Hooked (Hook::UserPromptSubmit ("late".to_string ()))].to_vec ()
+  assert_eq! \-> s \-> State::Stopped ("prompt_input_exit".to_string ())
+  (s2, _) = run $ [Input::Exited ("exit status 1".to_string ())].to_vec ()
+  assert_eq! \-> state_name (&s2) \-> "stopped"
+
+test "a dialog screen after start-up is not answered"
+  (s, acts) = run $ [Input::Seen Screen::Ready, Input::Seen (Screen::Trust false)].to_vec ()
+  assert_eq! \-> s \-> State::Idle
+  assert! \-> acts.is_empty ()

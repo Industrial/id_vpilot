@@ -1,0 +1,248 @@
+-- The structured half of a session: Claude Code's hook events (the JSON a
+-- hook command gets on stdin) and the lines of the session's transcript
+-- (`~/.claude/projects/<dir>/<session>.jsonl`). Both are parsed here, once,
+-- into vpilot's own types; nothing past this module looks at raw JSON.
+--
+-- Fixtures: `src/fixtures/hooks/*.json` and `src/fixtures/transcripts/*.jsonl`,
+-- recorded from Claude Code 2.1.330.
+
+import serde_json::Value
+
+-- One hook event, by kind, with the fields vpilot uses.
+@derive Debug Clone PartialEq Eq
+pub data Hook
+  = SessionStart String String
+  | UserPromptSubmit String
+  | PreToolUse String String
+  | PostToolUse String String
+  | PermissionRequest String String
+  | Notification String
+  | Stop String
+  | SessionEnd String
+  | OtherHook String
+
+-- SessionStart: the transcript path and the model.
+-- PreToolUse, PostToolUse: the tool and its tool_use_id.
+-- PermissionRequest: the tool and a one-line summary of what it asks to do.
+-- Stop: the last assistant message. SessionEnd: the reason.
+
+-- A hook event with the session it belongs to (Claude Code's session id).
+@derive Debug Clone PartialEq Eq
+pub data HookEvent
+  pub session_id      String
+  pub transcript_path String
+  pub hook            Hook
+
+str_of : &Value -> &str -> String
+str_of v key = (((v.get key).and_then (\x -> x.as_str ())).unwrap_or "").to_string ()
+
+-- What a tool asks to do, in one line: a Bash command, a file path, or the
+-- input's JSON.
+summary_of : &Value -> String
+summary_of input =
+  | input.get "command" is Some c = (c.as_str ().unwrap_or "").to_string ()
+  | input.get "file_path" is Some p = (p.as_str ().unwrap_or "").to_string ()
+  | _                              = input.to_string ()
+
+pub hook_of : &Value -> Hook
+hook_of v =
+  name = str_of v "hook_event_name"
+  tool = str_of v "tool_name"
+  | name == "SessionStart"      = Hook::SessionStart (str_of v "transcript_path") (str_of v "model")
+  | name == "UserPromptSubmit"  = Hook::UserPromptSubmit $ str_of v "prompt"
+  | name == "PreToolUse"        = Hook::PreToolUse tool (str_of v "tool_use_id")
+  | name == "PostToolUse"       = Hook::PostToolUse tool (str_of v "tool_use_id")
+  | name == "PermissionRequest" = Hook::PermissionRequest tool (summary_of ((v.get "tool_input").unwrap_or (&Value::Null)))
+  | name == "Notification"      = Hook::Notification $ str_of v "message"
+  | name == "Stop"              = Hook::Stop $ str_of v "last_assistant_message"
+  | name == "SessionEnd"        = Hook::SessionEnd $ str_of v "reason"
+  | _                           = Hook::OtherHook name
+
+-- A hook event from the text a hook got on stdin.
+pub parse_hook : &str -> Result HookEvent String
+parse_hook text =
+  v = (((serde_json::from_str text) : Result Value serde_json::Error).map_err (\e -> "a hook event that is not JSON: {e}"))?
+  | !v.is_object () =
+    return Err $ "a hook event that is not a JSON object".to_string ()
+  Ok (HookEvent {
+    session_id = str_of (&v) "session_id",
+    transcript_path = str_of (&v) "transcript_path",
+    hook = hook_of $ &v,
+  })
+
+-- What `vpilot hook` sends the daemon: the vpilot session it was started
+-- for, and the event exactly as Claude Code gave it (text that is not JSON is
+-- kept as a string, and refused by the daemon).
+pub envelope : &str -> &str -> String
+envelope session text =
+  event = (((serde_json::from_str text) : Result Value serde_json::Error).ok ()).unwrap_or (Value::String (text.to_string ()))
+  serde_json::json!({"vpilot_session": session, "event": event}).to_string ()
+
+-- An envelope, as the daemon reads it from its hook socket.
+pub parse_envelope : &str -> Result (String, HookEvent) String
+parse_envelope line =
+  v = (((serde_json::from_str line) : Result Value serde_json::Error).map_err (\e -> "a hook line that is not JSON: {e}"))?
+  id = str_of (&v) "vpilot_session"
+  event = (v.get "event").unwrap_or (&Value::Null)
+  | id.is_empty () =
+    return Err $ "a hook line without its vpilot session".to_string ()
+  | !event.is_object () =
+    return Err $ "a hook event that is not a JSON object".to_string ()
+  Ok ((id, HookEvent {
+    session_id = str_of event "session_id",
+    transcript_path = str_of event "transcript_path",
+    hook = hook_of event,
+  }))
+
+-- The hook's name, as Claude Code spells it.
+pub name_of : &Hook -> String
+name_of h =
+  | h is Hook::SessionStart _ _      = "SessionStart".to_string ()
+  | h is Hook::UserPromptSubmit _    = "UserPromptSubmit".to_string ()
+  | h is Hook::PreToolUse _ _        = "PreToolUse".to_string ()
+  | h is Hook::PostToolUse _ _       = "PostToolUse".to_string ()
+  | h is Hook::PermissionRequest _ _ = "PermissionRequest".to_string ()
+  | h is Hook::Notification _        = "Notification".to_string ()
+  | h is Hook::Stop _                = "Stop".to_string ()
+  | h is Hook::SessionEnd _          = "SessionEnd".to_string ()
+  | h is Hook::OtherHook n           = n.clone ()
+
+-- One transcript line, by what it says.
+@derive Debug Clone PartialEq Eq
+pub data Said
+  = Prompt String
+  | Reply String
+  | ToolCall String String
+  | ToolResult String
+  | Meta String
+
+-- Prompt: the operator's text. Reply: the assistant's text. ToolCall: a tool
+-- and its tool_use_id. ToolResult: the tool_use_id answered. Meta: any other
+-- line (its `type`), kept so nothing is dropped silently.
+
+-- A transcript line: what it says (one line may say several things: an
+-- assistant message with text and tool calls), and the line itself.
+@derive Debug Clone PartialEq
+pub data Entry
+  pub said (Vec Said)
+  pub raw  Value
+
+content_of : &Value -> Vec Said -> String -> Vec Said
+content_of content found role =
+  mut out = found
+  | content.as_str () is Some text =
+    | role == "user" = out.push (Said::Prompt (text.to_string ()))
+    | _              = out.push (Said::Reply (text.to_string ()))
+  | content.as_array () is Some parts = out.extend (parts.iter ().map (\p -> part_of p (&role)))
+  | _ = ()
+  out
+
+part_of : &Value -> &str -> Said
+part_of part role =
+  kind = str_of part "type"
+  | kind == "text" && role == "assistant" = Said::Reply $ str_of part "text"
+  | kind == "text"                        = Said::Prompt $ str_of part "text"
+  | kind == "tool_use"                    = Said::ToolCall (str_of part "name") (str_of part "id")
+  | kind == "tool_result"                 = Said::ToolResult $ str_of part "tool_use_id"
+  | _                                     = Said::Meta kind
+
+said_of : &Value -> Vec Said
+said_of v =
+  kind = str_of v "type"
+  | (kind == "user" || kind == "assistant") && v.get "message" is Some m =
+    content_of ((m.get "content").unwrap_or (&Value::Null)) (Vec::new ()) kind
+  | _ = [Said::Meta kind].to_vec ()
+
+-- A transcript line.
+pub parse_entry : &str -> Result Entry String
+parse_entry line =
+  v = (((serde_json::from_str line) : Result Value serde_json::Error).map_err (\e -> "a transcript line that is not JSON: {e}"))?
+  Ok (Entry {
+    said = said_of $ &v,
+    raw = v,
+  })
+
+-- The line again, as JSON text: what was read is what is kept.
+pub entry_json : &Entry -> String
+entry_json e = e.raw.to_string ()
+
+-- The assistant's text in a run of entries, joined.
+pub replies_of : &[Entry] -> Vec String
+replies_of entries =
+  ((entries.iter ().flat_map (\e -> e.said.iter ())).filter_map (\s -> reply_text s)).collect ()
+
+reply_text : &Said -> Option String
+reply_text s =
+  | s is Said::Reply t && !t.is_empty () = Some $ t.clone ()
+  | _                                     = None
+
+-- The complete lines of `text` from byte `offset`, and the offset after the
+-- last complete one: a line still being written is read next time.
+pub complete_lines : &str -> usize -> (Vec String, usize)
+complete_lines text offset =
+  | offset >= text.len () = (Vec::new (), offset)
+  | _                     =
+    rest = (text.get (std::ops::RangeFrom { start = offset })).unwrap_or ""
+    | rest.rfind "\n" is None = (Vec::new (), offset)
+    | rest.rfind "\n" is Some end =
+      body = (rest.get (std::ops::RangeTo { end })).unwrap_or ""
+      lines = ((body.lines ().filter (\l -> !l.trim ().is_empty ())).map (\l -> l.to_string ())).collect ()
+      (lines, offset + end + 1)
+
+@cfg test
+fixture : &str -> String
+fixture path = (std::fs::read_to_string "{env!("CARGO_MANIFEST_DIR")}/src/fixtures/{path}").expect "fixture"
+
+test "every recorded hook event parses to its kind"
+  start = (parse_hook (&fixture "hooks/ok-SessionStart.json")).expect "parse"
+  assert_eq! \-> start.hook \-> Hook::SessionStart ("/home/op/.claude/projects/-home-op-work/b5cdeb76-4d9e-4846-afd7-a25c76684d86.jsonl".to_string ()) ("claude-haiku-5-5".to_string ())
+  assert_eq! \-> start.session_id \-> "b5cdeb76-4d9e-4846-afd7-a25c76684d86"
+  assert_eq! \-> ((parse_hook (&fixture "hooks/ok-UserPromptSubmit.json")).expect "p").hook \-> Hook::UserPromptSubmit ("reply with OK".to_string ())
+  assert_eq! \-> ((parse_hook (&fixture "hooks/ok-Stop.json")).expect "p").hook \-> Hook::Stop ("OK".to_string ())
+  assert_eq! \-> ((parse_hook (&fixture "hooks/ok-SessionEnd.json")).expect "p").hook \-> Hook::SessionEnd ("prompt_input_exit".to_string ())
+  assert_eq! \-> ((parse_hook (&fixture "hooks/permission-PreToolUse.json")).expect "p").hook \-> Hook::PreToolUse ("Bash".to_string ()) ("toolu_01Fq8ReT2y7FdGe8R6M52sL9".to_string ())
+  assert_eq! \-> ((parse_hook (&fixture "hooks/permission-PermissionRequest.json")).expect "p").hook \-> Hook::PermissionRequest ("Bash".to_string ()) ("touch vpilot-probe.txt".to_string ())
+
+test "a hook event that is not a JSON object is refused"
+  assert! \-> (parse_hook "nope").is_err ()
+  assert! \-> (parse_hook "[1]").is_err ()
+  assert_eq! \-> ((parse_hook (&serde_json::json!({"hook_event_name": "Elicitation"}).to_string ())).expect "p").hook \-> Hook::OtherHook ("Elicitation".to_string ())
+
+test "the recorded transcripts round-trip line by line"
+  mut names = ["transcripts/ok.jsonl", "transcripts/permission.jsonl"].into_iter ()
+  loop
+    Some name = names.next () else break
+    text = fixture name
+    mut lines = text.lines ()
+    loop
+      Some line = lines.next () else break
+      e = (parse_entry line).expect "entry"
+      again = (serde_json::from_str (&entry_json (&e))) : Result Value serde_json::Error
+      original = (serde_json::from_str line) : Result Value serde_json::Error
+      assert_eq! \-> again.expect "again" \-> original.expect "original"
+
+test "a session's prompt, reply and tool call are read from its transcript"
+  ok = ((fixture "transcripts/ok.jsonl").lines ().map (\l -> (parse_entry l).expect "e")).collect () : Vec Entry
+  assert_eq! \-> replies_of (&ok) \-> ["OK".to_string ()].to_vec ()
+  assert! \-> ok.iter ().any (\e -> e.said.contains (&Said::Prompt ("reply with OK".to_string ())))
+  perm = ((fixture "transcripts/permission.jsonl").lines ().map (\l -> (parse_entry l).expect "e")).collect () : Vec Entry
+  assert! \-> perm.iter ().any (\e -> e.said.contains (&Said::ToolCall ("Bash".to_string ()) ("toolu_01Fq8ReT2y7FdGe8R6M52sL9".to_string ())))
+  assert! \-> perm.iter ().any (\e -> e.said.contains (&Said::ToolResult ("toolu_01Fq8ReT2y7FdGe8R6M52sL9".to_string ())))
+
+test "only complete lines are read; a partial one waits"
+  (lines, at) = complete_lines "a\nb\npart" 0
+  assert_eq! \-> lines \-> ["a".to_string (), "b".to_string ()].to_vec ()
+  assert_eq! \-> at \-> 4
+  (more, at2) = complete_lines "a\nb\npartial\n" at
+  assert_eq! \-> more \-> ["partial".to_string ()].to_vec ()
+  assert_eq! \-> at2 \-> 12
+  (none, at3) = complete_lines "a\nb\npartial\n" at2
+  assert! \-> none.is_empty ()
+  assert_eq! \-> at3 \-> 12
+
+test "an envelope carries the session and the event, and reads back"
+  line = envelope "v1-2" (&fixture "hooks/ok-Stop.json")
+  (id, ev) = (parse_envelope (&line)).expect "envelope"
+  assert_eq! \-> id \-> "v1-2"
+  assert_eq! \-> ev.hook \-> Hook::Stop ("OK".to_string ())
+  assert! \-> (parse_envelope (&envelope "v1" "not json")).is_err ()

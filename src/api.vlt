@@ -1,0 +1,154 @@
+-- The local API: newline-delimited JSON over a Unix socket. A client sends
+-- one request line; the daemon answers with one response line, or, for
+-- `watch`, with one line per event until the session ends or the client
+-- leaves. Pure: parsing and printing.
+--
+--   {"op":"list"}
+--   {"op":"start","dir":D,"branch":B?,"backend":"host"?,"args":[..]?}
+--   {"op":"send","id":I,"text":T}
+--   {"op":"answer","id":I,"allow":true|false}
+--   {"op":"keys","id":I,"keys":K}
+--   {"op":"screen","id":I}
+--   {"op":"watch","id":I,"screen":true|false?}
+--   {"op":"stop","id":I}
+--
+-- A response is {"ok":true,...} or {"ok":false,"error":E}.
+
+import serde_json::{Value, json}
+
+@derive Debug Clone PartialEq Eq
+pub data Start
+  pub dir     String
+  pub branch  (Option String)
+  pub backend String
+  pub args    (Vec String)
+
+@derive Debug Clone PartialEq Eq
+pub data Request
+  = List
+  | Begin Start
+  | Send String String
+  | Answer String bool
+  | Keys String String
+  | Show String
+  | Watch String bool
+  | Stop String
+
+field : &Value -> &str -> Result String String
+field v key =
+  | (v.get key).and_then (\x -> x.as_str ()) is Some s = Ok $ s.to_string ()
+  | _                                                   = Err "\"{key}\" is required and must be a string"
+
+strings_of : &Value -> Vec String
+strings_of v = ((v.as_array ()).map (\xs -> ((xs.iter ().filter_map (\x -> x.as_str ())).map (\s -> s.to_string ())).collect ())).unwrap_or_default ()
+
+flag : &Value -> &str -> bool
+flag v key = ((v.get key).and_then (\x -> x.as_bool ())).unwrap_or false
+
+request_of : &Value -> Result Request String
+request_of v =
+  op = (field v "op")?
+  | op == "list"   = Ok Request::List
+  | op == "start"  = Ok $ Request::Begin (Start {
+    dir = (field v "dir")?,
+    branch = (field v "branch").ok (),
+    backend = (field v "backend").unwrap_or ("host".to_string ()),
+    args = strings_of ((v.get "args").unwrap_or (&Value::Null)),
+  })
+  | op == "send"   = Ok $ Request::Send ((field v "id")?) ((field v "text")?)
+  | op == "answer" = Ok $ Request::Answer ((field v "id")?) $ flag v "allow"
+  | op == "keys"   = Ok $ Request::Keys ((field v "id")?) ((field v "keys")?)
+  | op == "screen" = Ok $ Request::Show ((field v "id")?)
+  | op == "watch"  = Ok $ Request::Watch ((field v "id")?) $ flag v "screen"
+  | op == "stop"   = Ok $ Request::Stop ((field v "id")?)
+  | _              = Err "unknown op \"{op}\""
+
+-- A request line.
+pub parse_request : &str -> Result Request String
+parse_request line =
+  v = (((serde_json::from_str line) : Result Value serde_json::Error).map_err (\e -> "a request that is not JSON: {e}"))?
+  request_of $ &v
+
+-- A request as its line (what the CLI client sends).
+pub request_json : &Request -> Value
+request_json r =
+  | r is Request::List          = json!({"op": "list"})
+  | r is Request::Begin s       = json!({"op": "start", "dir": s.dir, "branch": s.branch, "backend": s.backend, "args": s.args})
+  | r is Request::Send id text  = json!({"op": "send", "id": id, "text": text})
+  | r is Request::Answer id a   = json!({"op": "answer", "id": id, "allow": a})
+  | r is Request::Keys id k     = json!({"op": "keys", "id": id, "keys": k})
+  | r is Request::Show id       = json!({"op": "screen", "id": id})
+  | r is Request::Watch id s    = json!({"op": "watch", "id": id, "screen": s})
+  | r is Request::Stop id       = json!({"op": "stop", "id": id})
+
+pub ok_with : Value -> Value
+ok_with fields =
+  mut v = json!({"ok": true})
+  | (v.as_object_mut (), fields.as_object ()) is (Some o, Some f) =
+    o.extend (f.clone ())
+    ()
+  | _ = ()
+  v
+
+pub error_line : &str -> Value
+error_line e = json!({"ok": false, "error": e})
+
+-- One event in a session's stream.
+@derive Debug Clone PartialEq Eq
+pub data Event
+  = StateIs String
+  | Hooked String String
+  | Reply String
+  | Screen String
+  | Ended String
+
+-- StateIs: the state's name. Hooked: a hook event's name and its detail line.
+-- Reply: assistant text from the transcript. Screen: the terminal's text.
+-- Ended: the session is over, and why.
+
+pub event_json : &str -> u64 -> &Event -> Value
+event_json session at_ms e =
+  | e is Event::StateIs s       = json!({"session": session, "at_ms": at_ms, "event": "state", "state": s})
+  | e is Event::Hooked name what = json!({"session": session, "at_ms": at_ms, "event": "hook", "hook": name, "detail": what})
+  | e is Event::Reply text      = json!({"session": session, "at_ms": at_ms, "event": "reply", "text": text})
+  | e is Event::Screen text     = json!({"session": session, "at_ms": at_ms, "event": "screen", "text": text})
+  | e is Event::Ended why       = json!({"session": session, "at_ms": at_ms, "event": "end", "reason": why})
+
+-- Whether a watcher wants the event: screens only when asked for.
+pub wanted : bool -> &Event -> bool
+wanted screens e = screens || !matches!(e, Event::Screen(_))
+
+test "every request round-trips through its line"
+  rs = [Request::List, Request::Begin (Start {
+    dir = "/w".to_string (),
+    branch = Some $ "b".to_string (),
+    backend = "host".to_string (),
+    args = ["--model".to_string (), "haiku".to_string ()].to_vec (),
+  }), Request::Send ("v1".to_string ()) ("hi".to_string ()), Request::Answer ("v1".to_string ()) false, Request::Keys ("v1".to_string ()) ("\r".to_string ()), Request::Show ("v1".to_string ()), Request::Watch ("v1".to_string ()) true, Request::Stop ("v1".to_string ())].to_vec ()
+  mut it = rs.iter ()
+  loop
+    Some r = it.next () else break
+    line = (request_json r).to_string ()
+    assert_eq! \-> parse_request (&line) \-> Ok (r.clone ())
+
+test "a start needs only a directory"
+  line = json!({"op": "start", "dir": "/w"}).to_string ()
+  expected = Request::Begin (Start {
+    dir = "/w".to_string (),
+    branch = None,
+    backend = "host".to_string (),
+    args = Vec::new (),
+  })
+  assert_eq! \-> parse_request (&line) \-> Ok expected
+
+test "bad requests say what is wrong"
+  assert! \-> (parse_request "nope").is_err ()
+  assert_eq! \-> parse_request (&json!({"op": "send", "id": "v1"}).to_string ()) \-> Err ("\"text\" is required and must be a string".to_string ())
+  assert_eq! \-> parse_request (&json!({"op": "fly"}).to_string ()) \-> Err ("unknown op \"fly\"".to_string ())
+
+test "responses and events"
+  assert_eq! \-> ok_with (json!({"id": "v1"})) \-> json!({"ok": true, "id": "v1"})
+  assert_eq! \-> error_line "x" \-> json!({"ok": false, "error": "x"})
+  assert_eq! \-> event_json "v1" 5 (&Event::Reply ("OK".to_string ())) \-> json!({"session": "v1", "at_ms": 5, "event": "reply", "text": "OK"})
+  assert! \-> !(wanted false (&Event::Screen (String::new ())))
+  assert! \-> wanted false (&Event::Reply (String::new ()))
