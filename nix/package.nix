@@ -13,7 +13,11 @@ in
       root = ../.;
       fileset = lib.fileset.unions [../Cargo.toml ../Cargo.lock ../build.rs ../src];
     };
-    cargoLock.lockFile = ../Cargo.lock;
+    cargoLock = {
+      lockFile = ../Cargo.lock;
+      # The graph's id_effect crates come from git at the rev Cargo.lock pins.
+      allowBuiltinFetchGit = true;
+    };
     # The tests are the Voltaic `test` blocks: the pure core against recorded
     # screens, hooks and transcripts, and whole sessions against a scripted
     # terminal. Nothing starts claude.

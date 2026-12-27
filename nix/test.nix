@@ -5,6 +5,7 @@ self: {
   name = "id_vpilot";
 
   nodes.machine = {pkgs, ...}: {
+    environment.systemPackages = [pkgs.curl];
     imports = [self.nixosModules.default];
     users.users.alice = {
       isNormalUser = true;
@@ -33,6 +34,15 @@ self: {
         machine.succeed("test \"$(stat -c %a /run/user/1000/vpilot/api.sock)\" = 600")
         machine.succeed("test \"$(stat -c %a /run/user/1000/vpilot)\" = 700")
 
+    with subtest("the graph: a 0700 store, a 0600 token, served on loopback to its bearer only"):
+        machine.wait_until_succeeds("test -s /run/user/1000/vpilot/graph.token", timeout=30)
+        machine.succeed("test \"$(stat -c %a /run/user/1000/vpilot/graph.token)\" = 600")
+        machine.succeed("test \"$(stat -c %a /home/alice/.local/state/vpilot/graph)\" = 700")
+        machine.succeed("test -f /home/alice/.local/state/vpilot/graph/graph.jsonl")
+        machine.wait_for_open_port(7817)
+        machine.succeed("curl -s -o /dev/null -w %{http_code} http://127.0.0.1:7817/rpc/ws | grep -qx 401")
+        machine.fail("curl -s -o /dev/null -w %{http_code} -H \"Authorization: Bearer $(cat /run/user/1000/vpilot/graph.token)\" http://127.0.0.1:7817/rpc/ws | grep -qx 401")
+
     with subtest("a session starts, is idle, takes a prompt and stops"):
         alice("mkdir -p ~/work")
         alice("vpilot start ~/work")
@@ -46,6 +56,7 @@ self: {
     with subtest("stopping the service removes its sockets"):
         machine.succeed("systemctl --user -M alice@ stop vpilot.service")
         machine.fail("test -e /run/user/1000/vpilot/api.sock")
+        machine.fail("test -e /run/user/1000/vpilot/graph.token")
         machine.fail("systemctl --user -M alice@ is-failed vpilot.service")
   '';
 }

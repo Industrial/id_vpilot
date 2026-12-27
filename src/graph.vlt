@@ -1,0 +1,394 @@
+-- The graph's shape, and what each fact says in it. Pure: no graph here,
+-- only the plan (`Op`s over keys) that `store` turns into a transaction.
+--
+-- Kinds and edges (every statement valid from the fact's `at_ms`; an edge
+-- that stops holding is retracted, which closes its valid interval):
+--
+--   Host               name
+--   Slot               number, part_of Host
+--   Repository         path (a directory or a clone URL), part_of Host
+--   Branch             name, part_of Repository
+--   Session            vpilot_id, dir, backend, ended (the reason)
+--                      runs_on Host     (open while the session lives; `via`: the backend)
+--                      runs_in Slot     (a VM session; open while it lives)
+--                      on_branch Branch
+--                      working_on Turn  (open while the turn runs)
+--                      waits_for PermissionRequest (open until answered; `answered`: allow)
+--   Turn               part_of Session, prompt, reply | error, outcome (ended, failed, interrupted)
+--   ToolCall           part_of Turn (or Session), tool, tool_use_id
+--   PermissionRequest  part_of Turn (or Session), tool, what, allowed
+--
+-- `via` and `answered` are statement properties: statements about the
+-- `runs_on` and `waits_for` statements.
+--
+-- Keys name what the plan refers to: `host`, `slot:N`, `repo:PATH`,
+-- `branch:PATH#NAME`, `s:ID` (a session), `s:ID/turn`, `s:ID/turn/tool:T`,
+-- `s:ID/turn/perm` (or `s:ID/perm` outside a turn), and the open edges
+-- `s:ID/runs_on`, `s:ID/runs_in`, `s:ID/working_on`, `s:ID/waits_for`.
+
+import std::collections::BTreeSet
+
+import crate::fact::{Fact, Stamped}
+
+-- The kinds vpilot writes.
+pub const KINDS : [&str; 8] = ["Host", "Slot", "Repository", "Branch", "Session", "Turn", "ToolCall", "PermissionRequest"]
+
+-- A predicate: its name, the subject it takes (a kind, `edge:PRED` for a
+-- statement property, or "" for any), what it points at (`kind:K`, or a value
+-- type: `str`, `int`, `bool`; "" for any), and whether a subject has at most
+-- one open statement of it.
+@derive Debug Clone PartialEq Eq
+pub data PredSpec
+  pub name   String
+  pub domain String
+  pub range  String
+  pub one    bool
+
+spec : &str -> &str -> &str -> bool -> PredSpec
+spec name domain range one = PredSpec {
+  name = name.to_string (),
+  domain = domain.to_string (),
+  range = range.to_string (),
+  one,
+}
+
+-- The predicates vpilot writes.
+pub predicates : Vec PredSpec
+predicates = [
+  spec "name" "" "str" true,
+  spec "number" "Slot" "int" true,
+  spec "path" "Repository" "str" true,
+  spec "part_of" "" "" true,
+  spec "vpilot_id" "Session" "str" true,
+  spec "dir" "Session" "str" true,
+  spec "backend" "Session" "str" true,
+  spec "ended" "Session" "str" true,
+  spec "runs_on" "Session" "kind:Host" true,
+  spec "via" "edge:runs_on" "str" true,
+  spec "runs_in" "Session" "kind:Slot" true,
+  spec "on_branch" "Session" "kind:Branch" true,
+  spec "working_on" "Session" "kind:Turn" true,
+  spec "waits_for" "Session" "kind:PermissionRequest" true,
+  spec "answered" "edge:waits_for" "bool" true,
+  spec "prompt" "Turn" "str" true,
+  spec "reply" "Turn" "str" true,
+  spec "error" "Turn" "str" true,
+  spec "outcome" "Turn" "str" true,
+  spec "tool" "" "str" true,
+  spec "tool_use_id" "ToolCall" "str" true,
+  spec "what" "PermissionRequest" "str" true,
+  spec "allowed" "PermissionRequest" "bool" true,
+].to_vec ()
+
+-- What a statement points at: something with a key, or a value.
+@derive Debug Clone PartialEq Eq
+pub data Obj
+  = To String
+  | Text String
+  | Number i64
+  | Flag bool
+
+-- One step of a plan.
+@derive Debug Clone PartialEq Eq
+pub data Op
+  = Make String String
+  | Say String String String Obj
+  | End String
+  | Forget String
+
+-- Make: a new entity (key, kind). Say: a statement (its key, "" for none;
+-- the subject's key; the predicate; the object). End: retract the statement
+-- with that key. Forget: drop the key and every key under it (`key/...`)
+-- once the transaction is in.
+
+make : &str -> &str -> Op
+make key kind = Op::Make (key.to_string ()) (kind.to_string ())
+
+say : &str -> &str -> Obj -> Op
+say key pred o = Op::Say (String::new ()) (key.to_string ()) (pred.to_string ()) o
+
+named : &str -> &str -> &str -> Obj -> Op
+named st key pred o = Op::Say (st.to_string ()) (key.to_string ()) (pred.to_string ()) o
+
+to : &str -> Obj
+to key = Obj::To (key.to_string ())
+
+text : &str -> Obj
+text t = Obj::Text (t.to_string ())
+
+-- What `s` says, given the keys already known. A fact about a session the
+-- graph has not seen (it started before this daemon) says nothing.
+pub plan_of : &BTreeSet String -> &str -> &Stamped -> Vec Op
+plan_of known host s =
+  me = "s:{s.session}"
+  f = &s.fact
+  | f is Fact::SessionStarted dir backend repo branch slot = [started known host (&me) (&s.session) dir backend, placed known (&me) repo branch (*slot)].concat ()
+  | !known.contains (&me)                    = Vec::new ()
+  | f is Fact::TurnStarted prompt            = turn_started known (&me) prompt
+  | f is Fact::ToolCall tool id              = tool_called known (&me) tool id
+  | f is Fact::PermissionRequested tool what = asked known (&me) tool what
+  | f is Fact::PermissionAnswered allow      = answered known (&me) (*allow)
+  | f is Fact::TurnEnded reply               = turn_over known (&me) "ended" "reply" reply
+  | f is Fact::TurnFailed message            = turn_over known (&me) "failed" "error" message
+  | f is Fact::SessionEnded reason           = ended known (&me) reason
+  | _                                        = Vec::new ()
+
+started : &BTreeSet String -> &str -> &str -> &str -> &str -> &str -> Vec Op
+started known host me id dir backend =
+  mut ops = Vec::new ()
+  | !known.contains "host" =
+    ops.push (make "host" "Host")
+    ops.push (say "host" "name" (text host))
+  | _ = ()
+  ops.push (make me "Session")
+  ops.push (say me "vpilot_id" (text id))
+  ops.push (say me "dir" (text dir))
+  ops.push (say me "backend" (text backend))
+  on = "{me}/runs_on"
+  ops.push (named (&on) me "runs_on" (to "host"))
+  ops.push (say (&on) "via" (text backend))
+  ops
+
+-- Where it runs: its slot, its repository and branch, where known.
+placed : &BTreeSet String -> &str -> &Option String -> &Option String -> Option u32 -> Vec Op
+placed known me repo branch slot =
+  mut ops = Vec::new ()
+  | slot is Some n =
+    sk = "slot:{n}"
+    | !known.contains (&sk) =
+      ops.push (make (&sk) "Slot")
+      ops.push (say (&sk) "number" (Obj::Number (n as i64)))
+      ops.push (say (&sk) "part_of" (to "host"))
+    | _ = ()
+    ops.push (named (&"{me}/runs_in") me "runs_in" (to (&sk)))
+  | _ = ()
+  | repo is Some r =
+    rk = "repo:{r}"
+    | !known.contains (&rk) =
+      ops.push (make (&rk) "Repository")
+      ops.push (say (&rk) "path" (text r))
+      ops.push (say (&rk) "part_of" (to "host"))
+    | _ = ()
+    | branch is Some b =
+      bk = "branch:{r}#{b}"
+      | !known.contains (&bk) =
+        ops.push (make (&bk) "Branch")
+        ops.push (say (&bk) "name" (text b))
+        ops.push (say (&bk) "part_of" (to (&rk)))
+      | _ = ()
+      ops.push (say me "on_branch" (to (&bk)))
+    | _ = ()
+  | _ = ()
+  ops
+
+-- An edge that is open, ended and forgotten; nothing when it is not open.
+closed : &BTreeSet String -> &str -> Vec Op
+closed known key =
+  | known.contains key = [Op::End (key.to_string ()), Op::Forget (key.to_string ())].to_vec ()
+  | _                  = Vec::new ()
+
+-- A turn starts; one still open (no Stop seen) ends as interrupted.
+turn_started : &BTreeSet String -> &str -> &str -> Vec Op
+turn_started known me prompt =
+  turn = "{me}/turn"
+  mut ops = interrupted known me
+  ops.push (make (&turn) "Turn")
+  ops.push (say (&turn) "part_of" (to me))
+  ops.push (say (&turn) "prompt" (text prompt))
+  ops.push (named (&"{me}/working_on") me "working_on" (to (&turn)))
+  ops
+
+interrupted : &BTreeSet String -> &str -> Vec Op
+interrupted known me =
+  turn = "{me}/turn"
+  mut ops = Vec::new ()
+  | known.contains (&turn) =
+    ops.push (say (&turn) "outcome" (text "interrupted"))
+    ops.extend (closed known (&"{me}/working_on"))
+    ops.extend (closed known (&"{me}/waits_for"))
+    ops.push (Op::Forget turn)
+  | _ = ()
+  ops
+
+-- What a tool call or a permission request belongs to: the turn, or the session.
+owner : &BTreeSet String -> &str -> String
+owner known me =
+  turn = "{me}/turn"
+  | known.contains (&turn) = turn
+  | _                      = me.to_string ()
+
+tool_called : &BTreeSet String -> &str -> &str -> &str -> Vec Op
+tool_called known me tool id =
+  up = owner known me
+  key = "{up}/tool:{id}"
+  [make (&key) "ToolCall", say (&key) "part_of" (to (&up)), say (&key) "tool" (text tool), say (&key) "tool_use_id" (text id)].to_vec ()
+
+asked : &BTreeSet String -> &str -> &str -> &str -> Vec Op
+asked known me tool what =
+  up = owner known me
+  key = "{up}/perm"
+  mut ops = closed known (&"{me}/waits_for")
+  ops.push (make (&key) "PermissionRequest")
+  ops.push (say (&key) "part_of" (to (&up)))
+  ops.push (say (&key) "tool" (text tool))
+  ops.push (say (&key) "what" (text what))
+  ops.push (named (&"{me}/waits_for") me "waits_for" (to (&key)))
+  ops
+
+-- The open request's key, in the turn or the session.
+pending : &BTreeSet String -> &str -> Option String
+pending known me =
+  in_turn = "{me}/turn/perm"
+  bare = "{me}/perm"
+  | known.contains (&in_turn) = Some in_turn
+  | known.contains (&bare)    = Some bare
+  | _                         = None
+
+answered : &BTreeSet String -> &str -> bool -> Vec Op
+answered known me allow =
+  waits = "{me}/waits_for"
+  | pending known me is Some key =
+    mut ops = [say (&key) "allowed" (Obj::Flag allow)].to_vec ()
+    | known.contains (&waits) =
+      ops.push (say (&waits) "answered" (Obj::Flag allow))
+      ops.extend (closed known (&waits))
+    | _ = ()
+    ops.push (Op::Forget key)
+    ops
+  | _ = Vec::new ()
+
+turn_over : &BTreeSet String -> &str -> &str -> &str -> &str -> Vec Op
+turn_over known me outcome pred said =
+  turn = "{me}/turn"
+  | known.contains (&turn) =
+    mut ops = [say (&turn) "outcome" (text outcome), say (&turn) pred (text said)].to_vec ()
+    ops.extend (closed known (&"{me}/working_on"))
+    ops.extend (closed known (&"{me}/waits_for"))
+    ops.push (Op::Forget turn)
+    ops
+  | _ = Vec::new ()
+
+ended : &BTreeSet String -> &str -> &str -> Vec Op
+ended known me reason =
+  mut ops = interrupted known me
+  ops.extend (closed known (&"{me}/waits_for"))
+  ops.push (say me "ended" (text reason))
+  ops.extend (closed known (&"{me}/runs_on"))
+  ops.extend (closed known (&"{me}/runs_in"))
+  ops.push (Op::Forget (me.to_string ()))
+  ops
+
+-- The keys a plan leaves known: those made and named added, those forgotten
+-- dropped (with everything under them). What `store` does with the graph's
+-- ids, without them.
+pub after : &BTreeSet String -> &[Op] -> BTreeSet String
+after known ops =
+  mut keys = known.clone ()
+  mut it = ops.iter ()
+  loop
+    Some op = it.next () else break
+    | op is Op::Make k _ = keys.insert (k.clone ())
+    | op is Op::Say st _ _ _ && !st.is_empty () = keys.insert (st.clone ())
+    | _ = false
+  mut gone = ops.iter ()
+  loop
+    Some op = gone.next () else break
+    | op is Op::Forget k =
+      prefix = "{k}/"
+      keys.retain (\x -> x != k && !x.starts_with (&prefix))
+    | _ = ()
+  keys
+
+@cfg test
+at : u64 -> Fact -> Stamped
+at ms fact = Stamped {
+  session = "v1".to_string (),
+  at_ms = ms,
+  fact,
+}
+
+@cfg test
+replay : Vec Stamped -> (Vec (Vec Op), BTreeSet String)
+replay facts =
+  mut known = BTreeSet::new ()
+  mut plans = Vec::new ()
+  mut it = facts.iter ()
+  loop
+    Some s = it.next () else break
+    ops = plan_of (&known) "drakkar" s
+    known := after (&known) (&ops)
+    plans.push ops
+  (plans, known)
+
+test "a session starting on a branch in a slot makes the host, the slot, the repository and the branch once"
+  start = at 1 (Fact::SessionStarted ("/work".to_string ()) ("vm".to_string ()) (Some ("/src/thing".to_string ())) (Some ("b1".to_string ())) (Some 2))
+  (plans, known) = replay ([start.clone ()].to_vec ())
+  ops = &plans[0]
+  assert! \-> ops.contains (&make "host" "Host")
+  assert! \-> ops.contains (&say "host" "name" (text "drakkar"))
+  assert! \-> ops.contains (&make "s:v1" "Session")
+  assert! \-> ops.contains (&named "s:v1/runs_on" "s:v1" "runs_on" (to "host"))
+  assert! \-> ops.contains (&say "s:v1/runs_on" "via" (text "vm"))
+  assert! \-> ops.contains (&say "slot:2" "number" (Obj::Number 2))
+  assert! \-> ops.contains (&named "s:v1/runs_in" "s:v1" "runs_in" (to "slot:2"))
+  assert! \-> ops.contains (&say "branch:/src/thing#b1" "part_of" (to "repo:/src/thing"))
+  assert! \-> ops.contains (&say "s:v1" "on_branch" (to "branch:/src/thing#b1"))
+  assert! \-> known.contains "slot:2"
+  again = plan_of (&known) "drakkar" (&Stamped {
+    session = "v2".to_string (),
+    at_ms = 2,
+    fact = Fact::SessionStarted ("/work".to_string ()) ("vm".to_string ()) (Some ("/src/thing".to_string ())) (Some ("b1".to_string ())) (Some 2),
+  })
+  assert! \-> !again.contains (&make "host" "Host")
+  assert! \-> !again.contains (&make "slot:2" "Slot")
+  assert! \-> !again.contains (&make "branch:/src/thing#b1" "Branch")
+
+test "a turn, a tool call and a permission prompt: the open edges close when they stop holding"
+  facts = [
+    at 1 (Fact::SessionStarted ("/w".to_string ()) ("host".to_string ()) None None None),
+    at 2 (Fact::TurnStarted ("hi".to_string ())),
+    at 3 (Fact::ToolCall ("Bash".to_string ()) ("t1".to_string ())),
+    at 4 (Fact::PermissionRequested ("Bash".to_string ()) ("touch a".to_string ())),
+    at 5 (Fact::PermissionAnswered true),
+    at 6 (Fact::TurnEnded ("OK".to_string ())),
+    at 7 (Fact::SessionEnded ("prompt_input_exit".to_string ())),
+  ].to_vec ()
+  (plans, known) = replay facts
+  assert! \-> plans[1].contains (&named "s:v1/working_on" "s:v1" "working_on" (to "s:v1/turn"))
+  assert! \-> plans[2].contains (&say "s:v1/turn/tool:t1" "part_of" (to "s:v1/turn"))
+  assert! \-> plans[3].contains (&named "s:v1/waits_for" "s:v1" "waits_for" (to "s:v1/turn/perm"))
+  assert_eq! \-> plans[4] \-> [say "s:v1/turn/perm" "allowed" (Obj::Flag true), say "s:v1/waits_for" "answered" (Obj::Flag true), Op::End ("s:v1/waits_for".to_string ()), Op::Forget ("s:v1/waits_for".to_string ()), Op::Forget ("s:v1/turn/perm".to_string ())].to_vec ()
+  assert! \-> plans[5].contains (&say "s:v1/turn" "reply" (text "OK"))
+  assert! \-> plans[5].contains (&Op::End ("s:v1/working_on".to_string ()))
+  assert! \-> plans[6].contains (&say "s:v1" "ended" (text "prompt_input_exit"))
+  assert! \-> plans[6].contains (&Op::End ("s:v1/runs_on".to_string ()))
+  assert_eq! \-> known \-> ["host".to_string ()].into_iter ().collect ()
+
+test "a turn an API error ended keeps the error; a new turn over an open one interrupts it"
+  facts = [
+    at 1 (Fact::SessionStarted ("/w".to_string ()) ("host".to_string ()) None None None),
+    at 2 (Fact::TurnStarted ("a".to_string ())),
+    at 3 (Fact::TurnFailed ("API Error: 401".to_string ())),
+    at 4 (Fact::TurnStarted ("b".to_string ())),
+    at 5 (Fact::TurnStarted ("c".to_string ())),
+  ].to_vec ()
+  (plans, _) = replay facts
+  assert! \-> plans[2].contains (&say "s:v1/turn" "outcome" (text "failed"))
+  assert! \-> plans[2].contains (&say "s:v1/turn" "error" (text "API Error: 401"))
+  assert! \-> !plans[3].contains (&say "s:v1/turn" "outcome" (text "interrupted"))
+  assert! \-> plans[4].contains (&say "s:v1/turn" "outcome" (text "interrupted"))
+  assert! \-> plans[4].contains (&Op::End ("s:v1/working_on".to_string ()))
+
+test "a fact about a session the graph never saw says nothing"
+  (plans, _) = replay ([at 1 (Fact::TurnStarted ("x".to_string ()))].to_vec ())
+  assert! \-> plans[0].is_empty ()
+
+test "every predicate's subject and object kinds are declared kinds"
+  ps = predicates ()
+  mut it = ps.iter ()
+  loop
+    Some p = it.next () else break
+    | (p.range.strip_prefix "kind:") is Some k = assert! \-> KINDS.contains (&k)
+    | _ = ()
+    | !p.domain.is_empty () && !p.domain.starts_with "edge:" = assert! \-> KINDS.contains (&p.domain.as_str ())
+    | _ = ()

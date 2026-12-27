@@ -483,8 +483,8 @@ fresh_live = Live {
 }
 
 -- A spawned session, registered and running on its own fiber.
-began : Daemon -> BackendTool -> Launch -> Term -> Effect Value VpilotError HNil
-began d b l t =
+began : Daemon -> BackendTool -> Option String -> Launch -> Term -> Effect Value VpilotError HNil
+began d b repo l t =
   c = Cell {
     launch = l.clone (),
     term = t,
@@ -501,7 +501,7 @@ began d b l t =
   session = acquire_use_release (succeed (c.clone ())) (move \cell -> used (d2.clone ()) cell) (move \cell _kind -> released (d3.clone ()) cell)
   effect!
     registered_in(&d, c.clone());
-    ~record(d.clone(), l.id.clone(), Fact::SessionStarted(l.dir.clone(), l.backend.clone()));
+    ~record(d.clone(), l.id.clone(), Fact::SessionStarted(l.dir.clone(), l.backend.clone(), repo, l.branch.clone(), l.vm.as_ref().map(|g| g.slot)));
     ~publish(d.clone(), c2.clone(), Event::StateIs(state_name(&State::Starting)));
     let handle = ~session.fork_daemon();
     kept_handle(&c3, handle);
@@ -513,10 +513,19 @@ start d s =
   | backend_named (&d) (&s.backend) is Err e = fail e
   | backend_named (&d) (&s.backend) is Ok b  =
     l = launch_of (&d) (&s)
+    repo = repo_of (&s)
     b2 = b.clone ()
     b3 = b.clone ()
     spawned = move \l2 -> spawn_or_release (b2.clone ()) l2
-    ((b.0.prepare l).flat_map spawned).flat_map (move \pair -> began (d.clone ()) (b3.clone ()) pair.0 pair.1)
+    ((b.0.prepare l).flat_map spawned).flat_map (move \pair -> began (d.clone ()) (b3.clone ()) (repo.clone ()) pair.0 pair.1)
+
+-- The repository a session was started from: its directory, or the guest's
+-- clone URL.
+repo_of : &Start -> Option String
+repo_of s =
+  | !s.dir.is_empty () = Some $ s.dir.clone ()
+  | s.vm.as_ref () is Some g = g.repo.clone ()
+  | _                  = None
 
 spawn_or_release : BackendTool -> Launch -> Effect (Launch, Term) VpilotError HNil
 spawn_or_release b l =

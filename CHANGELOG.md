@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.4.0 (2026-12-27)
+
+- The daemon's graph: every session's facts as statements in an
+  id_effect_graph file store (`--graph DIR`, default
+  `~/.local/state/vpilot/graph`; `off`), in the space `vpilot.HOST/sessions`:
+  Host, Slot, Repository, Branch, Session, Turn, ToolCall, PermissionRequest;
+  open edges (`runs_on`, `runs_in`, `working_on`, `waits_for`) retracted when
+  they stop holding; statement properties `via` and `answered`. What a killed
+  daemon left open is closed at the next start.
+- The Graph RPC service over WebSocket on `--graph-listen` (default
+  `127.0.0.1:7817`) for Atlas: bearer token new at every start in
+  `--graph-token` (default `$XDG_RUNTIME_DIR/vpilot/graph.token`, 0600); its
+  bearer is `atlas.HOST`, reading this host's sessions. NixOS options
+  `graph`, `graphListen`, `graphToken`.
+- `session_started` facts carry `repo`, `branch` and `slot`.
+- id_effect comes from git (the rev with id_effect_graph's remote surface);
+  the crates.io crate is built without the graph (`bin/crates-io`).
+
 ## 0.3.0 (2026-12-27)
 
 - A turn that an API error ends is back to `idle`: the `StopFailure` hook

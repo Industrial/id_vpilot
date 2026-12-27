@@ -1,0 +1,27 @@
+-- The daemon's graph in a build without feature `graph` (the crates.io
+-- build: id_effect_graph's remote surface is not on crates.io yet). Nothing
+-- is opened and nothing served; `src/store.vlt` is the real one.
+
+import std::sync::Arc
+
+import id_effect::{Effect, HNil, fail, succeed}
+
+import crate::cli::DaemonOptions
+import crate::common::VpilotError
+import crate::common::VpilotError::Usage
+import crate::fact::{Facts, NoFacts}
+
+@derive Debug Clone
+pub data Opened
+
+pub opened : DaemonOptions -> Effect (Option Opened) VpilotError HNil
+opened _o = succeed None
+
+pub sink_of : &Opened -> Facts
+sink_of _o = Facts $ Arc::new NoFacts
+
+pub graph_query : String -> String -> Vec String -> Effect () VpilotError HNil
+graph_query _at _token _what = fail $ Usage "vpilot graph: this vpilot is built without the graph (the crates.io build); use the flake's".to_string ()
+
+pub served : Opened -> Effect () VpilotError HNil
+served _o = succeed (())

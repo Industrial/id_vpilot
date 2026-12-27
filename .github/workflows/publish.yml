@@ -105,7 +105,7 @@ jobs:
       - name: .crate and SBOM
         run: |
           nix shell nixpkgs#cargo nixpkgs#rustc nixpkgs#cargo-cyclonedx --command bash -c '
-            cargo package --locked
+            bin/crates-io cargo package
             cp target/package/id_vpilot-*.crate dist/
             cargo cyclonedx --format json --override-filename id_vpilot.cdx
             cp id_vpilot.cdx.json "dist/id_vpilot-$TAG.cdx.json"
@@ -152,5 +152,5 @@ jobs:
             if [ -z "$DRY_RUN" ] && curl -fsS -A "id_vpilot-publish (github.com/Industrial/id_vpilot)" "https://crates.io/api/v1/crates/id_vpilot/$version" >/dev/null 2>&1; then
               echo "id_vpilot $version is already on crates.io"; exit 0
             fi
-            cargo publish --locked $DRY_RUN
+            bin/crates-io cargo publish $DRY_RUN
           '
