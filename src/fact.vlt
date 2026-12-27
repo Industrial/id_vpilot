@@ -1,0 +1,147 @@
+-- Facts about agent sessions, for a graph store: an agent session, its turns,
+-- its tool calls and its permission requests, each with a timestamp.
+--
+-- `FactSink` is the capability. vpilot has two sinks now: `NoFacts` (the
+-- default) and `JsonlFacts` (one JSON object per line, appended to a file). A
+-- graph sink (id_effect_graph) is a third implementation of the same class.
+
+import std::fs::OpenOptions
+import std::io::Write
+import std::sync::{Arc, Mutex}
+
+import id_effect::{Effect, HNil, Never, succeed, suspend}
+
+@derive Debug Clone PartialEq Eq
+pub data Fact
+  = SessionStarted String String
+  | TurnStarted String
+  | TurnEnded String
+  | ToolCall String String
+  | PermissionRequested String String
+  | PermissionAnswered bool
+  | SessionEnded String
+
+-- SessionStarted: the directory and the backend. TurnStarted: the prompt.
+-- TurnEnded: the last assistant message. ToolCall: the tool and its
+-- tool_use_id. PermissionRequested: the tool and what it asks. SessionEnded:
+-- why.
+
+-- A fact about one vpilot session, at a time (milliseconds since the epoch).
+@derive Debug Clone PartialEq Eq
+pub data Stamped
+  pub session String
+  pub at_ms   u64
+  pub fact    Fact
+
+pub kind_of : &Fact -> &str
+kind_of f =
+  | f is Fact::SessionStarted _ _      = "session_started"
+  | f is Fact::TurnStarted _           = "turn_started"
+  | f is Fact::TurnEnded _             = "turn_ended"
+  | f is Fact::ToolCall _ _            = "tool_call"
+  | f is Fact::PermissionRequested _ _ = "permission_requested"
+  | f is Fact::PermissionAnswered _    = "permission_answered"
+  | f is Fact::SessionEnded _          = "session_ended"
+
+fields_of : &Fact -> serde_json::Value
+fields_of f =
+  | f is Fact::SessionStarted dir backend   = serde_json::json!({"dir": dir, "backend": backend})
+  | f is Fact::TurnStarted prompt           = serde_json::json!({"prompt": prompt})
+  | f is Fact::TurnEnded text               = serde_json::json!({"text": text})
+  | f is Fact::ToolCall tool id             = serde_json::json!({"tool": tool, "tool_use_id": id})
+  | f is Fact::PermissionRequested tool what = serde_json::json!({"tool": tool, "what": what})
+  | f is Fact::PermissionAnswered allow     = serde_json::json!({"allow": allow})
+  | f is Fact::SessionEnded reason          = serde_json::json!({"reason": reason})
+
+-- A fact as one JSON object: `{"session", "at_ms", "kind", ...fields}`.
+pub fact_json : &Stamped -> serde_json::Value
+fact_json s =
+  mut v = fields_of $ &s.fact
+  | v.as_object_mut () is Some o =
+    o.insert ("session".to_string ()) (serde_json::Value::from (s.session.clone ()))
+    o.insert ("at_ms".to_string ()) (serde_json::Value::from s.at_ms)
+    o.insert ("kind".to_string ()) (serde_json::Value::from (kind_of (&s.fact)))
+    ()
+  | _ = ()
+  v
+
+-- Where facts go. Publishing never fails the session: a sink handles its own errors.
+pub class FactSink
+  publish : &Self -> Stamped -> Effect () Never HNil
+
+pub newtype Facts = Facts (pub Arc (dyn FactSink + Send + Sync))
+
+instance Clone Facts
+  clone : &Self -> Self
+  clone it = Facts $ Arc::clone $ &it.0
+
+-- No sink: facts are dropped.
+@derive Debug Clone Copy Default
+pub data NoFacts
+
+publish (it NoFacts) _fact = succeed (())
+
+-- One JSON object per line, appended to `path`. A write that fails is said on
+-- stderr once per fact and dropped.
+@derive Debug Clone
+pub data JsonlFacts
+  pub path String
+
+appended : &str -> &Stamped -> Result () String
+appended path fact =
+  line = "{fact_json fact}\n"
+  mut file = ((((OpenOptions::new ().create true).append true).open path).map_err (\e -> "opening {path}: {e}"))?
+  (file.write_all (line.as_bytes ())).map_err (\e -> "writing {path}: {e}")
+
+publish (it JsonlFacts) fact =
+  path = it.path.clone ()
+  suspend $ move \->
+    | appended (&path) (&fact) is Err e =
+      eprintln! \-> "vpilot: facts: {e}"
+      succeed (())
+    | _ = succeed (())
+
+-- Kept in memory, for tests.
+@derive Debug Clone Default
+pub data Recorded
+  pub facts (Arc (Mutex (Vec Stamped)))
+
+pub recorded_of : &Recorded -> Vec Stamped
+recorded_of r = (r.facts.lock ().map (\v -> v.clone ())).unwrap_or_default ()
+
+publish (it Recorded) fact =
+  | it.facts.lock () is Ok held =
+    mut v = held
+    v.push fact
+    succeed (())
+  | _ = succeed (())
+
+test "a fact is one JSON object with its session, time and kind"
+  s = Stamped {
+    session = "v1".to_string (),
+    at_ms = 7,
+    fact = Fact::ToolCall ("Bash".to_string ()) ("t1".to_string ()),
+  }
+  v = fact_json $ &s
+  assert_eq! \-> v["kind"] \-> "tool_call"
+  assert_eq! \-> v["session"] \-> "v1"
+  assert_eq! \-> v["at_ms"] \-> 7
+  assert_eq! \-> v["tool_use_id"] \-> "t1"
+
+test "the JSONL sink appends one line per fact"
+  dir = (std::env::temp_dir ()).join "vpilot-facts-{std::process::id ()}"
+  (std::fs::create_dir_all $ &dir).expect "scratch"
+  p = (dir.join "facts.jsonl").to_string_lossy ().to_string ()
+  sink = JsonlFacts {
+    path = p.clone (),
+  }
+  one = Stamped {
+    session = "v1".to_string (),
+    at_ms = 1,
+    fact = Fact::TurnStarted ("hi".to_string ()),
+  }
+  id_effect::testing::run_test (sink.publish (one.clone ()))
+  id_effect::testing::run_test (sink.publish one)
+  text = (std::fs::read_to_string $ &p).expect "read"
+  assert_eq! \-> text.lines ().count () \-> 2
+  (std::fs::remove_dir_all $ &dir).ok ()

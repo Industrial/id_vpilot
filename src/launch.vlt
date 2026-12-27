@@ -1,0 +1,143 @@
+-- How a session is started: the `claude` command line, its environment and
+-- vpilot's own settings file. Pure.
+--
+-- The usage criterion, by construction: vpilot adds no model calls, MCP
+-- servers, tools or system-prompt text to a session. The command line is the
+-- operator's (`claude` and the arguments they gave) plus one `--settings FILE`;
+-- that file holds hooks and nothing else; every hook runs `vpilot hook`, which
+-- prints nothing to stdout (a hook's stdout can become context). The
+-- environment is the daemon's, minus Claude Code's session markers.
+
+-- The hook events vpilot listens to.
+pub const HOOK_EVENTS : [&str; 8] = ["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "PermissionRequest", "Notification", "Stop", "SessionEnd"]
+
+-- Seconds Claude Code gives a hook. `vpilot hook` hands its event to a local
+-- socket and exits; it never holds a turn up for long.
+pub const HOOK_TIMEOUT_SECS : u64 = 10
+
+-- One session to start.
+@derive Debug Clone PartialEq Eq
+pub data Launch
+  pub id           String
+  pub dir          String
+  pub branch       (Option String)
+  pub backend      String
+  pub claude       String
+  pub args         (Vec String)
+  pub settings     String
+  pub hook_command String
+  pub rows         u16
+  pub cols         u16
+
+pub const ROWS : u16 = 40
+pub const COLS : u16 = 120
+
+-- A vpilot session id: the start time and a counter, unique per daemon.
+pub session_id : u64 -> u64 -> String
+session_id epoch_ms n = "v{epoch_ms}-{n}"
+
+-- A word for a POSIX shell: single-quoted, with `'` written as `'\''`.
+pub shell_quote : &str -> String
+shell_quote s =
+  inner = s.replace "'" "'\\''"
+  "'{inner}'"
+
+-- The command a hook runs: `vpilot hook`, told the socket and the session.
+pub hook_command : &str -> &str -> &str -> String
+hook_command exe socket session = "{shell_quote exe} hook --socket {shell_quote socket} --session {shell_quote session}"
+
+-- vpilot's settings file: hooks, and nothing else.
+pub settings_json : &str -> String
+settings_json command =
+  entry = serde_json::json!([{"hooks": [{"type": "command", "command": command, "timeout": HOOK_TIMEOUT_SECS}]}])
+  mut hooks = serde_json::Map::new ()
+  mut names = HOOK_EVENTS.iter ()
+  loop
+    Some name = names.next () else break
+    hooks.insert (name.to_string ()) (entry.clone ())
+  (serde_json::to_string_pretty (&serde_json::json!({"hooks": hooks}))).unwrap_or_default ()
+
+-- The command line: the operator's, plus vpilot's settings.
+pub claude_argv : &Launch -> Vec String
+claude_argv l =
+  mut argv = [l.claude.clone ()].to_vec ()
+  argv.extend (l.args.iter ().cloned ())
+  argv.push ("--settings".to_string ())
+  argv.push (l.settings.clone ())
+  argv
+
+-- An environment variable that marks the process as inside a Claude Code
+-- session. Inherited, it changes the child's behaviour (a child session does
+-- not save its transcript), so it is never passed on.
+pub scrubbed : &str -> bool
+scrubbed name = name.starts_with "CLAUDE_CODE_" || name == "CLAUDECODE" || name == "CLAUDE_PID" || name == "CLAUDE_EFFORT" || name == "AI_AGENT"
+
+-- The child's environment: the daemon's without the markers, with a TERM the
+-- screen model speaks.
+pub clean_env : Vec (String, String) -> Vec (String, String)
+clean_env env =
+  mut out = ((env.into_iter ().filter (\kv -> !scrubbed (&kv.0) && kv.0 != "TERM")).collect ()) : Vec (String, String)
+  out.push (("TERM".to_string (), "xterm-256color".to_string ()))
+  out
+
+-- A branch is a new git worktree of `dir`, under the daemon's state directory.
+pub worktree_of : &str -> &str -> String
+worktree_of state id = "{state}/worktrees/{id}"
+
+-- A branch name vpilot passes to git: letters, digits and -._/, not starting
+-- with - or /, without .. or //.
+pub valid_branch : &str -> Result () String
+valid_branch name =
+  ok_chars = name.chars ().all (\c -> c.is_ascii_alphanumeric () || "-._/".contains c)
+  | name.is_empty ()                                                                         = Err $ "an empty branch name".to_string ()
+  | !ok_chars                                                                                = Err "{name}: only letters, digits and -._/ are allowed"
+  | name.starts_with "-" || name.starts_with "/" || name.contains ".." || name.contains "//" = Err "{name}: not a valid branch name"
+  | _                                                                                        = Ok ()
+
+@cfg test
+sample : Launch
+sample = Launch {
+  id = "v1-1".to_string (),
+  dir = "/w".to_string (),
+  branch = None,
+  backend = "host".to_string (),
+  claude = "claude".to_string (),
+  args = ["--model".to_string (), "haiku".to_string ()].to_vec (),
+  settings = "/run/v/s.json".to_string (),
+  hook_command = "vpilot hook".to_string (),
+  rows = ROWS,
+  cols = COLS,
+}
+
+test "the command line is the operator's plus one --settings"
+  plain = ["claude".to_string (), "--model".to_string (), "haiku".to_string ()].to_vec ()
+  argv = claude_argv $ &sample ()
+  assert_eq! \-> argv.get (std::ops::RangeTo { end = 3 }) \-> Some (plain.as_slice ())
+  assert_eq! \-> argv.len () \-> plain.len () + 2
+  assert_eq! \-> argv[3] \-> "--settings"
+  assert! \-> !argv.iter ().any (\a -> a.contains "mcp" || a.contains "system-prompt" || a.contains "tools")
+
+test "the settings file holds hooks and nothing else, each one vpilot hook"
+  v = (serde_json::from_str (&settings_json "vpilot hook")) : Result serde_json::Value serde_json::Error
+  v2 = v.expect "json"
+  o = v2.as_object ().expect "object"
+  assert_eq! \-> o.len () \-> 1
+  hooks = o["hooks"].as_object ().expect "hooks"
+  assert_eq! \-> hooks.len () \-> HOOK_EVENTS.len ()
+  assert! \-> hooks.values ().all (\h -> h[0]["hooks"][0]["command"] == "vpilot hook" && h[0]["hooks"][0]["type"] == "command")
+
+test "Claude Code's session markers are not inherited"
+  env = [("HOME".to_string (), "/h".to_string ()), ("CLAUDECODE".to_string (), "1".to_string ()), ("CLAUDE_CODE_CHILD_SESSION".to_string (), "1".to_string ()), ("TERM".to_string (), "dumb".to_string ()), ("ANTHROPIC_MODEL".to_string (), "m".to_string ())].to_vec ()
+  out = clean_env env
+  names = (out.iter ().map (\kv -> kv.0.clone ())).collect () : Vec String
+  assert_eq! \-> names \-> ["HOME".to_string (), "ANTHROPIC_MODEL".to_string (), "TERM".to_string ()].to_vec ()
+  assert! \-> out.contains (&("TERM".to_string (), "xterm-256color".to_string ()))
+
+test "a hook command survives any path"
+  assert_eq! \-> hook_command "/x y/vpilot" "/run/a'b.sock" "v1" \-> "'/x y/vpilot' hook --socket '/run/a'\\''b.sock' --session 'v1'"
+
+test "branch names: ordinary ones pass, option-like ones do not"
+  assert! \-> (valid_branch "feat/x-1").is_ok ()
+  assert! \-> (valid_branch "-rf").is_err ()
+  assert! \-> (valid_branch "a..b").is_err ()
+  assert! \-> (valid_branch "a b").is_err ()

@@ -1,0 +1,154 @@
+-- What the terminal shows, as far as vpilot needs to know: which of Claude
+-- Code's known dialogs is up, or whether the input box is ready. Output is
+-- never read from the screen (that is what the hooks and the transcript are
+-- for); the screen is used only to get past start-up dialogs and to answer a
+-- permission prompt with the right keys.
+--
+-- Every function here is pure, over the screen's text as vt100 renders it.
+-- The fixtures under `src/fixtures/screens` are screens recorded from
+-- Claude Code 2.1.330 in a 40x120 terminal.
+
+-- A recognised screen.
+@derive Debug Clone Copy PartialEq Eq
+pub data Screen
+  = Trust bool
+  | Mcp
+  | Permission
+  | Ready
+  | Other
+
+-- The workspace-trust dialog ("Yes, I trust this folder"); the flag is whether
+-- the cursor is on "Yes" (it starts on "No, exit").
+-- The MCP-approval dialog for a project's `.mcp.json` servers.
+-- A tool permission prompt ("Do you want to proceed?").
+-- The input box, with no dialog in front of it.
+pub recognise : &str -> Screen
+recognise text =
+  | text.contains "Yes, I trust this folder"                                         = Screen::Trust $ selected text "Yes, I trust this folder"
+  | text.contains "MCP servers found in this project" || text.contains "Esc to reject all" = Screen::Mcp
+  | text.contains "Do you want to proceed?" && text.contains "Esc to cancel"         = Screen::Permission
+  | input_box text                                                                    = Screen::Ready
+  | _                                                                                 = Screen::Other
+
+-- Whether the line holding `option` has the selection cursor.
+selected : &str -> &str -> bool
+selected text option = text.lines ().any (\l -> l.contains option && l.trim_start ().starts_with "❯")
+
+-- The input box: a line starting with the prompt mark, directly under a rule.
+input_box : &str -> bool
+input_box text =
+  lines = (text.lines ().collect ()) : Vec (&str)
+  (lines.windows 2).any (\w -> w[0].starts_with "────" && w[1].starts_with "❯")
+
+-- The keys that move a recognised dialog on, by policy: accept the workspace
+-- trust (the operator named the directory), reject a project's MCP servers
+-- (vpilot adds none and enables none). Nothing for any other screen.
+@derive Debug Clone Copy PartialEq Eq
+pub data Policy
+  pub trust bool
+  pub mcp   bool
+
+pub default_policy : Policy
+default_policy = Policy {
+  trust = true,
+  mcp = false,
+}
+
+pub const DOWN : &str = "\u{1b}[B"
+pub const ENTER : &str = "\r"
+pub const ESC : &str = "\u{1b}"
+
+-- Keys for a dialog the policy answers itself; None when it is the operator's.
+pub dialog_keys : Policy -> Screen -> Option String
+dialog_keys p s =
+  | s is Screen::Trust false && p.trust = Some $ DOWN.to_string ()
+  | s is Screen::Trust true && p.trust  = Some $ ENTER.to_string ()
+  | s is Screen::Mcp && !p.mcp          = Some $ ESC.to_string ()
+  | s is Screen::Mcp && p.mcp           = Some $ ENTER.to_string ()
+  | _                                   = None
+
+-- The keys that answer a permission prompt: Enter takes the selected
+-- "1. Yes"; Esc cancels, which Claude Code reports as an interrupted turn.
+pub permission_keys : bool -> String
+permission_keys allow =
+  | allow = ENTER.to_string ()
+  | _     = ESC.to_string ()
+
+-- A prompt, typed into the input box: Ctrl-U clears what is there, the text
+-- goes in as typed (or as a bracketed paste when it has a newline, so the
+-- newline does not submit), then Enter submits. Separate writes: Claude Code
+-- reads a burst as a paste and would not submit it.
+pub prompt_keys : &str -> Vec String
+prompt_keys text =
+  body = if_multiline text
+  ["\u{15}".to_string (), body, ENTER.to_string ()].to_vec ()
+
+if_multiline : &str -> String
+if_multiline text =
+  | text.contains "\n" = "\u{1b}[200~{text}\u{1b}[201~"
+  | _                  = text.to_string ()
+
+-- Replies to the terminal queries in `chunk` (cursor position, device
+-- attributes), so a program waiting for its terminal's answer gets one.
+-- `cursor` is (row, column), zero-based.
+pub replies : &[u8] -> (u16, u16) -> Vec u8
+replies chunk cursor =
+  mut out = Vec::new ()
+  | contains chunk b"\x1b[6n" = out.extend_from_slice ("\u{1b}[{cursor.0 + 1};{cursor.1 + 1}R".as_bytes ())
+  | contains chunk b"\x1b[c"  = out.extend_from_slice (b"\x1b[?1;2c")
+  | _                        = ()
+  out
+
+contains : &[u8] -> &[u8] -> bool
+contains hay needle = (hay.windows (needle.len ())).any (\w -> w == needle)
+
+-- The text of a vt100 screen, as the recognisers read it.
+pub text_of : &vt100::Screen -> String
+text_of s = s.contents ()
+
+@cfg test
+screen : &str -> Screen
+screen name =
+  text = (std::fs::read_to_string "{env!("CARGO_MANIFEST_DIR")}/src/fixtures/screens/{name}.txt").expect "fixture"
+  recognise $ &text
+
+test "every recorded dialog is recognised"
+  assert_eq! \-> screen "trust" \-> Screen::Trust false
+  assert_eq! \-> screen "trust-yes-selected" \-> Screen::Trust true
+  assert_eq! \-> screen "mcp" \-> Screen::Mcp
+  assert_eq! \-> screen "permission" \-> Screen::Permission
+
+test "the input box is ready when no dialog is up"
+  assert_eq! \-> screen "idle" \-> Screen::Ready
+  assert_eq! \-> screen "idle-mcp-rejected" \-> Screen::Ready
+  assert_eq! \-> screen "typed" \-> Screen::Ready
+  assert_eq! \-> screen "after-stop" \-> Screen::Ready
+  assert_eq! \-> screen "interrupted" \-> Screen::Ready
+  assert_eq! \-> recognise "" \-> Screen::Other
+
+test "the policy accepts trust in two steps and rejects MCP servers"
+  p = default_policy ()
+  assert_eq! \-> dialog_keys p (Screen::Trust false) \-> Some $ DOWN.to_string ()
+  assert_eq! \-> dialog_keys p (Screen::Trust true) \-> Some $ ENTER.to_string ()
+  assert_eq! \-> dialog_keys p Screen::Mcp \-> Some $ ESC.to_string ()
+  assert_eq! \-> dialog_keys p Screen::Permission \-> None
+  assert_eq! \-> dialog_keys p Screen::Ready \-> None
+  ask = Policy {
+    trust = false,
+    mcp = false,
+  }
+  assert_eq! \-> dialog_keys ask (Screen::Trust false) \-> None
+
+test "a cursor-position query gets its answer"
+  assert_eq! \-> replies b"ab\x1b[6ncd" (4, 9) \-> b"\x1b[5;10R".to_vec ()
+  assert! \-> (replies b"plain" (0, 0)).is_empty ()
+
+test "a prompt is cleared, pasted and submitted"
+  k = prompt_keys "two\nlines"
+  assert_eq! \-> k.len () \-> 3
+  assert_eq! \-> k[1] \-> "\u{1b}[200~two\nlines\u{1b}[201~"
+
+test "vt100 renders a recorded dialog the recognisers know"
+  mut p = vt100::Parser::new 40 120 0
+  p.process ("\u{1b}[2J\u{1b}[1;1H Accessing workspace:\r\n ❯ No, exit\r\n   Yes, I trust this folder\r\n".as_bytes ())
+  assert_eq! \-> recognise (&text_of (p.screen ())) \-> Screen::Trust false
