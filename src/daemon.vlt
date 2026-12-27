@@ -94,6 +94,9 @@ pub data Live
   pub kept           (BTreeSet String)
   pub skipping       bool
   pub copy           String
+  -- The permission prompt up is a background subagent's, raised while the
+  -- session was idle (answered, it is idle again).
+  pub idle_prompt    bool
 
 -- A subagent of the session: its id, how far its transcript is read, its
 -- tally, and the Task/Agent call it answers ("" until known).
@@ -743,6 +746,7 @@ fresh_live = Live {
   kept = BTreeSet::new (),
   skipping = false,
   copy = String::new (),
+  idle_prompt = false,
 }
 
 -- A spawned session, registered and running on its own fiber.
@@ -841,7 +845,22 @@ answer d id choice =
     reply = answer_reply (&id) (&choice)
     | !awaiting (&s) = fail $ Usage "{id} has no prompt to answer (a permission prompt or the MCP dialog)"
     | keys is Err why = fail $ Usage "{id}: {why}"
-    | _               = (apply d c (Input::Answered choice (keys.unwrap_or_default ()))).map (move \_ -> ok_with reply)
+    | _               =
+      idle = (with_live (&c) (\l -> idle_taken l)).unwrap_or false
+      (apply d c (Input::Answered choice (keys.unwrap_or_default ()) idle)).map (move \_ -> ok_with reply)
+
+-- A permission prompt raised: whether it is a subagent's while the session
+-- is idle.
+prompt_noted : &mut Live -> bool -> ()
+prompt_noted l inside =
+  l.idle_prompt := inside && l.state == State::Idle
+  ()
+
+idle_taken : &mut Live -> bool
+idle_taken l =
+  was = l.idle_prompt
+  l.idle_prompt := false
+  was
 
 keys_for : &State -> &str -> &Choice -> Result (Vec String) String
 keys_for s shown choice =
@@ -1038,6 +1057,9 @@ hooked_other d c ev =
   path = ev.transcript_path.clone ()
   agent = ev.agent_id.clone ()
   inside = !agent.is_empty ()
+  asked = matches!(ev.hook, Hook::PermissionRequest(_, _))
+  | asked = ignore (with_live (&c) (move \l -> prompt_noted l inside))
+  | _ = ()
   | inside = with_live (&c) (move \l -> noted_agent l agent (String::new ()))
   | _      = with_live (&c) (move \l -> noted_session l session path)
   gone = (with_live (&c) (\l -> copy_done l)).flatten ()
@@ -1790,3 +1812,41 @@ test "an ended session, edited at a turn: a fork of a copy cut before it, the ne
   | exit is other = panic! \-> "the branch: {other | ?}"
   (std::fs::remove_dir_all $ &dir).ok ()
 
+
+-- A background subagent asks for a permission while its session is idle.
+@cfg test
+idle_prompt_scenario : Scripted -> Daemon -> Effect (Vec String) VpilotError HNil
+idle_prompt_scenario sc d =
+  out = sc.term.output.clone ()
+  start_req = Start {
+    dir = "/w".to_string (),
+    branch = None,
+    vm = None,
+    backend = "scripted".to_string (),
+    args = Vec::new (),
+  }
+  ask = serde_json::json!({"session_id": "b5cdeb76-4d9e-4846-afd7-a25c76684d86", "transcript_path": "/t.jsonl", "hook_event_name": "PermissionRequest", "tool_name": "Bash", "tool_input": {"command": "ls"}, "agent_id": "ag1", "agent_type": "general-purpose"}).to_string ()
+  effect!
+    let tick = || sleep::<VpilotError, HNil>(Duration::from_millis(20));
+    let started = ~start(d.clone(), start_req);
+    let id = started["id"].as_str().unwrap_or_default().to_string();
+    let mut seen: Vec<String> = Vec::new();
+    ~out.offer::<VpilotError, HNil>(frame("idle"));
+    ~tick();
+    seen.push(state_now(&d, &id));
+    let asked = crate::event::envelope(&id, &ask);
+    ~ingest(d.clone(), asked);
+    seen.push(state_now(&d, &id));
+    ~answer(d.clone(), id.clone(), Choice::Allow);
+    seen.push(state_now(&d, &id));
+    ~out.offer::<VpilotError, HNil>(None);
+    ~tick();
+    seen
+
+test "a background subagent's permission prompt, allowed while the session is idle: idle again"
+  sc = scripted ()
+  d = world (sc.clone ()) (Recorded::default ())
+  exit = id_effect::testing::run_test (idle_prompt_scenario (sc.clone ()) d)
+  | exit is id_effect::Exit::Success seen =
+    assert_eq! \-> seen \-> (["idle", "awaiting-permission", "idle"].map (\s -> s.to_string ())).to_vec ()
+  | exit is other = panic! \-> "the prompt: {other | ?}"

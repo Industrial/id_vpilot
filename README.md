@@ -81,7 +81,8 @@ ssh URL in its https form); `--export`: vagent pushes the branch from that host
 repository when the session ends. See *The VM backend*.
 
 States: `starting` → `dialog:trust` / `dialog:mcp` → `idle` ⇄ `running` →
-`awaiting-permission` → (`running` on allow, `idle` on deny) … → `stopped`.
+`awaiting-permission` → (`running` on allow, `idle` on deny; `idle` on allow too when a background
+subagent asked while the session was idle) … → `stopped`.
 
 ## API
 
