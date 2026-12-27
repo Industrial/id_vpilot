@@ -265,7 +265,7 @@ recovered graph host blobs = rust
       .when(edge(v("x"), "part_of", v("r")))
       .when(edge(v("r"), "path", v("p")));
   let shared = |k: &str, p: &str| Query::find([v("x"), v("p")]).when(kind(v("x"), k)).when(edge(v("x"), p, v("p")));
-  let q_things = [("File", "path", "file"), ("Command", "text", "cmd"), ("URL", "url", "url"), ("Commit", "sha", "commit"), ("PullRequest", "url", "pr")];
+  let q_things = [("File", "path", "file"), ("Command", "text", "cmd"), ("URL", "url", "url"), ("Commit", "sha", "commit"), ("PullRequest", "url", "pr"), ("Session", "id", "session"), ("Turn", "prompt_uuid", "turn")];
   let mut things: Effect<Vec<(String, Ref)>, VpilotError, HNil> = succeed(Vec::new());
   for (k, p, prefix) in q_things {
       let g = graph.clone();
@@ -780,6 +780,10 @@ graph_query at token_file what = rust
           Query::find([v("s"), v("m")]).when(kind(v("s"), "Session")).when(edge(v("s"), "model", v("m"))),
           Query::find([v("s"), v("e")]).when(edge(v("s"), "effort", v("e"))),
           Query::find([v("s"), v("p")]).when(edge(v("s"), "permission_mode", v("p"))),
+          Query::find([v("s"), v("u")]).when(edge(v("s"), "forked_from", v("x"))).when(edge(v("x"), "prompt_uuid", v("u"))),
+          Query::find([v("s"), v("i")]).when(edge(v("s"), "forked_from", v("x"))).when(edge(v("x"), "part_of", v("y"))).when(edge(v("y"), "id", v("i"))),
+          Query::find([v("s"), v("i")]).when(edge(v("s"), "forked_from", v("x"))).when(edge(v("x"), "id", v("i"))),
+          Query::find([v("s"), v("i")]).when(edge(v("s"), "resumed_from", v("x"))).when(edge(v("x"), "id", v("i"))),
       ],
       ["turns", id] => {
           let mine = |q: Query| q.when(kind(v("t"), "Turn")).when(edge(v("t"), "part_of", v("s"))).when(edge(v("s"), "id", id.to_string()));
@@ -788,6 +792,9 @@ graph_query at token_file what = rust
               mine(Query::find([v("t"), v("outcome")]).when(edge(v("t"), "outcome", v("outcome")))),
               mine(Query::find([v("t"), v("said")]).when(edge(v("t"), "reply", v("said")))),
               mine(Query::find([v("t"), v("said")]).when(edge(v("t"), "error", v("said")))),
+              mine(Query::find([v("t"), v("u")]).when(edge(v("t"), "prompt_uuid", v("u")))),
+              mine(Query::find([v("t"), v("u")]).when(edge(v("t"), "edits", v("x"))).when(edge(v("x"), "prompt_uuid", v("u")))),
+              mine(Query::find([v("t"), v("u")]).when(edge(v("t"), "retries", v("x"))).when(edge(v("x"), "prompt_uuid", v("u")))),
           ]
       }
       ["messages", id] => {
@@ -845,6 +852,9 @@ graph_query at token_file what = rust
                           "model": rest[2].get(k).map(|c| c[0].clone()),
                           "effort": rest[3].get(k).map(|c| c[0].clone()),
                           "permission_mode": rest[4].get(k).map(|c| c[0].clone()),
+                          "forked_at": rest[5].get(k).map(|c| c[0].clone()),
+                          "forked_from": rest[6].get(k).or(rest[7].get(k)).map(|c| c[0].clone()),
+                          "resumed_from": rest[8].get(k).map(|c| c[0].clone()),
                       })
                   } else {
                       serde_json::json!({
@@ -852,6 +862,9 @@ graph_query at token_file what = rust
                           "outcome": rest[0].get(k).map(|c| c[0].clone()),
                           "reply": rest[1].get(k).map(|c| c[0].clone()),
                           "error": rest[2].get(k).map(|c| c[0].clone()),
+                          "turn": rest[3].get(k).map(|c| c[0].clone()),
+                          "edits": rest[4].get(k).map(|c| c[0].clone()),
+                          "retries": rest[5].get(k).map(|c| c[0].clone()),
                       })
                   }
               })

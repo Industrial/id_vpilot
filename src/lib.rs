@@ -5,7 +5,8 @@
 //! The pure core: `screen` (dialog recognisers over the vt100 screen),
 //! `event` (hook events, transcript lines), `fsm` (the session state
 //! machine), `launch` (the command line, environment and hooks-only
-//! settings), `api` (the socket's lines) and `fact` (facts and their sink).
+//! settings), `api` (the socket's lines), `fact` (facts and their sink) and
+//! `branch` (forks, resumes, retries and edits as plans over a transcript).
 //!
 //! Around it: `backend` (the Backend and Terminal capabilities, host and
 //! scripted), `vm` (vagent's microVMs as a backend), `daemon` (sessions as
@@ -49,6 +50,7 @@ voltaic!(screen);
 voltaic!(event);
 voltaic!(fact);
 voltaic!(transcript);
+voltaic!(branch);
 voltaic!(graph);
 voltaic!(fsm);
 voltaic!(launch);

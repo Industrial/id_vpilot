@@ -1,0 +1,267 @@
+-- Branching a conversation: a session started from another one's transcript.
+--
+--   fork     the conversation so far, or up to and including one turn, in a
+--            new Claude Code session (`--resume S --fork-session`)
+--   resume   the same Claude Code session again (`--resume S`)
+--   retry    a fork up to the turn before one, its prompt typed again
+--   edit     the same, with a new prompt
+--
+-- Claude Code resumes a whole session (its `--resume-session-at` is read in
+-- print mode only), so a fork at a turn is a fork of a copy of the
+-- transcript cut after that turn: the copy is a new session file beside the
+-- original, removed once the fork has its own. Pure, but for writing and
+-- removing that copy.
+
+import serde_json::Value
+
+-- A prompt line: a user line with text (not a tool result), in the main
+-- conversation, with its chain entry's uuid.
+prompt_uuid_of : &str -> Option String
+prompt_uuid_of line =
+  v = (((serde_json::from_str line) : Result Value serde_json::Error).ok ())?
+  kind = ((v.get "type").and_then (\x -> x.as_str ())).unwrap_or ""
+  meta = ((v.get "isMeta").and_then (\x -> x.as_bool ())).unwrap_or false || ((v.get "isSidechain").and_then (\x -> x.as_bool ())).unwrap_or false
+  uuid = (((v.get "uuid").and_then (\x -> x.as_str ())).unwrap_or "").to_string ()
+  content = ((v.get "message").and_then (\m -> m.get "content")).cloned ()
+  text = text_in content
+  | kind == "user" && !meta && !uuid.is_empty () && text = Some uuid
+  | _                                                    = None
+
+text_in : Option Value -> bool
+text_in content =
+  | content.as_ref ().and_then (\c -> c.as_str ()) is Some s = !s.is_empty ()
+  | content.as_ref ().and_then (\c -> c.as_array ()) is Some parts = parts.iter ().any (\p -> (p.get "type").and_then (\t -> t.as_str ()) == Some "text")
+  | _ = false
+
+-- Whether a line is an entry of the conversation's chain (it has a uuid).
+entry : &str -> bool
+entry line =
+  v = (((serde_json::from_str line) : Result Value serde_json::Error).ok ())
+  v.is_some_and (\x -> ((x.get "uuid").and_then (\u -> u.as_str ())).is_some_and (\u -> !u.is_empty ()))
+
+-- Every prompt line: its index and uuid.
+pub prompts_of : &[String] -> Vec (usize, String)
+prompts_of lines = ((lines.iter ().enumerate ()).filter_map (\p -> (prompt_uuid_of (p.1)).map (\u -> (p.0, u)))).collect ()
+
+-- How many lines to keep to end before line `i`: through the last chain
+-- entry before it (the turn before's bookkeeping lines after that entry,
+-- and the prompt's own, go).
+cut_before : &[String] -> usize -> usize
+cut_before lines i = ((((0 .. i).rev ()).find (\j -> entry (&lines[*j]))).map (\j -> j + 1)).unwrap_or 0
+
+-- The lines to keep for a fork whose last turn is the one prompted by `uuid`.
+pub kept_through : &[String] -> &str -> Option usize
+kept_through lines uuid =
+  ps = prompts_of lines
+  at = ((ps.iter ()).position (\p -> p.1 == uuid))?
+  | (ps.get (at + 1)) is Some next = Some $ cut_before lines next.0
+  | _                              = Some lines.len ()
+
+-- The lines to keep for a redo of the turn prompted by `uuid` (the turns
+-- before it), and the prompt uuid of the last one kept ("" for none).
+pub kept_before : &[String] -> &str -> Option (usize, String)
+kept_before lines uuid =
+  ps = prompts_of lines
+  at = ((ps.iter ()).position (\p -> p.1 == uuid))?
+  before = (((at.checked_sub 1).and_then (\b -> ps.get b)).map (\p -> p.1.clone ())).unwrap_or_default ()
+  Some ((cut_before lines (ps[at].0), before))
+
+-- The prompt a turn was started with: its line's text.
+pub prompt_text : &[String] -> &str -> Option String
+prompt_text lines uuid =
+  line = ((lines.iter ()).find (\l -> prompt_uuid_of l == Some (uuid.to_string ())))?
+  v = (((serde_json::from_str line) : Result Value serde_json::Error).ok ())?
+  content = (((v.get "message").and_then (\m -> m.get "content")).cloned ())?
+  | content.as_str () is Some s = Some $ s.to_string ()
+  | _ =
+    parts = ((content.as_array ()).cloned ()).unwrap_or_default ()
+    texts = ((parts.iter ()).filter_map (\p -> (p.get "text").and_then (\t -> t.as_str ()))).collect () : Vec &str
+    Some $ texts.join "\n"
+
+-- The operator's claude arguments without any resume of their own, then
+-- `extra`.
+pub resumed_args : &[String] -> Vec String -> Vec String
+resumed_args args extra =
+  mut kept = Vec::new ()
+  mut skip = false
+  mut it = args.iter ()
+  loop
+    Some a = it.next () else break
+    | skip = skip := false
+    | a == "--resume" || a == "-r" =
+      skip := true
+    | a == "--fork-session" || a == "--continue" || a == "-c" || a.starts_with "--resume=" = ()
+    | _ = kept.push (a.clone ())
+  kept.extend extra
+  kept
+
+-- A copy of `lines` (the first ones of the transcript at `path`) as a new
+-- session file beside it (0600, a fresh uuid as its name): the uuid.
+pub copied : &str -> &[String] -> Result String String
+copied path lines = rust
+  use std::io::{Read, Write};
+  use std::os::unix::fs::OpenOptionsExt;
+  let dir = std::path::Path::new(path).parent().ok_or_else(|| format!("{path}: no directory"))?;
+  let mut b = [0u8; 16];
+  std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut b)).map_err(|e| format!("reading /dev/urandom: {e}"))?;
+  b[6] = (b[6] & 0x0f) | 0x40;
+  b[8] = (b[8] & 0x3f) | 0x80;
+  let h: String = b.iter().map(|x| format!("{x:02x}")).collect();
+  let uuid = format!("{}-{}-{}-{}-{}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32]);
+  let file = dir.join(format!("{uuid}.jsonl"));
+  let mut f = std::fs::OpenOptions::new()
+      .write(true)
+      .create_new(true)
+      .mode(0o600)
+      .open(&file)
+      .map_err(|e| format!("writing {}: {e}", file.display()))?;
+  let mut text = lines.join("\n");
+  text.push('\n');
+  f.write_all(text.as_bytes()).map_err(|e| format!("writing {}: {e}", file.display()))?;
+  Ok(uuid)
+
+-- The copy a fork was started from, removed (it has its own session now).
+pub uncopied : &str -> ()
+uncopied path = rust
+  let _ = std::fs::remove_file(path)
+
+-- What a branch starts: claude resuming `resume` ("" for a fresh session),
+-- forked or not; the first `keep` lines copied first when `copy`; the
+-- uuids of the history it starts with (its transcript repeats them: they are
+-- not read again); and the prompt typed once it is idle.
+@derive Debug Clone PartialEq Eq
+pub data Plan
+  pub resume String
+  pub fork   bool
+  pub copy   bool
+  pub keep   usize
+  pub at     String
+  pub redo   String
+  pub prompt String
+  pub seen   (Vec String)
+
+-- A line's chain uuid ("" for none).
+pub uuid_of : &str -> String
+uuid_of line =
+  v = (((serde_json::from_str line) : Result Value serde_json::Error).ok ())
+  ((v.and_then (\x -> ((x.get "uuid").and_then (\u -> u.as_str ())).map (\u -> u.to_string ()))).unwrap_or_default ())
+
+uuids_of : &[String] -> Vec String
+uuids_of lines = ((lines.iter ().map (\l -> uuid_of l)).filter (\u -> !u.is_empty ())).collect ()
+
+first : &[String] -> usize -> Vec String
+first lines n = ((lines.iter ()).take n).cloned ().collect ()
+
+-- The plan for a branch of the Claude Code session `session` (its
+-- transcript's `lines`): how (fork, resume, retry, edit), at `turn`, `text`
+-- for an edit.
+pub planned : &str -> &str -> &str -> &str -> &[String] -> Result Plan String
+planned how turn text session lines =
+  ps = prompts_of lines
+  last = ((ps.last ()).map (\p -> p.1.clone ())).unwrap_or_default ()
+  whole = Plan {
+    resume = session.to_string (),
+    fork = how != "resume",
+    copy = false,
+    keep = 0,
+    at = last,
+    redo = String::new (),
+    prompt = String::new (),
+    seen = uuids_of lines,
+  }
+  | how == "resume" = Ok $ Plan { at = String::new (), ...whole }
+  | how == "fork" && turn.is_empty () = Ok whole
+  | how == "fork" =
+    keep = ((kept_through lines turn).ok_or_else (\-> "no turn {turn} in the session"))?
+    | keep >= lines.len () = Ok $ Plan { at = turn.to_string (), ...whole }
+    | _ = Ok $ Plan { copy = true, keep, at = turn.to_string (), seen = uuids_of (&first lines keep), ...whole }
+  | how == "retry" || how == "edit" =
+    (keep, before) = ((kept_before lines turn).ok_or_else (\-> "no turn {turn} in the session"))?
+    prompt = redo_prompt how text lines turn
+    | prompt.trim ().is_empty () = Err "turn {turn} has no prompt to type again"
+    | before.is_empty () = Ok $ Plan { resume = String::new (), fork = false, at = String::new (), redo = turn.to_string (), prompt, seen = Vec::new (), ...whole }
+    | _ = Ok $ Plan { copy = true, keep, at = before, redo = turn.to_string (), prompt, seen = uuids_of (&first lines keep), ...whole }
+  | _ = Err "{how}: not fork, resume, retry or edit"
+
+redo_prompt : &str -> &str -> &[String] -> &str -> String
+redo_prompt how text lines turn =
+  | how == "edit" = text.to_string ()
+  | _             = (prompt_text lines turn).unwrap_or_default ()
+
+resumed_from : &Plan -> &str -> String
+resumed_from p copy =
+  | copy.is_empty () = p.resume.clone ()
+  | _                = copy.to_string ()
+
+-- The claude arguments a plan adds (the copy's uuid, when it has one).
+pub plan_args : &Plan -> &str -> Vec String
+plan_args p copy =
+  target = resumed_from p copy
+  | target.is_empty () = Vec::new ()
+  | p.fork = ["--resume".to_string (), target, "--fork-session".to_string ()].to_vec ()
+  | _ = ["--resume".to_string (), target].to_vec ()
+
+@cfg test
+lines_of : Vec Value -> Vec String
+lines_of vs = (vs.iter ().map (\v -> v.to_string ())).collect ()
+
+@cfg test
+pub two_turns : Vec String
+two_turns = lines_of $ [
+  serde_json::json!({"type": "permission-mode", "permissionMode": "default"}),
+  serde_json::json!({"type": "user", "uuid": "u1", "message": {"content": "say APPLE"}}),
+  serde_json::json!({"type": "assistant", "uuid": "a1", "message": {"content": [{"type": "text", "text": "APPLE"}]}}),
+  serde_json::json!({"type": "system", "uuid": "s1", "subtype": "turn_duration"}),
+  serde_json::json!({"type": "last-prompt", "lastPrompt": "say BANANA"}),
+  serde_json::json!({"type": "user", "uuid": "u2", "message": {"content": [{"type": "text", "text": "say BANANA"}]}}),
+  serde_json::json!({"type": "user", "uuid": "r2", "message": {"content": [{"type": "tool_result", "tool_use_id": "t", "content": "x"}]}}),
+  serde_json::json!({"type": "assistant", "uuid": "a2", "message": {"content": [{"type": "text", "text": "BANANA"}]}}),
+].to_vec ()
+
+test "a fork keeps its turn and the ones before it; a redo the ones before"
+  t = two_turns ()
+  assert_eq! \-> prompts_of (&t) \-> [(1, "u1".to_string ()), (5, "u2".to_string ())].to_vec ()
+  assert_eq! \-> kept_through (&t) "u1" \-> Some 4
+  assert_eq! \-> kept_through (&t) "u2" \-> Some 8
+  assert_eq! \-> kept_before (&t) "u2" \-> Some ((4, "u1".to_string ()))
+  assert_eq! \-> kept_before (&t) "u1" \-> Some ((0, String::new ()))
+  assert_eq! \-> kept_through (&t) "nope" \-> None
+  assert_eq! \-> prompt_text (&t) "u2" \-> Some ("say BANANA".to_string ())
+
+test "a branch's claude arguments: the operator's, its own resume instead of theirs"
+  old = (["--model", "haiku", "--resume", "x", "--fork-session", "-c"].map (\a -> a.to_string ())).to_vec ()
+  assert_eq! \-> resumed_args (&old) (["--resume".to_string (), "n".to_string ()].to_vec ()) \-> (["--model", "haiku", "--resume", "n"].map (\a -> a.to_string ())).to_vec ()
+
+test "the copy is a new session file beside the transcript, 0600, then removed"
+  dir = (std::env::temp_dir ()).join "vpilot-branch-{std::process::id ()}"
+  (std::fs::create_dir_all $ &dir).expect "scratch"
+  main = (dir.join "old.jsonl").to_string_lossy ().to_string ()
+  t = two_turns ()
+  uuid = (copied (&main) ((t.get (std::ops::RangeTo { end = 4 })).expect "4")).expect "copied"
+  path = dir.join "{uuid}.jsonl"
+  text = (std::fs::read_to_string (&path)).expect "copy"
+  assert_eq! \-> text.lines ().count () \-> 4
+  mode = std::os::unix::fs::PermissionsExt::mode (&((std::fs::metadata (&path)).expect "meta").permissions ())
+  assert_eq! \-> mode & 0o777 \-> 0o600
+  assert_eq! \-> uuid.len () \-> 36
+  uncopied (&path.to_string_lossy ())
+  assert! \-> !path.exists ()
+  (std::fs::remove_dir_all $ &dir).ok ()
+
+test "plans: a fork at the end or at a turn, a resume, a retry and an edit"
+  t = two_turns ()
+  all = (planned "fork" "" "" "S" (&t)).expect "fork"
+  assert_eq! \-> (all.copy, all.at.as_str (), plan_args (&all) "") \-> (false, "u2", (["--resume", "S", "--fork-session"].map (\a -> a.to_string ())).to_vec ())
+  assert_eq! \-> all.seen.len () \-> 6
+  at1 = (planned "fork" "u1" "" "S" (&t)).expect "fork at u1"
+  assert_eq! \-> (at1.copy, at1.keep, at1.at.as_str ()) \-> (true, 4, "u1")
+  assert_eq! \-> at1.seen \-> (["u1", "a1", "s1"].map (\a -> a.to_string ())).to_vec ()
+  assert_eq! \-> plan_args (&at1) "C" \-> (["--resume", "C", "--fork-session"].map (\a -> a.to_string ())).to_vec ()
+  re = (planned "resume" "" "" "S" (&t)).expect "resume"
+  assert_eq! \-> (re.fork, re.at.as_str (), plan_args (&re) "") \-> (false, "", (["--resume", "S"].map (\a -> a.to_string ())).to_vec ())
+  retry = (planned "retry" "u2" "" "S" (&t)).expect "retry"
+  assert_eq! \-> (retry.copy, retry.keep, retry.at.as_str (), retry.redo.as_str (), retry.prompt.as_str ()) \-> (true, 4, "u1", "u2", "say BANANA")
+  edit = (planned "edit" "u1" "say CHERRY" "S" (&t)).expect "edit"
+  assert_eq! \-> (edit.resume.as_str (), edit.copy, edit.redo.as_str (), edit.prompt.as_str ()) \-> ("", false, "u1", "say CHERRY")
+  assert! \-> (plan_args (&edit) "").is_empty ()
+  assert! \-> (planned "fork" "nope" "" "S" (&t)).is_err ()

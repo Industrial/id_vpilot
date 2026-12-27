@@ -36,6 +36,8 @@ pub data Fact
   | Dequeued u64
   | ModeSet String
   | ModelSet String String
+  | Prompted String
+  | Forked String String String String
 
 -- SessionStarted: the directory it runs in, the backend, the repository it
 -- was started from (a directory or a URL), the branch and the slot, where known. TurnStarted: the prompt.
@@ -62,6 +64,10 @@ pub data Fact
 -- ModeSet: the permission mode (default, acceptEdits, plan, auto, …) as a
 -- `permission-mode` line sets it. ModelSet: the model and effort the
 -- assistant lines name, when either changes.
+-- Prompted: the transcript entry (uuid) of a prompt line, after its Said.
+-- Forked: a session started from another (its vpilot id), at a prompt
+-- (the last turn it keeps, by its prompt uuid; "" for all of it), how
+-- (fork, resume, edit, retry) and, for edit and retry, the turn it redoes.
 
 -- A fact about one vpilot session, at a time (milliseconds since the epoch).
 @derive Debug Clone PartialEq Eq
@@ -98,6 +104,8 @@ kind_of f =
   | f is Fact::Dequeued _              = "dequeued"
   | f is Fact::ModeSet _               = "mode_set"
   | f is Fact::ModelSet _ _            = "model_set"
+  | f is Fact::Prompted _              = "prompted"
+  | f is Fact::Forked _ _ _ _          = "forked"
 
 fields_of : &Fact -> serde_json::Value
 fields_of f =
@@ -124,6 +132,8 @@ fields_of f =
   | f is Fact::Dequeued n                   = serde_json::json!({"n": n})
   | f is Fact::ModeSet mode                 = serde_json::json!({"mode": mode})
   | f is Fact::ModelSet model effort        = serde_json::json!({"model": model, "effort": effort})
+  | f is Fact::Prompted uuid                = serde_json::json!({"prompt_uuid": uuid})
+  | f is Fact::Forked from at how turn      = serde_json::json!({"from": from, "at": at, "how": how, "turn": turn})
 
 -- A fact as one JSON object: `{"session", "at_ms", "kind", ...fields}`.
 pub fact_json : &Stamped -> serde_json::Value

@@ -10,7 +10,7 @@
 -- Hook events come in through `ingest` (the hook socket's lines) and step the
 -- same state machine. Nothing here touches a socket; `server.vlt` does.
 
-import std::collections::BTreeMap
+import std::collections::{BTreeMap, BTreeSet}
 import std::sync::atomic::{AtomicU64, Ordering}
 import std::sync::{Arc, Mutex}
 import std::time::Duration
@@ -19,15 +19,16 @@ import id_effect::{Concurrency, Deferred, Effect, FiberHandle, HNil, Never, Queu
 
 import serde_json::{Value, json}
 
-import crate::api::{Event, Request, Start, event_json, ok_with, request_json, wanted}
+import crate::api::{Branch, Event, Request, Start, event_json, ok_with, request_json, wanted}
 import crate::backend::{BackendTool, Term}
 import crate::common::VpilotError
-import crate::common::VpilotError::{Closed, Usage}
+import crate::common::VpilotError::{Closed, Io, Usage}
 import crate::event::{Hook, HookEvent, name_of, parse_entry, replies_of}
 import crate::fact::{Fact, Facts, Stamped}
 import crate::fsm::{Action, Input, State, awaiting, starting, state_name, step}
 import crate::launch::{COLS, Launch, ROWS, hook_command, session_id}
 import crate::screen::{Choice, Policy, Screen, api_errors, choice_keys, mcp_keys, partial_of, permission_options, prompt_keys, recognise, replies}
+import crate::branch::{Plan, plan_args, planned, prompt_text, prompts_of, resumed_args, uncopied, uuid_of}
 import crate::transcript::{Tally, agent_path, facts_of, opening_of, task_of}
 
 -- Wall-clock milliseconds, for facts and events.
@@ -88,6 +89,11 @@ pub data Live
   -- partials are not read off the screen).
   pub stream         (String, Vec (u64, String))
   pub streamed       bool
+  -- A branch: the transcript entries it started with (not read again while
+  -- `skipping`), and the transcript copy it was started from ("" once gone).
+  pub kept           (BTreeSet String)
+  pub skipping       bool
+  pub copy           String
 
 -- A subagent of the session: its id, how far its transcript is read, its
 -- tally, and the Task/Agent call it answers ("" until known).
@@ -116,6 +122,9 @@ pub data Config
   pub exe         String
   pub hook_socket String
   pub runtime_dir String
+  -- Where an ended session's origin is kept, for a later branch of it
+  -- ("" keeps none).
+  pub state_dir   String
   pub policy      Policy
 
 @derive Clone
@@ -531,8 +540,9 @@ told d c got = suspend $ move \-> told_now d c got
 
 told_now : Daemon -> Cell -> (Vec String, usize) -> Effect usize VpilotError HNil
 told_now d c got =
-  (lines, next) = got
+  (read, next) = got
   with_live (&c) (move \l -> moved_to l next)
+  lines = (with_live (&c) (move \l -> unbranched l read)).unwrap_or_default ()
   entries = (lines.iter ().filter_map (\l -> (parse_entry l).ok ())).collect () : Vec crate::event::Entry
   events = ((replies_of (&entries)).into_iter ().map (\t -> publish (d.clone ()) (c.clone ()) (Event::Reply t))).collect () : Vec (Effect () Never HNil)
   replies = events.len ()
@@ -678,6 +688,7 @@ released d c = effect!
   let reason = with_live(&c, |l| match &l.state { State::Stopped(r) if !r.is_empty() => r.clone(), _ => why.clone() }).unwrap_or(why);
   ~publish(d.clone(), c.clone(), Event::Ended(reason.clone()));
   ~record(d.clone(), c.launch.id.clone(), Fact::SessionEnded(reason));
+  kept_origin(&d, &c);
   ~c.backend.0.release(c.launch.clone());
   ~c.done.succeed::<Never, HNil>(());
   ()
@@ -729,6 +740,9 @@ fresh_live = Live {
   agents = Vec::new (),
   stream = (String::new (), Vec::new ()),
   streamed = false,
+  kept = BTreeSet::new (),
+  skipping = false,
+  copy = String::new (),
 }
 
 -- A spawned session, registered and running on its own fiber.
@@ -1026,6 +1040,9 @@ hooked_other d c ev =
   inside = !agent.is_empty ()
   | inside = with_live (&c) (move \l -> noted_agent l agent (String::new ()))
   | _      = with_live (&c) (move \l -> noted_session l session path)
+  gone = (with_live (&c) (\l -> copy_done l)).flatten ()
+  | gone is Some p = uncopied (&p)
+  | _ = ()
   told = publish (d.clone ()) (c.clone ()) (Event::Hooked (name_of (&ev.hook)) (detail_of (&ev.hook)))
   d2 = d.clone ()
   input = hook_input inside ev.hook
@@ -1035,6 +1052,247 @@ hook_input : bool -> Hook -> Input
 hook_input inside h =
   | inside = Input::HookedIn h
   | _      = Input::Hooked h
+
+-- A branch's history, not read again: the lines whose entries it started
+-- with, and the bookkeeping lines among them, up to its first new entry.
+unbranched : &mut Live -> Vec String -> Vec String
+unbranched l lines =
+  mut out = Vec::new ()
+  mut it = lines.into_iter ()
+  loop
+    Some line = it.next () else break
+    u = uuid_of (&line)
+    | !l.skipping = out.push line
+    | u.is_empty () || l.kept.contains (&u) = ()
+    | _ =
+      l.skipping := false
+      out.push line
+  out
+
+-- The copy a branch started from, once its Claude Code session is its own.
+copy_done : &mut Live -> Option String
+copy_done l =
+  own = "/{l.claude_session}.jsonl"
+  | !l.copy.is_empty () && !l.claude_session.is_empty () && !l.copy.ends_with (&own) =
+    gone = l.copy.clone ()
+    l.copy := String::new ()
+    Some gone
+  | _ = None
+
+-- Where a session came from, for a later fork or resume of it: the
+-- directory it ran in, its backend and claude arguments, its Claude Code
+-- session and transcript; whether it still runs.
+@derive Debug Clone PartialEq Eq Default
+pub data Origin
+  pub dir            String
+  pub backend        String
+  pub args           (Vec String)
+  pub claude_session String
+  pub transcript     String
+  pub live           bool
+
+-- A vpilot session id: letters, digits and dashes (it names a file).
+plain_id : &str -> bool
+plain_id id = !id.is_empty () && id.chars ().all (\ch -> ch.is_ascii_alphanumeric () || ch == '-')
+
+origin_path : &Daemon -> &str -> String
+origin_path d id = "{d.config.state_dir}/origins/{id}.json"
+
+origin_in : &Cell -> Origin
+origin_in c =
+  (session, transcript, stopped) = (with_live c (\l -> (l.claude_session.clone (), l.transcript.clone (), matches!(l.state, State::Stopped(_))))).unwrap_or_default ()
+  Origin {
+    dir = c.launch.dir.clone (),
+    backend = c.launch.backend.clone (),
+    args = c.launch.args.clone (),
+    claude_session = session,
+    transcript,
+    live = !stopped,
+  }
+
+-- A running session's origin, else an ended one's, as it was kept.
+origin_of : &Daemon -> &str -> Result Origin VpilotError
+origin_of d id =
+  | !plain_id id = Err $ Usage "{id} is not a session id"
+  | cell_of d id is Ok c = Ok $ origin_in (&c)
+  | d.config.state_dir.is_empty () = Err $ Usage "no session {id}"
+  | _ = (read_origin (&origin_path d id)).map_err (\_ -> Usage "no session {id}, running or ended")
+
+-- An ended session's origin, kept (when it had a transcript), and the
+-- transcript copy it started from removed if it is still there.
+kept_origin : &Daemon -> &Cell -> ()
+kept_origin d c =
+  o = origin_in c
+  | !d.config.state_dir.is_empty () && !o.claude_session.is_empty () && !o.transcript.is_empty () = ignore (written_origin (&origin_path d (&c.launch.id)) (&o))
+  | _ = ()
+  copy = (with_live c (\l -> l.copy.clone ())).unwrap_or_default ()
+  | !copy.is_empty () = uncopied (&copy)
+  | _ = ()
+  ()
+
+written_origin : &str -> &Origin -> Result () String
+written_origin path o = rust
+  use std::io::Write;
+  use std::os::unix::fs::OpenOptionsExt;
+  if let Some(dir) = std::path::Path::new(path).parent() {
+      std::fs::create_dir_all(dir).map_err(|e| format!("making {}: {e}", dir.display()))?;
+  }
+  let v = serde_json::json!({"dir": o.dir, "backend": o.backend, "args": o.args, "claude_session": o.claude_session, "transcript": o.transcript});
+  let mut f = std::fs::OpenOptions::new()
+      .write(true)
+      .create(true)
+      .truncate(true)
+      .mode(0o600)
+      .open(path)
+      .map_err(|e| format!("writing {path}: {e}"))?;
+  f.write_all(v.to_string().as_bytes()).map_err(|e| format!("writing {path}: {e}"))
+
+read_origin : &str -> Result Origin String
+read_origin path = rust
+  let text = std::fs::read_to_string(path).map_err(|e| format!("reading {path}: {e}"))?;
+  let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("{path}: {e}"))?;
+  let s = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
+  let args = v.get("args").and_then(|a| a.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect()).unwrap_or_default();
+  Ok(Origin { dir: s("dir"), backend: s("backend"), args, claude_session: s("claude_session"), transcript: s("transcript"), live: false })
+
+-- The launch an origin's transcript is read through.
+origin_launch : &Origin -> Launch
+origin_launch o = Launch {
+  id = String::new (),
+  dir = o.dir.clone (),
+  branch = None,
+  vm = None,
+  backend = o.backend.clone (),
+  claude = String::new (),
+  args = o.args.clone (),
+  settings = String::new (),
+  hook_command = String::new (),
+  rows = ROWS,
+  cols = COLS,
+}
+
+-- An origin's transcript, whole.
+origin_lines : &Daemon -> &Origin -> Effect (Vec String) VpilotError HNil
+origin_lines d o =
+  | backend_named d (&o.backend) is Err e = fail e
+  | backend_named d (&o.backend) is Ok tool = (tool.0.transcript (origin_launch o) (o.transcript.clone ()) 0).map (\got -> got.0)
+
+-- fork, resume, retry, edit: a new session from another one's conversation
+-- (running or ended), in the same directory and backend, with the same
+-- claude arguments; recorded as a Forked fact. A fork or redo at a turn
+-- resumes a copy of the transcript cut there; a redo types its prompt once
+-- the new session is idle.
+-- Lazy: nothing happens until the effect runs.
+pub branch : Daemon -> Branch -> Effect Value VpilotError HNil
+branch d b = suspend $ move \-> branch_now d b
+
+branch_now : Daemon -> Branch -> Effect Value VpilotError HNil
+branch_now d b =
+  found = origin_of (&d) (&b.from)
+  | found is Err e = fail e
+  | found is Ok o =
+    | o.backend == "vm" = fail $ Usage "{b.from} runs in a VM: branching a VM session is not supported yet (#28)"
+    | o.claude_session.is_empty () || o.transcript.is_empty () = fail $ Usage "{b.from} has no Claude Code session to branch from yet"
+    | b.how == "resume" && o.live = fail $ Usage "{b.from} is still running: fork it, or stop it first"
+    | _ = (origin_lines (&d) (&o)).flat_map (move \lines -> branched d b o lines)
+
+branched : Daemon -> Branch -> Origin -> Vec String -> Effect Value VpilotError HNil
+branched d b o lines =
+  plan = planned (&b.how) (&b.turn) (&b.text) (&o.claude_session) (&lines)
+  branched_with d b o lines plan
+
+branched_with : Daemon -> Branch -> Origin -> Vec String -> Result Plan String -> Effect Value VpilotError HNil
+branched_with d b o lines plan =
+  | plan is Err e = fail $ Usage e
+  | plan is Ok p =
+    copy = copy_for (&p) (&o.transcript) (&lines)
+    | copy is Err e = fail $ Io e
+    | copy is Ok (uuid, path) = started_branch d b o p uuid path
+
+started_branch : Daemon -> Branch -> Origin -> Plan -> String -> String -> Effect Value VpilotError HNil
+started_branch d b o p uuid path =
+  s = Start {
+    dir = o.dir.clone (),
+    branch = None,
+    vm = None,
+    backend = o.backend.clone (),
+    args = resumed_args (&o.args) (plan_args (&p) (&uuid)),
+  }
+  path2 = path.clone ()
+  ((start (d.clone ()) s).catch (move \e -> unstarted (path2.clone ()) e)).flat_map (move \v -> forked_in (d.clone ()) (b.clone ()) (p.clone ()) (path.clone ()) v)
+
+-- The copy a plan resumes, written: its uuid and path ("" for none).
+copy_for : &Plan -> &str -> &[String] -> Result (String, String) String
+copy_for p transcript lines =
+  | !p.copy = Ok (String::new (), String::new ())
+  | _ =
+    kept = ((lines.iter ()).take p.keep).cloned ().collect () : Vec String
+    uuid = (crate::branch::copied transcript (&kept))?
+    dir = ((std::path::Path::new transcript).parent ()).map (\x -> x.to_string_lossy ().to_string ())
+    Ok ((uuid.clone (), "{dir.unwrap_or_default ()}/{uuid}.jsonl"))
+
+unstarted : String -> VpilotError -> Effect Value VpilotError HNil
+unstarted copy e =
+  | !copy.is_empty () = uncopied (&copy)
+  | _ = ()
+  fail e
+
+-- A branch, started: what it starts with noted, its Forked fact, its prompt
+-- queued (typed now if it is idle already).
+forked_in : Daemon -> Branch -> Plan -> String -> Value -> Effect Value VpilotError HNil
+forked_in d b p copy v =
+  id = ((v["id"].as_str ()).unwrap_or_default ()).to_string ()
+  | cell_of (&d) (&id) is Err e = fail e
+  | cell_of (&d) (&id) is Ok c = forked_cell d b p copy id c
+
+forked_cell : Daemon -> Branch -> Plan -> String -> String -> Cell -> Effect Value VpilotError HNil
+forked_cell d b p copy id c =
+  seen = p.seen.clone ()
+  prompt = p.prompt.clone ()
+  n = (with_live (&c) (move \l -> branch_noted l seen copy prompt)).unwrap_or 0
+  reply = ok_with $ json!({"id": id, "from": b.from, "how": b.how, "at": p.at, "redoes": p.redo})
+  forked = record (d.clone ()) (id.clone ()) (Fact::Forked (b.from.clone ()) (p.at.clone ()) (b.how.clone ()) (p.redo.clone ()))
+  queued = queued_branch (d.clone ()) (id.clone ()) n (p.prompt.clone ())
+  now = state_of (&c)
+  typed_now = drained (d.clone ()) (c.clone ()) State::Starting now
+  (((forked.flat_map (move \_ -> queued)).widen ()).flat_map (move \_ -> typed_now)).map (move \_ -> reply)
+
+queued_branch : Daemon -> String -> u64 -> String -> Effect () Never HNil
+queued_branch d id n prompt =
+  | n == 0 = succeed (())
+  | _      = record d id (Fact::Queued n prompt)
+
+branch_noted : &mut Live -> Vec String -> String -> String -> u64
+branch_noted l seen copy prompt =
+  l.skipping := !seen.is_empty ()
+  l.kept := seen.into_iter ().collect ()
+  l.copy := copy
+  | prompt.is_empty () = 0
+  | _                  = enqueued l prompt
+
+-- turns: a session's turns (running or ended), oldest first: each one's
+-- prompt uuid (what fork, retry and edit take) and prompt.
+-- Lazy: nothing happens until the effect runs.
+pub turns : Daemon -> String -> Effect Value VpilotError HNil
+turns d id = suspend $ move \-> turns_now d id
+
+turns_now : Daemon -> String -> Effect Value VpilotError HNil
+turns_now d id =
+  found = origin_of (&d) (&id)
+  | found is Err e = fail e
+  | found is Ok o =
+    | o.transcript.is_empty () = succeed $ ok_with $ json!({"id": id, "turns": []})
+    | _ = (origin_lines (&d) (&o)).map (move \lines -> ok_with (turns_json (&id) (&lines)))
+
+turns_json : &str -> &[String] -> Value
+turns_json id lines =
+  rows = ((prompts_of lines).iter ().map (\p -> turn_row lines (&p.1))).collect () : Vec Value
+  json!({"id": id, "turns": rows})
+
+turn_row : &[String] -> &str -> Value
+turn_row lines uuid =
+  prompt = (prompt_text lines uuid).unwrap_or_default ()
+  json!({"turn": uuid, "prompt": prompt})
 
 @cfg test
 import crate::backend::{Scripted, scripted, typed_of}
@@ -1062,6 +1320,7 @@ world sc rec =
     exe = "/bin/vpilot".to_string (),
     hook_socket = "/run/v/hook.sock".to_string (),
     runtime_dir = "/run/v".to_string (),
+    state_dir = String::new (),
     policy = default_policy (),
   }
   daemon_of config ([BackendTool (Arc::new sc)].to_vec ()) (Facts (Arc::new rec)) (ClockTool (Arc::new (FixedClock {
@@ -1143,7 +1402,7 @@ test "a whole session against a scripted terminal: dialogs, a turn, a permission
     assert_eq! \-> after["sessions"].as_array ().map (\a -> a.len ()) \-> Some 0
     kinds = ((recorded_of (&rec)).iter ().map (\f -> (kind_of (&f.fact)).to_string ())).collect () : Vec String
     assert! \-> kinds.contains (&"said".to_string ()) && kinds.contains (&"usage".to_string ()) && kinds.contains (&"mode_set".to_string ())
-    hooks = ((kinds.iter ().filter (\k -> !matches!(k.as_str (), "said" | "usage" | "mode_set" | "model_set"))).cloned ()).collect () : Vec String
+    hooks = ((kinds.iter ().filter (\k -> !matches!(k.as_str (), "said" | "usage" | "mode_set" | "model_set" | "prompted"))).cloned ()).collect () : Vec String
     assert_eq! \-> hooks \-> (["session_started", "turn_started", "turn_ended", "permission_requested", "permission_answered", "session_ended"].map (\k -> k.to_string ())).to_vec ()
     launched = crate::backend::launched_of $ &sc
     assert_eq! \-> launched[0].settings \-> "/run/v/sessions/v5-1/settings.json"
@@ -1439,3 +1698,95 @@ test "MessageDisplay batches make the message so far, in order, once each; a new
   -- With the hook, partials are no longer read off the screen.
   l.state := State::Running
   assert_eq! \-> partial_in (&mut l) (Some ("drawn".to_string ())) 1000 \-> None
+-- A session that ended, edited at its second turn: a new session resuming a
+-- copy of the first turn, forked, the new prompt typed once it is idle; the
+-- history it starts with not read again; the copy gone once it has its own.
+@cfg test
+branch_hook : &str -> &str -> &str -> String
+branch_hook session path name = serde_json::json!({"session_id": session, "transcript_path": path, "hook_event_name": name, "source": "startup", "prompt": "p", "last_assistant_message": "x"}).to_string ()
+
+@cfg test
+branch_scenario : Scripted -> Daemon -> String -> Effect (String, Value, bool, Value) VpilotError HNil
+branch_scenario sc d dir =
+  out = sc.term.output.clone ()
+  start_req = Start {
+    dir = "/w".to_string (),
+    branch = None,
+    vm = None,
+    backend = "scripted".to_string (),
+    args = ["--model".to_string (), "haiku".to_string ()].to_vec (),
+  }
+  old = "{dir}/S.jsonl"
+  old_lines = crate::branch::two_turns ()
+  (sc.files.lock ().expect "files").push ((old.clone (), old_lines.clone ()))
+  first = (((old_lines.iter ()).take 4).cloned ()).collect () : Vec String
+  new_path = "{dir}/N.jsonl"
+  mut new_lines = first.clone ()
+  new_lines.push (serde_json::json!({"type": "user", "uuid": "u3", "message": {"content": "say CHERRY"}}).to_string ())
+  new_lines.push (serde_json::json!({"type": "assistant", "uuid": "a3", "message": {"content": [{"type": "text", "text": "CHERRY"}]}}).to_string ())
+  (sc.files.lock ().expect "files").push ((new_path.clone (), new_lines))
+  files = sc.files.clone ()
+  effect!
+    let tick = || sleep::<VpilotError, HNil>(Duration::from_millis(20));
+    let started = ~start(d.clone(), start_req);
+    let id = started["id"].as_str().unwrap_or_default().to_string();
+    ~out.offer::<VpilotError, HNil>(frame("idle"));
+    ~tick();
+    let old_start = crate::event::envelope(&id, &branch_hook ("S", &old, "SessionStart"));
+    ~ingest(d.clone(), old_start);
+    let old_stop = crate::event::envelope(&id, &branch_hook ("S", &old, "Stop"));
+    ~ingest(d.clone(), old_stop);
+    ~out.offer::<VpilotError, HNil>(None);
+    ~tick();
+    ~stop(d.clone(), id.clone());
+    // The hang-up the scripted terminal queued for the ended session.
+    let _left = ~out.take::<HNil>().catch(|_| id_effect::succeed::<Option<Vec<u8>>, VpilotError, HNil>(None));
+    let edit = crate::api::Branch { from: id.clone(), how: "edit".to_string(), turn: "u2".to_string(), text: "say CHERRY".to_string() };
+    let made = ~branch(d.clone(), edit);
+    let new = made["id"].as_str().unwrap_or_default().to_string();
+    let copy_uuid = crate::backend::launched_of(&sc).last().map(|l| l.args.clone()).unwrap_or_default().get(3).cloned().unwrap_or_default();
+    let copy = format!("{dir}/{copy_uuid}.jsonl");
+    if let Ok(mut f) = files.lock() { f.push((copy.clone(), Vec::new())); }
+    let copied_lines = std::fs::read_to_string(&copy).map(|t| t.lines().count()).unwrap_or(0);
+    ~out.offer::<VpilotError, HNil>(frame("idle"));
+    ~tick();
+    let new_start = crate::event::envelope(&new, &branch_hook ("N", &new_path, "SessionStart"));
+    ~ingest(d.clone(), new_start);
+    let gone = !std::path::Path::new(&copy).exists();
+    let new_prompt = crate::event::envelope(&new, &branch_hook ("N", &new_path, "UserPromptSubmit"));
+    ~ingest(d.clone(), new_prompt);
+    let new_stop = crate::event::envelope(&new, &branch_hook ("N", &new_path, "Stop"));
+    ~ingest(d.clone(), new_stop);
+    let turns = ~turns(d.clone(), id.clone());
+    ~out.offer::<VpilotError, HNil>(None);
+    ~tick();
+    (new, made, gone && copied_lines == 4, turns)
+
+test "an ended session, edited at a turn: a fork of a copy cut before it, the new prompt typed"
+  sc = scripted ()
+  rec = Recorded::default ()
+  mut d = world (sc.clone ()) (rec.clone ())
+  dir = (std::env::temp_dir ()).join "vpilot-branch-daemon-{std::process::id ()}"
+  (std::fs::create_dir_all $ &dir).expect "scratch"
+  d.config.state_dir := dir.to_string_lossy ().to_string ()
+  exit = id_effect::testing::run_test (branch_scenario (sc.clone ()) d (dir.to_string_lossy ().to_string ()))
+  | exit is id_effect::Exit::Success (new, made, copy_ok, turns) =
+    assert_eq! \-> new \-> "v5-2"
+    assert_eq! \-> (made["from"].clone (), made["at"].clone (), made["redoes"].clone ()) \-> (json!("v5-1"), json!("u1"), json!("u2"))
+    assert! \-> copy_ok
+    assert! \-> (dir.join "origins/v5-1.json").exists ()
+    launched = crate::backend::launched_of $ &sc
+    args = launched[1].args.clone ()
+    assert_eq! \-> (args[0].as_str (), args[1].as_str (), args[2].as_str (), args[4].as_str ()) \-> ("--model", "haiku", "--resume", "--fork-session")
+    assert! \-> (typed_of (&sc.term)).contains (&"say CHERRY".to_string ())
+    facts = recorded_of $ &rec
+    mine = ((facts.iter ().filter (\f -> f.session == "v5-2")).map (\f -> f.fact.clone ())).collect () : Vec Fact
+    assert! \-> mine.contains (&Fact::Forked ("v5-1".to_string ()) ("u1".to_string ()) ("edit".to_string ()) ("u2".to_string ()))
+    assert! \-> mine.contains (&Fact::Queued 1 ("say CHERRY".to_string ()))
+    assert! \-> mine.contains (&Fact::Prompted ("u3".to_string ()))
+    assert! \-> !mine.contains (&Fact::Prompted ("u1".to_string ()))
+    assert! \-> !(mine.iter ()).any (\f -> matches!(f, Fact::Said(_, t) if t == "say APPLE" || t == "APPLE"))
+    assert_eq! \-> turns["turns"][1] \-> json!({"turn": "u2", "prompt": "say BANANA"})
+  | exit is other = panic! \-> "the branch: {other | ?}"
+  (std::fs::remove_dir_all $ &dir).ok ()
+

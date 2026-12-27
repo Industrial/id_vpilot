@@ -62,6 +62,11 @@ vpilot screen v1798…-1                             # the terminal as it is
 vpilot reject-mcp v1798…-1                         # the MCP dialog: Esc (answer … allow takes the servers)
 vpilot keys v1798…-1 down enter                    # raw keys, for a dialog vpilot leaves to you
 vpilot stop v1798…-1                               # /exit, then hang up after 10 s
+vpilot turns v1798…-1                              # its turns: {"turn": prompt uuid, "prompt"}, oldest first
+vpilot fork v1798…-1 TURN                          # a new session with the conversation up to and including TURN
+vpilot edit v1798…-1 TURN say CHERRY instead       # a new session up to the turn before TURN, the new prompt typed
+vpilot retry v1798…-1 TURN                         # the same, TURN's own prompt typed again
+vpilot resume v1798…-1                             # an ended session's Claude Code session, again
 ```
 
 `start DIR --branch B` runs the session in a new git worktree of `DIR` on
@@ -97,6 +102,10 @@ line back, or, for `watch`, one line per event until the session ends.
 | `{"op":"screen","id":I}` | `{"ok":true,"id","screen":TEXT}` |
 | `{"op":"watch","id":I,"screen":false?}` | a stream of events (the history first) |
 | `{"op":"stop","id":I}` | `{"ok":true,"id","stopped":true}` |
+| `{"op":"turns","id":I}` | `{"ok":true,"id","turns":[{"turn","prompt"}]}`: a session's turns (running or ended), oldest first, `turn` the prompt's transcript uuid (0.7) |
+| `{"op":"fork","id":I,"turn":T?}` | `{"ok":true,"id","from","how","at","redoes"}`: a new session (`id`) with session `I`'s conversation, all of it or up to and including turn `T` (0.7); see *Branches* |
+| `{"op":"retry","id":I,"turn":T}`, `{"op":"edit","id":I,"turn":T,"text":X}` | as `fork`, up to the turn before `T`; `T`'s prompt (retry) or `X` (edit) is queued and typed once the new session is idle |
+| `{"op":"resume","id":I}` | as `fork`, but the same Claude Code session goes on (`claude --resume`, no fork); refused while `I` still runs |
 
 A refusal is `{"ok":false,"error":E}`. Events (`watch`) all carry
 `session` and `at_ms`:
@@ -166,7 +175,7 @@ and the host's gateway); vpilot passes no credential.
 `permission_answered` (`allow`, `always`, `reason`), `session_ended`, `turn_interrupted`, and from the
 transcript `mode_set` (`mode`), `model_set` (`model`, `effort`), `said` (`role`, `text`), `thought`, `tool_used` (`input`),
 `tool_output` (`status`, `output`, `exit`), `spawned`, `todos`, `usage`,
-`committed`, `pushed`, `opened`; and `queued` / `dequeued`; each with `session` and
+`committed`, `pushed`, `opened`, `prompted` (`prompt_uuid`: a prompt line's transcript uuid); `forked` (`from`, `at`, `how`, `turn`: a branch's origin, see *Branches*); and `queued` / `dequeued`; each with `session` and
 `at_ms` (a transcript fact's is its line's own time). The
 sink is a capability (`FactSink` in `src/fact.vlt`); the graph below is
 another, and both can be on.
@@ -206,8 +215,8 @@ valid interval, so `AsOf::valid_at(t)` answers "what was true at t"):
 | `Slot` | `number` (int), `part_of` → Host |
 | `Repository` | `path` (str: the directory a session was started from, or the guest's clone URL), `part_of` → Host |
 | `Branch` | `name` (str), `part_of` → Repository |
-| `Session` | `id` (str: vpilot's session id, as in `vpilot ls`), `dir`, `backend` (str); from the transcript (0.6): `permission_mode` (`default`, `acceptEdits`, `plan`, `auto`, …), `model`, `effort` (str; one open value each, replaced when it changes); `runs_on` → Host (open while the session lives; property `via`: the backend); `runs_in` → Slot (VM sessions, open while it lives); `on_branch` → Branch; `working_on` → Turn (open while the turn runs); `waits_for` → PermissionRequest (open until answered; property `answered`: bool); `ended` (str: the reason; `daemon_stopped` for a session a killed daemon left) |
-| `Turn` | `part_of` → Session, `prompt`, `reply` or `error` (str), `outcome` (`ended`, `failed`, `interrupted`) |
+| `Session` | `id` (str: vpilot's session id, as in `vpilot ls`), `dir`, `backend` (str); from the transcript (0.6): `permission_mode` (`default`, `acceptEdits`, `plan`, `auto`, …), `model`, `effort` (str; one open value each, replaced when it changes); `runs_on` → Host (open while the session lives; property `via`: the backend); `runs_in` → Slot (VM sessions, open while it lives); `on_branch` → Branch; `working_on` → Turn (open while the turn runs); `waits_for` → PermissionRequest (open until answered; property `answered`: bool); `forked_from` → Turn (the last turn it keeps), or → Session (a branch with no turn of it kept, or of a session older than 0.7); `resumed_from` → Session (0.7: see *Branches*); `ended` (str: the reason; `daemon_stopped` for a session a killed daemon left) |
+| `Turn` | `part_of` → Session, `prompt`, `reply` or `error` (str), `outcome` (`ended`, `failed`, `interrupted`); `prompt_uuid` (str: its prompt line's transcript uuid, 0.7); `edits` / `retries` → Turn (a branch's first turn: the turn it redoes, 0.7) |
 | `ToolCall` | `part_of` → Turn (or Session), `tool`, `tool_use_id` (str); from the transcript: `input` or `input_ref` (its JSON), `output` or `output_ref`, `status` (`ok`, `error`, `interrupted`), `exit` (int, Bash); `read` / `edited` → File, `ran` → Command, `fetched` → URL, `spawned` → Subagent |
 | `PermissionRequest` | `session` → Session, `part_of` → Turn (or Session), `tool`, `what` (str), `allowed` (bool), `always` (bool, true: the "always allow" option; 0.6), `reason` (str: what a no with a reason told Claude; 0.6) |
 
@@ -244,6 +253,34 @@ read at every tool call's end like the session's; its tool calls make no
 hook `ToolCall` (the transcript says them, inside the Subagent), and a
 background subagent working on does not make an idle session `running`.
 Its facts carry `agent` (the call's tool_use_id) in `--facts`.
+
+### Branches
+
+A branch is a new session made from another one's conversation (0.7), in
+the same directory and backend, with the same claude arguments:
+
+| `how` | claude | the new Session | its first Turn |
+|---|---|---|---|
+| `fork` | `--resume S --fork-session`: the whole conversation, or a copy of the transcript cut after turn `T` | `forked_from` → turn `T` (no `T`: the last turn) | |
+| `retry` | `--resume COPY --fork-session`, the copy cut before turn `T`; `T`'s prompt typed | `forked_from` → the turn before `T` (`T` the first turn: a fresh session, `forked_from` → the Session) | `retries` → `T` |
+| `edit` | the same, the new text typed | the same | `edits` → `T` |
+| `resume` | `--resume S`: the same Claude Code session goes on (an ended session only) | `resumed_from` → the Session | |
+
+So Atlas draws a branch off the turn it forked at, and an edit or retry side
+by side with the turn it redoes. Turns are named by their prompt's transcript
+uuid (`Turn` `prompt_uuid`; `vpilot turns ID`); Claude Code keeps those
+uuids in a fork's copy of the history, which the daemon does not read
+again, so the branch's own turns are only the new ones. A branch can be of
+a running session (not a resume) or of an ended one: the daemon keeps an
+ended session's origin (directory, backend, arguments, Claude Code session
+and transcript) in `STATE_DIR/origins/ID.json` (0600). The copy is a new
+session file beside the transcript (0600), removed once the branch has its
+own session. Claude Code's `--resume-session-at` would cut the
+conversation itself, but it is read in `--print` mode only. A VM session
+cannot be branched yet: its transcript is in the guest.
+`vpilot graph sessions` prints each session's `forked_from` (a session id),
+`forked_at` (a turn) and `resumed_from`; `vpilot graph turns ID` each turn's
+`turn`, `edits` and `retries`.
 
 Text over 1024 bytes is not in the graph: it is kept beside it,
 content-addressed, in `blobs/` next to the graph's directory
