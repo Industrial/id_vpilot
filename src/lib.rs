@@ -48,6 +48,7 @@ voltaic!(common);
 voltaic!(screen);
 voltaic!(event);
 voltaic!(fact);
+voltaic!(transcript);
 voltaic!(graph);
 voltaic!(fsm);
 voltaic!(launch);
