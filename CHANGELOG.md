@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.7.1 (2026-12-27)
+
+- VM sessions can be branched: `fork`, `resume`, `retry` and `edit` of a VM
+  session start a VM branch in a free slot (or `--slot N`), on a new branch
+  (or `--branch B`) of the same repository from the source's base. The cut
+  transcript goes to the guest as a vagent `--input` and is put in Claude
+  Code's project directory before `claude --resume`. An ended VM session's
+  transcript is kept in `STATE_DIR/origins/ID.jsonl`.
+
 ## 0.7.0 (2026-12-27)
 
 - Branching conversations: `fork ID [TURN]`, `resume ID`, `retry ID TURN`
