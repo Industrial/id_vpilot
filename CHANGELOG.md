@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.6.1 (2026-12-27)
+
+- Subagent transcripts in the graph: a subagent's own transcript is read
+  like the session's, and its messages, thinking, tool calls and usage are
+  part of its Subagent. Its facts carry `agent` (the Task/Agent call). Its
+  hooks make no ToolCall and no state change (a background subagent no
+  longer makes an idle session `running`). The VM relay makes subagent
+  transcripts group-readable too.
+
 ## 0.6.0 (2026-12-27)
 
 - Session modes in the graph: the transcript's permission mode (`mode_set`),
