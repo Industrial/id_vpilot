@@ -1193,9 +1193,15 @@ origin_launch o = Launch {
   cols = COLS,
 }
 
--- An origin's transcript, whole.
-origin_lines : &Daemon -> &Origin -> Effect (Vec String) VpilotError HNil
-origin_lines d o =
+-- An origin's transcript, whole: a running session's through its own launch
+-- (a VM session's is read off its slot's share).
+origin_lines : &Daemon -> &str -> &Origin -> Effect (Vec String) VpilotError HNil
+origin_lines d id o =
+  | cell_of d id is Ok c = (c.backend.0.transcript (c.launch.clone ()) (o.transcript.clone ()) 0).map (\got -> got.0)
+  | _ = ended_lines d o
+
+ended_lines : &Daemon -> &Origin -> Effect (Vec String) VpilotError HNil
+ended_lines d o =
   | backend_named d (&o.backend) is Err e = fail e
   | backend_named d (&o.backend) is Ok tool = (tool.0.transcript (origin_launch o) (o.transcript.clone ()) 0).map (\got -> got.0)
 
@@ -1216,7 +1222,7 @@ branch_now d b =
     | o.backend == "vm" = fail $ Usage "{b.from} runs in a VM: branching a VM session is not supported yet (#28)"
     | o.claude_session.is_empty () || o.transcript.is_empty () = fail $ Usage "{b.from} has no Claude Code session to branch from yet"
     | b.how == "resume" && o.live = fail $ Usage "{b.from} is still running: fork it, or stop it first"
-    | _ = (origin_lines (&d) (&o)).flat_map (move \lines -> branched d b o lines)
+    | _ = (origin_lines (&d) (&b.from) (&o)).flat_map (move \lines -> branched d b o lines)
 
 branched : Daemon -> Branch -> Origin -> Vec String -> Effect Value VpilotError HNil
 branched d b o lines =
@@ -1304,7 +1310,7 @@ turns_now d id =
   | found is Err e = fail e
   | found is Ok o =
     | o.transcript.is_empty () = succeed $ ok_with $ json!({"id": id, "turns": []})
-    | _ = (origin_lines (&d) (&o)).map (move \lines -> ok_with (turns_json (&id) (&lines)))
+    | _ = (origin_lines (&d) (&id) (&o)).map (move \lines -> ok_with (turns_json (&id) (&lines)))
 
 turns_json : &str -> &[String] -> Value
 turns_json id lines =
@@ -1850,3 +1856,38 @@ test "a background subagent's permission prompt, allowed while the session is id
   | exit is id_effect::Exit::Success seen =
     assert_eq! \-> seen \-> (["idle", "awaiting-permission", "idle"].map (\s -> s.to_string ())).to_vec ()
   | exit is other = panic! \-> "the prompt: {other | ?}"
+
+@cfg test
+live_turns_scenario : Scripted -> Daemon -> Effect (String, Value) VpilotError HNil
+live_turns_scenario sc d =
+  out = sc.term.output.clone ()
+  start_req = Start {
+    dir = "/w".to_string (),
+    branch = None,
+    vm = None,
+    backend = "scripted".to_string (),
+    args = Vec::new (),
+  }
+  (sc.lines.lock ().expect "lines").extend (crate::branch::two_turns ())
+  effect!
+    let tick = || sleep::<VpilotError, HNil>(Duration::from_millis(20));
+    let started = ~start(d.clone(), start_req);
+    let id = started["id"].as_str().unwrap_or_default().to_string();
+    ~out.offer::<VpilotError, HNil>(frame("idle"));
+    ~tick();
+    let opened = crate::event::envelope(&id, &branch_hook("S", "/t/S.jsonl", "SessionStart"));
+    ~ingest(d.clone(), opened);
+    let listed = ~turns(d.clone(), id.clone());
+    ~out.offer::<VpilotError, HNil>(None);
+    ~tick();
+    (id, listed)
+
+test "a running session's turns are read through its own launch (a VM session's off its share)"
+  sc = scripted ()
+  d = world (sc.clone ()) (Recorded::default ())
+  exit = id_effect::testing::run_test (live_turns_scenario (sc.clone ()) d)
+  | exit is id_effect::Exit::Success (id, listed) =
+    assert_eq! \-> listed["turns"][0]["turn"] \-> "u1"
+    reads = (sc.reads.lock ().expect "reads").clone ()
+    assert_eq! \-> reads.last () \-> Some (&id)
+  | exit is other = panic! \-> "the turns: {other | ?}"

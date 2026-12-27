@@ -293,6 +293,8 @@ pub data Scripted
   pub launched (Arc (Mutex (VecDeque Launch)))
   pub refuse   bool
   pub relay    (Option (Arc (Mutex (Vec String))))
+  -- The launch id each transcript read went through.
+  pub reads    (Arc (Mutex (Vec String)))
 
 pub scripted : Scripted
 scripted = Scripted {
@@ -305,6 +307,7 @@ scripted = Scripted {
   launched = Arc::new $ Mutex::new $ VecDeque::new (),
   refuse = false,
   relay = None,
+  reads = Arc::new $ Mutex::new $ Vec::new (),
 }
 
 pub launched_of : &Scripted -> Vec Launch
@@ -324,7 +327,11 @@ spawn (it Scripted) _l =
   | it.refuse = fail $ Spawn $ "scripted refusal".to_string ()
   | _         = succeed $ Term $ Arc::new t
 
-transcript (it Scripted) _l path offset =
+transcript (it Scripted) l path offset =
+  | it.reads.lock () is Ok held =
+    mut v = held
+    v.push (l.id.clone ())
+  | _ = ()
   named = (it.files.lock ().ok ()).and_then (\v -> ((v.iter ()).find (\f -> f.0 == path)).map (\f -> f.1.clone ()))
   lines = named.unwrap_or_else (\-> (it.lines.lock ().map (\v -> v.clone ())).unwrap_or_default ())
   | offset >= lines.len () = succeed (Vec::new (), offset)
