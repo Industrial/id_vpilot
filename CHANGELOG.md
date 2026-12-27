@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.6.0 (2026-12-27)
+
+- Session modes in the graph: the transcript's permission mode (`mode_set`),
+  model and effort (`model_set`), each when it changes; `Session` keeps one
+  open `permission_mode`, `model` and `effort`. `graph sessions` shows them.
+- Permission answers for the composer: `answer` takes `always` (the prompt's
+  "always allow" / "don't ask again" option) and `reason` with a no (Claude
+  is told why and the turn goes on); CLI `answer ID always`,
+  `answer ID deny REASON...`. The keys are read off the prompt as drawn, and
+  `ls` lists its `options`. `PermissionRequest` gains `always` and `reason`,
+  `permission_answered` its `always` and `reason`.
+
 ## 0.5.1 (2026-12-27)
 
 - Fixed: VM sessions had no messages in the graph. The guest writes its
