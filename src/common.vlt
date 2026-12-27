@@ -1,0 +1,39 @@
+-- What every vpilot module shares: the error type and the Result-to-Effect lift.
+
+import id_effect::{Effect, HNil, fail, succeed}
+
+-- Why a request or a session failed, by what the caller does about it:
+-- `Usage` is the operator's to fix (a bad argument, a missing directory, an
+-- unknown session); `Spawn` is a session that did not start; `Io` is the
+-- terminal, a socket or a file failing under a running session; `Closed` is
+-- a terminal or connection that has ended, which ends what was reading it.
+--
+-- Debug prints the message, as Display does: `run_main` reports a failure
+-- with Debug, and the operator should read words, not a variant.
+@derive Clone PartialEq Eq Hash
+pub data VpilotError
+  = Usage String
+  | Spawn String
+  | Io String
+  | Closed String
+
+message : &VpilotError -> &str
+message e =
+  | e is VpilotError::Usage m  = m.as_str ()
+  | e is VpilotError::Spawn m  = m.as_str ()
+  | e is VpilotError::Io m     = m.as_str ()
+  | e is VpilotError::Closed m = m.as_str ()
+
+instance std::fmt::Display VpilotError
+  fmt : &Self -> &mut std::fmt::Formatter<'_> -> std::fmt::Result
+  fmt it f = write! \-> f \-> "{message it}"
+
+instance std::fmt::Debug VpilotError
+  fmt : &Self -> &mut std::fmt::Formatter<'_> -> std::fmt::Result
+  fmt it f = write! \-> f \-> "{message it}"
+
+-- An effect for a computed result: the planned failure stays typed.
+pub lifted : given <A: Send + 'static> Result A VpilotError -> Effect A VpilotError HNil
+lifted r =
+  | r is Ok a  = succeed a
+  | r is Err e = fail e

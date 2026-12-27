@@ -1,0 +1,51 @@
+[package]
+name = "id_vpilot"
+version = "0.1.0"
+edition = "2024"
+authors = ["Industrial"]
+description = "Drive the real interactive Claude Code in a terminal it owns: type for the operator, read hook events and the transcript, serve many sessions over a local socket; written in Voltaic on id_effect"
+license = "MIT"
+repository = "https://github.com/Industrial/id_vpilot"
+homepage = "https://github.com/Industrial/id_vpilot"
+readme = "README.md"
+keywords = ["claude", "pty", "agent", "terminal", "voltaic"]
+categories = ["command-line-utilities", "development-tools"]
+# The crate is the Rust and Voltaic sources; the Nix and devenv files are for
+# the repository, not for crates.io.
+include = [
+  "src/**",
+  "build.rs",
+  "Cargo.toml",
+  "Cargo.lock",
+  "README.md",
+  "LICENSE",
+  "CHANGELOG.md",
+]
+
+build = "build.rs"
+
+[dependencies]
+# One id_effect version per build (types do not unify across versions): pinned exactly.
+id_effect = "=0.13.0"
+id_effect_cli = "=0.13.0"
+# The reactor id_effect's runtime already runs on: Unix sockets and the PTY's async I/O.
+tokio = { version = "1", features = ["net", "io-util", "sync", "time"] }
+# The terminal: a PTY with the child on its other end, and a screen model of what it shows.
+pty-process = { version = "0.5", features = ["async"] }
+vt100 = "0.16"
+serde_json = "1"
+
+# Voltaic as a library: build.rs compiles src/*.vlt to Rust. The published
+# crates ship their generated Rust, so no voltaic binary or bootstrap is needed.
+# Pinned exactly (0.2.0 had silent miscompiles). Bump deliberately and re-run the tests.
+[build-dependencies]
+voltaic-driver = "=3.1.0"
+voltaic-diag = "=3.1.0"
+
+[lib]
+name = "id_vpilot"
+path = "src/lib.rs"
+
+[[bin]]
+name = "vpilot"
+path = "src/main.rs"
