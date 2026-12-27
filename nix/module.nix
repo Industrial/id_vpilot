@@ -4,7 +4,7 @@
 # `systemctl --user enable --now vpilot`, or set `autoStart`). It serves the
 # API on `socket` (default `$XDG_RUNTIME_DIR/vpilot/api.sock`) and starts
 # `claude` in PTYs of its own, as the user, with the user's own Claude Code
-# login and settings.
+# login and settings; or, with `start --slot N`, in vagent's microVM N.
 self: {
   config,
   lib,
@@ -21,6 +21,8 @@ self: {
       cfg.hookSocket
       "--claude"
       cfg.claude
+      "--vagent"
+      cfg.vagent
     ]
     ++ lib.optionals (cfg.facts != null) ["--facts" cfg.facts];
 in {
@@ -39,6 +41,12 @@ in {
       default = "claude";
       example = lib.literalExpression ''"''${pkgs.claude-code}/bin/claude"'';
       description = "The `claude` program the daemon starts: a name looked up on the service's PATH, or an absolute path.";
+    };
+
+    vagent = lib.mkOption {
+      type = lib.types.str;
+      default = "vagent";
+      description = "The `vagent` program `start --slot N` (the vm backend) runs: a name on the service's PATH (a host's wrapper with absolute tool paths, as nixos-dotfiles' agent-vm installs), or an absolute path.";
     };
 
     socket = lib.mkOption {

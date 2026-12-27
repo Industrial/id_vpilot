@@ -56,6 +56,11 @@ vpilot stop v1798…-1                               # /exit, then hang up after
 branch `B` (made from HEAD if it does not exist), under
 `$XDG_STATE_HOME/vpilot/worktrees/`. The worktree stays when the session ends.
 
+`start --slot N --branch B [--base REF] [--repo URL] [--export] [HOST_REPO]` runs
+the session in [vagent](https://github.com/Industrial/id_vagent)'s microVM `N`,
+on a new branch `B` of the guest's clone (`--export HOST_REPO`: vagent pushes
+it from that host repository when the session ends). See *The VM backend*.
+
 States: `starting` → `dialog:trust` / `dialog:mcp` → `idle` ⇄ `running` →
 `awaiting-permission` → (`running` on allow, `idle` on deny) … → `stopped`.
 
@@ -67,8 +72,9 @@ line back, or, for `watch`, one line per event until the session ends.
 
 | Request | Response |
 |---|---|
-| `{"op":"list"}` | `{"ok":true,"sessions":[{"id","dir","backend","state","claude_session","transcript","permission"}]}` |
+| `{"op":"list"}` | `{"ok":true,"sessions":[{"id","dir","backend","branch","slot","state","claude_session","transcript","permission"}]}` |
 | `{"op":"start","dir":D,"branch":B?,"backend":"host"?,"args":[…]?}` | `{"id","dir","backend"}` |
+| `{"op":"start","slot":N,"branch":B,"backend":"vm"?,"base":REF?,"repo":URL?,"export":false?,"dir":HOST_REPO?,"args":[…]?}` | `{"id","dir","backend"}` (`vm` is the default when `slot` is given; `export` needs `dir`) |
 | `{"op":"send","id":I,"text":T}` | `{"ok":true,"id"}` (refused unless `idle` or `running`) |
 | `{"op":"answer","id":I,"allow":true\|false}` | `{"ok":true,"id","allow"}` (refused with no prompt up) |
 | `{"op":"keys","id":I,"keys":K}` | `{"ok":true,"id"}` |
@@ -93,9 +99,40 @@ With socat: `echo '{"op":"list"}' | socat - UNIX-CONNECT:$XDG_RUNTIME_DIR/vpilot
 
 A backend is a capability (`src/backend.vlt`): `spawn` gives a terminal (read,
 write, hang up), `prepare` writes the hooks that reach the daemon, and
-`transcript` reads the session's JSONL. `host` runs claude in a PTY here. A
-VM backend through [id_vagent](https://github.com/Industrial/id_vagent) is
-planned (it needs vagent's programmatic attach and a vsock hook channel).
+`transcript` reads the session's JSONL; `hooks` reads hook events a backend
+relays through a file. `host` runs claude in a PTY here; `vm` runs it in a
+microVM.
+
+### The VM backend
+
+`vpilot daemon --vagent PROG` (default `vagent` on PATH) and `start --slot N
+--branch B`. The daemon runs, in its PTY,
+
+```sh
+vagent run --slot N --branch B [--base REF] [--repo URL] --tty \
+  --command "cd /work/repo && exec claude ARGS --settings '{\"hooks\":…}'" \
+  --info $XDG_RUNTIME_DIR/vpilot/sessions/ID/info.json [--export --host-repo DIR]
+```
+
+With `--tty` vagent's stdio is the guest's terminal, so the session is the
+real TUI again; vagent tears the VM down however it ends (stop interrupts it
+and gives it 90 s). The settings travel on the command line (`--settings`
+takes JSON), so nothing is copied into the guest for them.
+
+The guest has no vpilot and no socket to the host, so each hook appends its
+event as one line to `/work/.vpilot/hooks.jsonl` (POSIX sh, jq, `flock` when
+there; nothing on stdout; exit 0), and the daemon reads that file on the
+slot's share (`work` in vagent's `--info`) every 100 ms. Transcript paths in
+hook events are guest paths; only `/work/home/.claude/…` maps, to the share.
+The share is the guest's, so it is untrusted: files are opened from the share's
+root one component at a time with `O_NOFOLLOW` (no link is followed), only
+regular files are read (`O_NONBLOCK`, so a FIFO cannot hang the daemon), in
+bounded chunks, and hook lines over 1 MiB (transcript lines over 16 MiB) are
+dropped. The agent can write that file too: a relayed event is a claim by the
+guest, not proof.
+
+The guest's model access is the slot's business (vagent's per-session bearer
+and the host's gateway); vpilot passes no credential.
 
 `--facts FILE` appends session facts as JSON lines: `session_started`,
 `turn_started`, `turn_ended`, `tool_call`, `permission_requested`,
@@ -123,7 +160,7 @@ implementation.
 ```
 
 That is a systemd *user* service, `vpilot.service`; without `autoStart`,
-`systemctl --user start vpilot`. Options: `package`, `claude`, `socket`,
+`systemctl --user start vpilot`. Options: `package`, `claude`, `vagent`, `socket`,
 `hookSocket`, `facts`, `path`, `autoStart`. Also `packages.<system>.default`
 and `overlays.default` (`pkgs.id_vpilot`).
 

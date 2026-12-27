@@ -1,0 +1,416 @@
+-- The VM backend: a session in one of vagent's microVMs (Industrial/id_vagent).
+--
+--   terminal    `vagent run --slot N --branch B --tty --command CMD` in the
+--               daemon's PTY: with --tty, vagent's stdio IS the guest's
+--               terminal, so CMD (`claude …`) is the real interactive TUI.
+--               However vagent ends it tears the VM down; hang-up interrupts
+--               it (SIGINT) and gives it time to.
+--   hooks       the guest has no vpilot and no socket to the host: each hook
+--               appends its event, one JSON line, to /work/.vpilot/hooks.jsonl
+--               on the guest's share, and the daemon reads that file.
+--   transcript  hook events name guest paths (/work/home/.claude/…); they are
+--               read from the share's host directory, `work` in vagent's
+--               --info file.
+--
+-- Everything on the share is the guest's: untrusted. It is opened from the
+-- share's root one component at a time, never following a link (O_NOFOLLOW),
+-- only as a regular file, read in bounded chunks, and lines over a limit are
+-- dropped.
+
+import std::fs
+import std::io::{Read, Seek, SeekFrom}
+
+import id_effect::{Effect, HNil, Never, suspend}
+
+import crate::backend::{Backend, Term, in_pty, released_settings, written_settings}
+import crate::common::VpilotError
+import crate::common::VpilotError::{Io, Usage}
+import crate::common::lifted
+import crate::launch::{Guest, Launch, settings_line, shell_quote, valid_branch}
+
+-- Where the hooks write in the guest, and what they write to.
+pub const RELAY_FILE : &str = "/work/.vpilot/hooks.jsonl"
+
+-- The only part of the share a transcript path may name.
+pub const TRANSCRIPTS_PREFIX : &str = "/work/home/.claude/"
+
+-- Longest hook line and transcript line taken from the share; longer ones are dropped.
+pub const HOOK_LINE_MAX : usize = 1048576
+pub const TRANSCRIPT_LINE_MAX : usize = 16777216
+
+-- Most bytes of vagent's --info file read.
+pub const INFO_MAX : u64 = 65536
+
+-- What a hook runs in the guest: POSIX sh, coreutils and jq. It appends the
+-- event as one line (under flock where the guest has it, else one O_APPEND
+-- write), prints nothing to stdout and always exits 0.
+pub relay_command : String
+relay_command = "mkdir -p /work/.vpilot 2>/dev/null; \u{7b} command -v flock >/dev/null 2>&1 && flock 9; jq -c . >> {RELAY_FILE}; \u{7d} 9>>/work/.vpilot/hooks.lock >/dev/null 2>&1; exit 0"
+
+-- What vagent runs in the guest: claude in the session's clone, with the
+-- operator's arguments and vpilot's settings. The settings go on the command
+-- line (`--settings` takes a JSON string): nothing has to be copied into the
+-- guest, and nothing in the guest can change them before claude reads them.
+pub guest_command : &Launch -> String
+guest_command l =
+  mut words = ["exec".to_string (), "claude".to_string ()].to_vec ()
+  words.extend (l.args.iter ().map (\a -> shell_quote a))
+  words.push ("--settings".to_string ())
+  words.push (shell_quote (&settings_line (&l.hook_command)))
+  "cd /work/repo && {words.join " "}"
+
+-- A file next to the session's settings (its private directory).
+pub beside_settings : &Launch -> &str -> String
+beside_settings l name =
+  | (std::path::Path::new (&l.settings)).parent () is Some d = (d.join name).to_string_lossy ().to_string ()
+  | _                                                       = name.to_string ()
+
+-- Where vagent writes the session's --info.
+pub info_path : &Launch -> String
+info_path l = beside_settings l "info.json"
+
+-- vagent's command line for a session.
+pub vagent_argv : &str -> &Launch -> &Guest -> Vec String
+vagent_argv vagent l g =
+  mut argv = [vagent.to_string (), "run".to_string (), "--slot".to_string (), g.slot.to_string ()].to_vec ()
+  | l.branch.clone () is Some b =
+    argv.push ("--branch".to_string ())
+    argv.push b
+  | _ = ()
+  | g.base.clone () is Some b =
+    argv.push ("--base".to_string ())
+    argv.push b
+  | _ = ()
+  | g.repo.clone () is Some r =
+    argv.push ("--repo".to_string ())
+    argv.push r
+  | _ = ()
+  argv.push ("--tty".to_string ())
+  argv.push ("--command".to_string ())
+  argv.push (guest_command l)
+  argv.push ("--info".to_string ())
+  argv.push (info_path l)
+  | g.export =
+    argv.push ("--export".to_string ())
+    argv.push ("--host-repo".to_string ())
+    argv.push (l.dir.clone ())
+  | _ = ()
+  argv
+
+-- A repository URL vagent's guest can clone: http(s), one plain word.
+valid_repo : &str -> Result () String
+valid_repo r =
+  plain = r.chars ().all (\c -> c.is_ascii_graphic () && c != '"' && c != '\'' && c != '\\' && c != '$' && c != '`')
+  | !(r.starts_with "https://" || r.starts_with "http://") = Err "{r}: the guest clones over http(s)"
+  | !plain                                                 = Err "{r}: not a plain URL"
+  | _                                                      = Ok ()
+
+-- A launch as the VM will run it: checked, with the relay as its hook command
+-- and its settings written.
+pub prepared_vm : Launch -> Result Launch String
+prepared_vm l =
+  g = ((l.vm.clone ()).ok_or ("a vm session needs a slot".to_string ()))?
+  b = ((l.branch.clone ()).ok_or ("a vm session needs a branch".to_string ()))?
+  (valid_branch $ &b)?
+  | g.base.clone () is Some base = (valid_branch $ &base)?
+  | _                            = ()
+  | g.repo.clone () is Some r = (valid_repo $ &r)?
+  | _                         = ()
+  | g.export && l.dir.is_empty () =
+    return Err $ "an exported vm session needs the host repository (dir)".to_string ()
+  | g.export && !(std::path::Path::new (&l.dir)).is_dir () =
+    return Err "{l.dir} is not a directory"
+  | _ = ()
+  mut out = l.clone ()
+  out.hook_command := relay_command ()
+  (written_settings $ &out)?
+  Ok out
+
+-- The share's host directory, from vagent's --info; None until vagent has
+-- written it (the slot is not ready yet).
+pub work_of : &str -> Result (Option String) String
+work_of info =
+  | !(std::path::Path::new info).exists () =
+    return Ok None
+  mut text = String::new ()
+  file = ((fs::File::open info).map_err (\e -> "opening {info}: {e}"))?
+  (((file.take INFO_MAX).read_to_string (&mut text)).map_err (\e -> "reading {info}: {e}"))?
+  v = ((((serde_json::from_str (&text)) : Result serde_json::Value serde_json::Error)).map_err (\e -> "{info}: {e}"))?
+  work = ((v.get "work").and_then (\w -> w.as_str ())).unwrap_or ""
+  | !work.starts_with "/" || work.contains "/../" || work.ends_with "/.." = Err "{info}: no usable \"work\""
+  | _ = Ok $ Some $ work.to_string ()
+
+-- A guest path's components under /work, when it names a transcript: under
+-- /work/home/.claude/, with no empty, `.` or `..` component.
+pub guest_components : &str -> Result (Vec String) String
+guest_components path =
+  | !path.starts_with TRANSCRIPTS_PREFIX || path.contains '\u{0}' =
+    return Err "{path}: not a transcript in the guest"
+  rest = (path.get (std::ops::RangeFrom { start = "/work/".len () })).unwrap_or ""
+  parts = ((rest.split '/').map (\p -> p.to_string ())).collect () : Vec String
+  | parts.iter ().any (\p -> p.is_empty () || p == "." || p == "..") = Err "{path}: not a plain path"
+  | _ = Ok parts
+
+-- `root`/`parts`, opened without following a link at any component, as a
+-- regular file. None when something on the way does not exist.
+pub opened_beneath : &str -> &[String] -> Result (Option fs::File) String
+opened_beneath root parts = rust
+  use std::ffi::CString;
+  use std::os::fd::{FromRawFd, OwnedFd, AsRawFd};
+  fn cstr(s: &str) -> Result<CString, String> {
+      CString::new(s).map_err(|_| format!("{s}: a NUL in a path"))
+  }
+  fn opened(at: Option<&OwnedFd>, name: &str, flags: i32) -> Result<Option<OwnedFd>, String> {
+      let c = cstr(name)?;
+      let base = at.map_or(libc::AT_FDCWD, |f| f.as_raw_fd());
+      // SAFETY: openat(2) with a NUL-terminated path; the fd it returns is ours alone.
+      let fd = unsafe { libc::openat(base, c.as_ptr(), flags | libc::O_CLOEXEC) };
+      if fd < 0 {
+          let e = std::io::Error::last_os_error();
+          return match e.raw_os_error() {
+              Some(libc::ENOENT) => Ok(None),
+              _ => Err(format!("opening {name}: {e}")),
+          };
+      }
+      // SAFETY: fd is a fresh descriptor nothing else owns.
+      Ok(Some(unsafe { OwnedFd::from_raw_fd(fd) }))
+  }
+  let Some((last, dirs)) = parts.split_last() else {
+      return Err(format!("{root}: no file named"));
+  };
+  let Some(mut dir) = opened(None, root, libc::O_RDONLY | libc::O_DIRECTORY)? else {
+      return Ok(None);
+  };
+  for d in dirs {
+      match opened(Some(&dir), d, libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW)? {
+          Some(next) => dir = next,
+          None => return Ok(None),
+      }
+  }
+  // O_NONBLOCK: a FIFO in its place must not hold the daemon up.
+  let Some(fd) = opened(Some(&dir), last, libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK)? else {
+      return Ok(None);
+  };
+  let file = fs::File::from(fd);
+  let meta = file.metadata().map_err(|e| format!("{last}: {e}"))?;
+  if !meta.file_type().is_file() {
+      return Err(format!("{last}: not a regular file"));
+  }
+  Ok(Some(file))
+
+-- The complete lines of `file` from `offset`, at most 2 × `max` bytes at a
+-- time; lines longer than `max` dropped. A window of more than `max` bytes
+-- with no newline is skipped: what follows it, up to the next newline, is a
+-- fragment of a line too long to take, and is not JSON when it is parsed.
+pub capped_lines : fs::File -> usize -> usize -> Result (Vec String, usize) String
+capped_lines file offset max = rust
+  let mut file = file;
+  let at = u64::try_from(offset).unwrap_or(0);
+  let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+  if len <= at {
+      return Ok((Vec::new(), offset));
+  }
+  file.seek(SeekFrom::Start(at)).map_err(|e| format!("seeking: {e}"))?;
+  let mut buf = Vec::new();
+  let want = u64::try_from(max.saturating_mul(2)).unwrap_or(u64::MAX);
+  (&mut file).take(want).read_to_end(&mut buf).map_err(|e| format!("reading: {e}"))?;
+  match buf.iter().rposition(|b| *b == b'\n') {
+      None if buf.len() > max => Ok((Vec::new(), offset + buf.len())),
+      None => Ok((Vec::new(), offset)),
+      Some(end) => {
+          let lines = buf[..end]
+              .split(|b| *b == b'\n')
+              .filter(|l| !l.is_empty() && l.len() <= max)
+              .map(|l| String::from_utf8_lossy(l).into_owned())
+              .collect();
+          Ok((lines, offset + end + 1))
+      }
+  }
+
+-- The lines of `parts` under the share from `offset`; nothing (yet) when the
+-- slot is not ready or the file is not there.
+share_lines : &Launch -> Vec String -> usize -> usize -> Result (Vec String, usize) String
+share_lines l parts offset max =
+  found = (work_of $ &info_path l)?
+  | found is None = Ok (Vec::new (), offset)
+  | found is Some work =
+    opened = (opened_beneath (&work) (&parts))?
+    | opened is Some file = capped_lines file offset max
+    | _                   = Ok (Vec::new (), offset)
+
+relay_parts : Vec String
+relay_parts = [".vpilot".to_string (), "hooks.jsonl".to_string ()].to_vec ()
+
+-- vagent's microVMs.
+@derive Debug Clone
+pub data Vm
+  pub vagent String
+
+pub vm : String -> Vm
+vm vagent = Vm {
+  vagent,
+}
+
+vm_spawn : &Vm -> Launch -> Effect Term VpilotError HNil
+vm_spawn it l =
+  | l.vm.clone () is Some g =
+    argv = vagent_argv (&it.vagent) (&l) (&g)
+    dir = beside_settings (&l) "."
+    in_pty argv dir l.rows l.cols true
+  | _ = id_effect::fail $ Usage $ "a vm session needs a slot".to_string ()
+
+vm_transcript : Launch -> String -> usize -> Result (Vec String, usize) String
+vm_transcript l path offset =
+  parts = (guest_components $ &path)?
+  share_lines (&l) parts offset TRANSCRIPT_LINE_MAX
+
+vm_hooks : Launch -> usize -> Result (Option (Vec String, usize)) String
+vm_hooks l offset = (share_lines (&l) (relay_parts ()) offset HOOK_LINE_MAX).map (\got -> Some got)
+
+instance Backend Vm
+  name : &Self -> String
+  name _it = "vm".to_string ()
+
+  prepare : &Self -> Launch -> Effect Launch VpilotError HNil
+  prepare _it l = suspend $ move \-> lifted $ (prepared_vm l).map_err (\e -> Usage e)
+
+  spawn : &Self -> Launch -> Effect Term VpilotError HNil
+  spawn it l = vm_spawn it l
+
+  transcript : &Self -> Launch -> String -> usize -> Effect (Vec String, usize) VpilotError HNil
+  transcript _it l path offset = suspend $ move \-> lifted $ (vm_transcript l path offset).map_err (\e -> Io e)
+
+  hooks : &Self -> Launch -> usize -> Effect (Option (Vec String, usize)) VpilotError HNil
+  hooks _it l offset = suspend $ move \-> lifted $ (vm_hooks l offset).map_err (\e -> Io e)
+
+  release : &Self -> Launch -> Effect () Never HNil
+  release _it l = released_settings l
+
+@cfg test
+sample : String -> Launch
+sample dir = Launch {
+  id = "v1-1".to_string (),
+  dir = String::new (),
+  branch = Some $ "probe".to_string (),
+  vm = Some $ Guest {
+    slot = 2,
+    base = Some $ "main".to_string (),
+    repo = None,
+    export = false,
+  },
+  backend = "vm".to_string (),
+  claude = "claude".to_string (),
+  args = ["--model".to_string (), "it's".to_string ()].to_vec (),
+  settings = "{dir}/settings.json",
+  hook_command = "vpilot hook".to_string (),
+  rows = 40,
+  cols = 120,
+}
+
+@cfg test
+scratch : &str -> std::path::PathBuf
+scratch name =
+  d = (std::env::temp_dir ()).join "vpilot-vm-{name}-{std::process::id ()}"
+  (fs::remove_dir_all $ &d).ok ()
+  (fs::create_dir_all $ &d).expect "scratch"
+  d
+
+test "vagent runs claude in the clone with the operator's arguments and vpilot's settings"
+  l = sample $ "/run/v/sessions/v1-1".to_string ()
+  g = (l.vm.clone ()).expect "vm"
+  argv = vagent_argv "vagent" (&l) (&g)
+  assert_eq! \-> argv.get (std::ops::RangeTo { end = 8 }) \-> Some ((["vagent", "run", "--slot", "2", "--branch", "probe", "--base", "main"].map (\s -> s.to_string ())).as_slice ())
+  assert! \-> argv.contains (&"--tty".to_string ())
+  assert! \-> argv.contains (&"/run/v/sessions/v1-1/info.json".to_string ())
+  assert! \-> !argv.contains (&"--export".to_string ())
+  c = guest_command $ &l
+  assert! \-> c.starts_with "cd /work/repo && exec claude '--model' 'it'\\''s' --settings '\u{7b}\"hooks\":"
+  assert! \-> !argv.contains (&"--input".to_string ())
+
+test "the relay is a quiet POSIX sh line that appends one JSON line"
+  c = relay_command ()
+  assert! \-> c.contains "jq -c . >> /work/.vpilot/hooks.jsonl"
+  assert! \-> c.ends_with "exit 0"
+  assert! \-> c.contains ">/dev/null 2>&1"
+
+test "a vm launch needs a slot and a branch, and gets the relay as its hooks"
+  d = scratch "prepare"
+  l = sample $ (d.join "s").to_string_lossy ().to_string ()
+  out = (prepared_vm (l.clone ())).expect "prepared"
+  text = (fs::read_to_string $ &out.settings).expect "settings"
+  assert! \-> text.contains "hooks.jsonl"
+  assert! \-> !text.contains "vpilot hook"
+  mut nobranch = l.clone ()
+  nobranch.branch := None
+  assert! \-> (prepared_vm nobranch).is_err ()
+  mut badrepo = l.clone ()
+  badrepo.vm := Some $ Guest {
+    slot = 2,
+    base = None,
+    repo = Some $ "file:///etc".to_string (),
+    export = false,
+  }
+  assert! \-> (prepared_vm badrepo).is_err ()
+  (fs::remove_dir_all $ &d).ok ()
+
+test "transcript paths map to the share and nowhere else"
+  assert_eq! \-> guest_components "/work/home/.claude/projects/p/s.jsonl" \-> Ok ((["home", ".claude", "projects", "p", "s.jsonl"].map (\s -> s.to_string ())).to_vec ())
+  assert! \-> (guest_components "/work/home/.claude/../../etc/passwd").is_err ()
+  assert! \-> (guest_components "/work/repo/x.jsonl").is_err ()
+  assert! \-> (guest_components "/home/tom/.claude/projects/p/s.jsonl").is_err ()
+  assert! \-> (guest_components "/work/home/.claude//x").is_err ()
+
+test "the share is read without following links, only regular files, in capped lines"
+  d = scratch "share"
+  work = d.join "work"
+  (fs::create_dir_all (work.join ".vpilot")).expect "mkdir"
+  (fs::create_dir_all (d.join "secret")).expect "mkdir"
+  (fs::write (d.join "secret/hooks.jsonl") "\u{7b}\"stolen\":1\u{7d}\n").expect "write"
+  w = work.to_string_lossy ().to_string ()
+  parts = relay_parts ()
+  assert! \-> ((opened_beneath (&w) (&parts)).expect "no error").is_none ()
+  (fs::write (work.join ".vpilot/hooks.jsonl") "\u{7b}\"a\":1\u{7d}\n\u{7b}\"b\":").expect "write"
+  f = ((opened_beneath (&w) (&parts)).expect "open").expect "there"
+  (lines, at) = (capped_lines f 0 HOOK_LINE_MAX).expect "read"
+  assert_eq! \-> lines \-> ["\u{7b}\"a\":1\u{7d}".to_string ()].to_vec ()
+  assert_eq! \-> at \-> 8
+  (fs::remove_dir_all (work.join ".vpilot")).expect "rm"
+  (std::os::unix::fs::symlink (d.join "secret") (work.join ".vpilot")).expect "symlink"
+  assert! \-> (opened_beneath (&w) (&parts)).is_err ()
+  (fs::remove_file (work.join ".vpilot")).expect "rm"
+  (fs::create_dir_all (work.join ".vpilot")).expect "mkdir"
+  (std::os::unix::fs::symlink (d.join "secret/hooks.jsonl") (work.join ".vpilot/hooks.jsonl")).expect "symlink"
+  assert! \-> (opened_beneath (&w) (&parts)).is_err ()
+  (fs::remove_dir_all $ &d).ok ()
+
+test "lines over the limit are dropped, and a run without a newline is skipped"
+  d = scratch "cap"
+  p = d.join "f"
+  (fs::write (&p) "aaaaaaaaaa\nok\n").expect "write"
+  (first, at) = (capped_lines ((fs::File::open (&p)).expect "open") 0 4).expect "read"
+  assert! \-> first.is_empty ()
+  assert_eq! \-> at \-> 8
+  (rest, end) = (capped_lines ((fs::File::open (&p)).expect "open") at 4).expect "read"
+  assert_eq! \-> rest \-> ["aa".to_string (), "ok".to_string ()].to_vec ()
+  assert_eq! \-> end \-> 14
+  (fs::write (&p) "aaaaa\nok\n").expect "write"
+  (dropped, past) = (capped_lines ((fs::File::open (&p)).expect "open") 0 4).expect "read"
+  assert! \-> dropped.is_empty ()
+  assert_eq! \-> past \-> 6
+  (kept, _) = (capped_lines ((fs::File::open (&p)).expect "open") past 4).expect "read"
+  assert_eq! \-> kept \-> ["ok".to_string ()].to_vec ()
+  (fs::write (&p) "bbbbbbbbbbbbbbbbbbbb").expect "write"
+  (none, skipped) = (capped_lines ((fs::File::open (&p)).expect "open") 0 4).expect "read"
+  assert! \-> none.is_empty ()
+  assert_eq! \-> skipped \-> 8
+  (fs::remove_dir_all $ &d).ok ()
+
+test "the share's directory comes from vagent's --info, once it is there"
+  d = scratch "info"
+  i = (d.join "info.json").to_string_lossy ().to_string ()
+  assert_eq! \-> work_of (&i) \-> Ok None
+  (fs::write (&i) (serde_json::json!({"id": "s", "slot": 2, "work": "/var/lib/microvm-host/agent-2/work"}).to_string ())).expect "write"
+  assert_eq! \-> work_of (&i) \-> Ok (Some ("/var/lib/microvm-host/agent-2/work".to_string ()))
+  (fs::write (&i) (serde_json::json!({"work": "relative"}).to_string ())).expect "write"
+  assert! \-> (work_of (&i)).is_err ()
+  (fs::remove_dir_all $ &d).ok ()

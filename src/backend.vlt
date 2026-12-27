@@ -3,14 +3,16 @@
 --   a PTY-ish byte stream   `spawn` gives a `Terminal`: read what claude
 --                           draws, write keys, hang up
 --   a hook event channel    `prepare` writes vpilot's settings with the hook
---                           command the session's hooks run; that command
---                           hands each event to the daemon's hook socket
+--                           command the session's hooks run; on the host that
+--                           command hands each event to the daemon's hook
+--                           socket, elsewhere it appends it to a file that
+--                           `hooks` reads from an offset
 --   a transcript reader     `transcript` reads the session's JSONL from an offset
 --
 -- `Host` is the backend for this machine: claude in a PTY of the daemon's.
--- A VM backend (vagent's microVMs) implements the same class: its `spawn`
--- attaches to the guest's terminal, its `prepare` points the hooks at a vsock
--- forwarder, its `transcript` reads the guest's share.
+-- `Vm` (src/vm.vlt) is the backend for vagent's microVMs: its `spawn` runs
+-- `vagent run --tty` in the PTY, its hooks append to a file on the guest's
+-- share, its `transcript` reads the share.
 --
 -- `Scripted` is the backend for tests: a terminal that plays recorded screens
 -- and records what was typed, a transcript held in memory.
@@ -49,7 +51,8 @@ pub class Backend
   name : &Self -> String
   prepare : &Self -> Launch -> Effect Launch VpilotError HNil
   spawn : &Self -> Launch -> Effect Term VpilotError HNil
-  transcript : &Self -> String -> usize -> Effect (Vec String, usize) VpilotError HNil
+  transcript : &Self -> Launch -> String -> usize -> Effect (Vec String, usize) VpilotError HNil
+  hooks : &Self -> Launch -> usize -> Effect (Option (Vec String, usize)) VpilotError HNil
   release : &Self -> Launch -> Effect () Never HNil
 
 -- name: what `start --backend` calls it.
@@ -57,6 +60,9 @@ pub class Backend
 --   file; the launch as it will be spawned.
 -- spawn: claude, started in its terminal.
 -- transcript: the complete lines of a transcript from a byte offset, and the next offset.
+-- hooks: the hook events (JSON lines) relayed through a file, from a byte
+--   offset, and the next offset; None when the backend's hooks reach the
+--   daemon's hook socket themselves.
 -- release: whatever prepare made that is the session's alone (the settings),
 --   however the session ended. A worktree is the operator's work and stays.
 
@@ -79,7 +85,7 @@ host state_dir git = Host {
 }
 
 -- The settings file's directory, private to the operator.
-written_settings : &Launch -> Result () String
+pub written_settings : &Launch -> Result () String
 written_settings l =
   dir = ((std::path::Path::new (&l.settings)).parent ()).map (\p -> p.to_path_buf ())
   | dir is Some d =
@@ -117,7 +123,7 @@ prepared h l =
   Ok out
 
 -- The lines of `path` from byte `offset`.
-read_from : &str -> usize -> Result (Vec String, usize) String
+pub read_from : &str -> usize -> Result (Vec String, usize) String
 read_from path offset =
   mut file = ((fs::File::open path).map_err (\e -> "opening {path}: {e}"))?
   len = ((file.metadata ()).map (\m -> m.len ())).unwrap_or 0
@@ -138,37 +144,56 @@ prepare (it Host) l =
 
 spawn (it Host) l = spawned l
 
-transcript (it Host) path offset = suspend $ move \-> lifted $ (read_from (&path) offset).map_err (\e -> Io e)
+transcript (it Host) _l path offset = suspend $ move \-> lifted $ (read_from (&path) offset).map_err (\e -> Io e)
 
-release (it Host) l =
+hooks (it Host) _l _offset = succeed None
+
+release (it Host) l = released_settings l
+
+-- The settings' directory (and whatever else the session kept there), removed.
+pub released_settings : Launch -> Effect () Never HNil
+released_settings l =
   settings = l.settings.clone ()
   suspend $ move \->
     | (std::path::Path::new (&settings)).parent () is Some d = (fs::remove_dir_all d).ok ()
     | _                                                      = None
     succeed (())
 
+-- How long a gentle program gets to finish after its interrupt (vagent stops
+-- the VM and copies the transcripts) before it is killed.
+pub const GENTLE_SECS : u64 = 90
+
 -- The live terminal: the PTY's two halves and the child.
 pub data HostTerm
   reader (Arc (tokio::sync::Mutex pty_process::OwnedReadPty))
   writer (Arc (tokio::sync::Mutex pty_process::OwnedWritePty))
   child  (Arc (tokio::sync::Mutex tokio::process::Child))
+  gentle bool
 
 -- claude in a new PTY, in the launch's directory, with the clean environment.
--- Inside `from_async`: registering the PTY needs the runtime's reactor.
 spawned : Launch -> Effect Term VpilotError HNil
 spawned l =
   argv = claude_argv $ &l
+  dir = l.dir.clone ()
+  in_pty argv dir l.rows l.cols false
+
+-- A program in a new PTY, in `dir`, with the clean environment. A gentle one
+-- (vagent, which tears its VM down however it ends) is interrupted at hang-up
+-- and given time to finish; any other is killed. Inside `from_async`:
+-- registering the PTY needs the runtime's reactor.
+pub in_pty : Vec String -> String -> u16 -> u16 -> bool -> Effect Term VpilotError HNil
+in_pty argv dir rows cols gentle =
   env  = clean_env $ std::env::vars ().collect ()
   rust
     id_effect::from_async(move || async move {
         let (pty, pts) = pty_process::open().map_err(|e| Spawn(format!("opening a pty: {e}")))?;
-        pty.resize(pty_process::Size::new(l.rows, l.cols)).map_err(|e| Spawn(format!("sizing the pty: {e}")))?;
+        pty.resize(pty_process::Size::new(rows, cols)).map_err(|e| Spawn(format!("sizing the pty: {e}")))?;
         let child = pty_process::Command::new(&argv[0])
             .args(&argv[1..])
             .env_clear()
             .envs(env)
-            .current_dir(&l.dir)
-            .kill_on_drop(true)
+            .current_dir(&dir)
+            .kill_on_drop(!gentle)
             .spawn(pts)
             .map_err(|e| Spawn(format!("starting {}: {e}", argv[0])))?;
         let (reader, writer) = pty.into_split();
@@ -176,6 +201,7 @@ spawned l =
             reader: Arc::new(tokio::sync::Mutex::new(reader)),
             writer: Arc::new(tokio::sync::Mutex::new(writer)),
             child: Arc::new(tokio::sync::Mutex::new(child)),
+            gentle,
         });
         Ok(Term(term))
     })
@@ -209,11 +235,21 @@ write (it HostTerm) bytes =
 
 hang_up (it HostTerm) =
   c = Arc::clone $ &it.child
+  gentle = it.gentle
   rust
     id_effect::from_async(move || async move {
         let mut child = c.lock().await;
         if let Ok(Some(status)) = child.try_wait() {
             return Ok(status.to_string());
+        }
+        if gentle {
+            if let Some(pid) = child.id().and_then(|p| i32::try_from(p).ok()) {
+                // SAFETY: kill(2) on our own child's pid, which wait() has not reaped.
+                unsafe { libc::kill(pid, libc::SIGINT) };
+                if let Ok(Ok(status)) = tokio::time::timeout(std::time::Duration::from_secs(GENTLE_SECS), child.wait()).await {
+                    return Ok(status.to_string());
+                }
+            }
         }
         let _ = child.start_kill();
         Ok(match child.wait().await {
@@ -254,6 +290,7 @@ pub data Scripted
   pub lines    (Arc (Mutex (Vec String)))
   pub launched (Arc (Mutex (VecDeque Launch)))
   pub refuse   bool
+  pub relay    (Option (Arc (Mutex (Vec String))))
 
 pub scripted : Scripted
 scripted = Scripted {
@@ -264,6 +301,7 @@ scripted = Scripted {
   lines = Arc::new $ Mutex::new $ Vec::new (),
   launched = Arc::new $ Mutex::new $ VecDeque::new (),
   refuse = false,
+  relay = None,
 }
 
 pub launched_of : &Scripted -> Vec Launch
@@ -283,10 +321,17 @@ spawn (it Scripted) _l =
   | it.refuse = fail $ Spawn $ "scripted refusal".to_string ()
   | _         = succeed $ Term $ Arc::new t
 
-transcript (it Scripted) _path offset =
+transcript (it Scripted) _l _path offset =
   lines = (it.lines.lock ().map (\v -> v.clone ())).unwrap_or_default ()
   | offset >= lines.len () = succeed (Vec::new (), offset)
   | _                      = succeed (((lines.get (std::ops::RangeFrom { start = offset })).unwrap_or (&[])).to_vec (), lines.len ())
+
+hooks (it Scripted) _l offset =
+  | it.relay.clone () is Some r =
+    lines = (r.lock ().map (\v -> v.clone ())).unwrap_or_default ()
+    | offset >= lines.len () = succeed (Some (Vec::new (), offset))
+    | _                      = succeed (Some (((lines.get (std::ops::RangeFrom { start = offset })).unwrap_or (&[])).to_vec (), lines.len ()))
+  | _ = succeed None
 
 release (it Scripted) _l = succeed (())
 
@@ -309,6 +354,7 @@ test "the host writes a private settings file with only the hooks"
     id = "v1-1".to_string (),
     dir = dir.to_string_lossy ().to_string (),
     branch = None,
+    vm = None,
     backend = "host".to_string (),
     claude = "claude".to_string (),
     args = Vec::new (),

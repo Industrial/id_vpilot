@@ -21,6 +21,7 @@ transcript. The other subcommands are clients of its Unix-socket API.
 | `src/api.vlt` | Pure: the API's request, response and event lines |
 | `src/fact.vlt` | Facts and the `FactSink` capability (none, JSONL, recorded) |
 | `src/backend.vlt` | The `Backend` and `Terminal` capabilities: host (PTY) and scripted |
+| `src/vm.vlt` | The VM backend: `vagent run --tty` in the PTY, hooks relayed through a file on the guest's share, the share read without following links |
 | `src/daemon.vlt` | Sessions as acquire/use/release; every request; tests against the scripted backend |
 | `src/server.vlt` | The API and hook sockets; the client's connection |
 | `src/cli.vlt`, `src/app.vlt` | Options and `USAGE`; the program and `main_code` |

@@ -15,12 +15,21 @@ pub const HOOK_EVENTS : [&str; 8] = ["SessionStart", "UserPromptSubmit", "PreToo
 -- socket and exits; it never holds a turn up for long.
 pub const HOOK_TIMEOUT_SECS : u64 = 10
 
+-- A session in a microVM (vagent's slot): where and from what.
+@derive Debug Clone PartialEq Eq
+pub data Guest
+  pub slot   u32
+  pub base   (Option String)
+  pub repo   (Option String)
+  pub export bool
+
 -- One session to start.
 @derive Debug Clone PartialEq Eq
 pub data Launch
   pub id           String
   pub dir          String
   pub branch       (Option String)
+  pub vm           (Option Guest)
   pub backend      String
   pub claude       String
   pub args         (Vec String)
@@ -56,6 +65,12 @@ settings_json command =
     Some name = names.next () else break
     hooks.insert (name.to_string ()) (entry.clone ())
   (serde_json::to_string_pretty (&serde_json::json!({"hooks": hooks}))).unwrap_or_default ()
+
+-- The settings on one line (for `--settings JSON`).
+pub settings_line : &str -> String
+settings_line command =
+  v = ((serde_json::from_str (&settings_json command)) : Result serde_json::Value serde_json::Error).unwrap_or_default ()
+  v.to_string ()
 
 -- The command line: the operator's, plus vpilot's settings.
 pub claude_argv : &Launch -> Vec String
@@ -100,6 +115,7 @@ sample = Launch {
   id = "v1-1".to_string (),
   dir = "/w".to_string (),
   branch = None,
+  vm = None,
   backend = "host".to_string (),
   claude = "claude".to_string (),
   args = ["--model".to_string (), "haiku".to_string ()].to_vec (),

@@ -468,6 +468,7 @@ version = "0.1.0"
 dependencies = [
  "id_effect",
  "id_effect_cli",
+ "libc",
  "pty-process",
  "serde_json",
  "tokio",
