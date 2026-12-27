@@ -25,8 +25,22 @@ self: {
       cfg.vagent
     ]
     ++ lib.optionals (cfg.facts != null) ["--facts" cfg.facts]
-    ++ ["--graph" (if cfg.graph == null then "off" else cfg.graph)]
-    ++ ["--graph-listen" (if cfg.graphListen == null then "off" else cfg.graphListen)]
+    ++ [
+      "--graph"
+      (
+        if cfg.graph == null
+        then "off"
+        else cfg.graph
+      )
+    ]
+    ++ [
+      "--graph-listen"
+      (
+        if cfg.graphListen == null
+        then "off"
+        else cfg.graphListen
+      )
+    ]
     ++ ["--graph-token" cfg.graphToken];
 in {
   options.services.id_vpilot = {
