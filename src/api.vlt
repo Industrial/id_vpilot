@@ -163,14 +163,17 @@ pub data Event
   | Failed String
   | Screen String
   | Ended String
-  | Partial String
+  | Partial String String bool
 
 -- StateIs: the state's name. Hooked: a hook event's name and its detail line.
 -- Reply: assistant text from the transcript. Failed: the API error that
 -- ended a turn (no reply follows). Screen: the terminal's text.
 -- Ended: the session is over, and why.
--- Partial: the assistant text the screen shows while a turn runs (not
--- kept in the history; the reply follows).
+-- Partial: the assistant message so far while it streams (not kept in the
+-- history; the reply follows): its text, its id ("" when read off the
+-- screen) and whether it is complete. From the MessageDisplay hook, the
+-- exact text, a batch of whole lines at a time; from the screen (a Claude
+-- Code without that hook) the text as drawn.
 
 pub event_json : &str -> u64 -> &Event -> Value
 event_json session at_ms e =
@@ -180,7 +183,7 @@ event_json session at_ms e =
   | e is Event::Failed message   = json!({"session": session, "at_ms": at_ms, "event": "error", "message": message})
   | e is Event::Screen text     = json!({"session": session, "at_ms": at_ms, "event": "screen", "text": text})
   | e is Event::Ended why       = json!({"session": session, "at_ms": at_ms, "event": "end", "reason": why})
-  | e is Event::Partial text    = json!({"session": session, "at_ms": at_ms, "event": "partial", "text": text})
+  | e is Event::Partial text id done = partial_json session at_ms text id (*done)
 
 -- Whether a watcher wants the event: screens only when asked for.
 pub wanted : bool -> &Event -> bool
@@ -282,3 +285,20 @@ test "an answer's choices, both ways"
     assert_eq! \-> request_of (&request_json (&r)) \-> Ok r
   assert_eq! \-> choice_of (&json!({"allow": false, "always": true})) \-> Choice::Deny
   assert_eq! \-> choice_of (&json!({"allow": true, "reason": "x"})) \-> Choice::Allow
+
+partial_json : &str -> u64 -> &str -> &str -> bool -> Value
+partial_json session at_ms text id done =
+  source = source_of id
+  json!({"session": session, "at_ms": at_ms, "event": "partial", "text": text, "message_id": id, "final": done, "source": source})
+
+source_of : &str -> &str
+source_of id =
+  | id.is_empty () = "screen"
+  | _              = "hook"
+
+test "a partial says where its text came from"
+  hooked = event_json "v1" 1 (&Event::Partial ("a\n".to_string ()) ("m1".to_string ()) false)
+  assert_eq! \-> hooked["source"] \-> "hook"
+  assert_eq! \-> hooked["final"] \-> false
+  drawn = event_json "v1" 1 (&Event::Partial ("a".to_string ()) (String::new ()) false)
+  assert_eq! \-> drawn["source"] \-> "screen"

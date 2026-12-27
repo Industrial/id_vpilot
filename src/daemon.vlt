@@ -83,6 +83,11 @@ pub data Live
   pub queued         u64
   pub unreadable     bool
   pub agents         (Vec Agent)
+  -- The message the MessageDisplay hook streams (its id, its batches by
+  -- index), and whether this session's Claude Code has that hook (then
+  -- partials are not read off the screen).
+  pub stream         (String, Vec (u64, String))
+  pub streamed       bool
 
 -- A subagent of the session: its id, how far its transcript is read, its
 -- tally, and the Task/Agent call it answers ("" until known).
@@ -155,7 +160,7 @@ with_parser c f = rust
 -- The event kept in the history; the watchers to tell.
 remembered : &mut Live -> u64 -> Event -> Vec (u64, Queue (u64, Event))
 remembered l at e =
-  | !matches!(e, Event::Partial(_)) = l.history.push ((at, e))
+  | !matches!(e, Event::Partial(_, _, _)) = l.history.push ((at, e))
   | _                               = ()
   | l.history.len () > HISTORY = ignore (l.history.remove 0)
   | _                          = ()
@@ -213,10 +218,23 @@ noticed_in l screen text now shown =
   | fresh = (changed, snap, Some last)
   | _     = (changed, snap, None)
 
+-- A MessageDisplay batch into the streamed message: a new message id starts
+-- a new one; batches are kept by index (a batch seen twice once), and the
+-- text is theirs in order.
+streamed_in : &mut Live -> String -> u64 -> String -> String
+streamed_in l id index delta =
+  l.streamed := true
+  | l.stream.0 != id = l.stream := (id, Vec::new ())
+  | _ = ()
+  | !(l.stream.1.iter ()).any (\p -> p.0 == index) = l.stream.1.push ((index, delta))
+  | _ = ()
+  l.stream.1.sort_by_key (\p -> p.0)
+  ((l.stream.1.iter ()).map (\p -> p.1.as_str ())).collect ()
+
 -- New partial text while a turn runs, at most every PARTIAL_MS.
 partial_in : &mut Live -> Option String -> u64 -> Option String
 partial_in l partial now =
-  | l.state == State::Running && partial.as_ref () is Some t && *t != l.partial && now >= l.partial_ms + PARTIAL_MS =
+  | !l.streamed && l.state == State::Running && partial.as_ref () is Some t && *t != l.partial && now >= l.partial_ms + PARTIAL_MS =
     l.partial := t.clone ()
     l.partial_ms := now
     Some $ t.clone ()
@@ -586,7 +604,7 @@ output_now d c bytes =
           ~publish(d2.clone(), c2.clone(), Event::Screen(snap_text));
       }
       if let Some(t) = fresh {
-          ~publish(d2, c2, Event::Partial(t));
+          ~publish(d2, c2, Event::Partial(t, String::new(), false));
       }
       ()
 
@@ -709,6 +727,8 @@ fresh_live = Live {
   queued = 0,
   unreadable = false,
   agents = Vec::new (),
+  stream = (String::new (), Vec::new ()),
+  streamed = false,
 }
 
 -- A spawned session, registered and running on its own fiber.
@@ -978,6 +998,7 @@ detail_of h =
   | h is Hook::Stop text                  = text.clone ()
   | h is Hook::StopFailure kind m          = "{kind}: {m}"
   | h is Hook::SessionEnd why             = why.clone ()
+  | h is Hook::MessageDisplay id n _ _    = "{id} {n}"
   | h is Hook::OtherHook _                = String::new ()
 
 -- Lazy: nothing happens until the effect runs.
@@ -986,6 +1007,19 @@ hooked d c ev = suspend $ move \-> hooked_now d c ev
 
 hooked_now : Daemon -> Cell -> HookEvent -> Effect () VpilotError HNil
 hooked_now d c ev =
+  | ev.hook is Hook::MessageDisplay id index done delta = streamed d c id index done delta
+  | _ = hooked_other d c ev
+
+-- A batch of the message streaming: the message so far, as a partial (not a
+-- hook event: one per batch would flood the history).
+streamed : Daemon -> Cell -> String -> u64 -> bool -> String -> Effect () VpilotError HNil
+streamed d c id index done delta =
+  key = id.clone ()
+  text = (with_live (&c) (move \l -> streamed_in l key index delta)).unwrap_or_default ()
+  (publish d c (Event::Partial text id done)).widen ()
+
+hooked_other : Daemon -> Cell -> HookEvent -> Effect () VpilotError HNil
+hooked_other d c ev =
   session = ev.session_id.clone ()
   path = ev.transcript_path.clone ()
   agent = ev.agent_id.clone ()
@@ -1394,3 +1428,14 @@ test "a subagent's transcript is read when its tool calls end; its facts name it
     assert! \-> !facts.iter ().any (\f -> matches!(&f.fact, Fact::ToolCall(_, id) if id == "toolu_in"))
     assert! \-> facts.iter ().any (\f -> f.agent.is_empty () && matches!(&f.fact, Fact::ToolUsed(id, _, _) if id == "toolu_ag"))
   | exit is other = panic! \-> "the subagent: {other | ?}"
+
+test "MessageDisplay batches make the message so far, in order, once each; a new message starts again"
+  mut l = fresh_live ()
+  assert_eq! \-> streamed_in (&mut l) ("m1".to_string ()) 0 ("one\n".to_string ()) \-> "one\n"
+  assert_eq! \-> streamed_in (&mut l) ("m1".to_string ()) 2 ("three".to_string ()) \-> "one\nthree"
+  assert_eq! \-> streamed_in (&mut l) ("m1".to_string ()) 1 ("two\n".to_string ()) \-> "one\ntwo\nthree"
+  assert_eq! \-> streamed_in (&mut l) ("m1".to_string ()) 1 ("two\n".to_string ()) \-> "one\ntwo\nthree"
+  assert_eq! \-> streamed_in (&mut l) ("m2".to_string ()) 0 ("next".to_string ()) \-> "next"
+  -- With the hook, partials are no longer read off the screen.
+  l.state := State::Running
+  assert_eq! \-> partial_in (&mut l) (Some ("drawn".to_string ())) 1000 \-> None
