@@ -14,7 +14,7 @@
 
 import crate::event::Hook
 import crate::fact::Fact
-import crate::screen::{Policy, Screen, dialog_keys, mcp_keys, permission_keys}
+import crate::screen::{ESC, Policy, Screen, dialog_keys, mcp_keys, permission_keys}
 
 @derive Debug Clone PartialEq Eq
 pub data State
@@ -33,6 +33,8 @@ pub data Input
   -- The screen shows a new API error under the input box: a turn that ended
   -- without a Stop (or a StopFailure) hook.
   | Failed String
+  -- The operator interrupts the turn (Esc).
+  | Interrupted
   | Exited String
 
 @derive Debug Clone PartialEq Eq
@@ -92,6 +94,12 @@ failed s message =
   | matches!(s, State::Running | State::AwaitingPermission(_, _)) = (State::Idle, [Action::Report (message.clone ()), Action::Record (Fact::TurnFailed message)].to_vec ())
   | _                                                            = (s, Vec::new ())
 
+-- A turn interrupted: Esc, and back to the input box.
+interrupted : State -> (State, Vec Action)
+interrupted s =
+  | matches!(s, State::Running | State::AwaitingPermission(_, _)) = (State::Idle, [Action::Keys (ESC.to_string ()), Action::Record Fact::TurnInterrupted, Action::ReadTranscript].to_vec ())
+  | _                                                            = (s, Vec::new ())
+
 -- A tool call starts a turn's work; it does not undo a pending permission prompt.
 running_from : State -> State
 running_from s =
@@ -113,6 +121,7 @@ step p s input =
   | input is Input::Hooked h    = hooked s h
   | input is Input::Answered a  = answered s a
   | input is Input::Failed m    = failed s m
+  | input is Input::Interrupted  = interrupted s
   | _                          = (State::Stopped (exit_reason input), [Action::ReadTranscript].to_vec ())
 
 exit_reason : Input -> String
@@ -130,7 +139,7 @@ awaiting s =
   | _                                  = false
 
 @cfg test
-import crate::screen::{DOWN, ENTER, ESC, default_policy}
+import crate::screen::{DOWN, ENTER, default_policy}
 
 @cfg test
 run : Vec Input -> (State, Vec Action)
@@ -229,3 +238,12 @@ test "the MCP dialog is answered like a prompt: allow Enter, deny Esc"
   (_, a3) = run allow
   assert_eq! \-> a3.last () \-> Some (&Action::Keys (ENTER.to_string ()))
   assert! \-> !awaiting (&State::Idle)
+
+test "an interrupt sends Esc and ends the turn; with no turn running it does nothing"
+  (s, acts) = step (default_policy ()) State::Running Input::Interrupted
+  assert_eq! \-> s \-> State::Idle
+  assert_eq! \-> acts[0] \-> Action::Keys (ESC.to_string ())
+  assert! \-> acts.contains (&Action::Record Fact::TurnInterrupted)
+  (s2, acts2) = step (default_policy ()) State::Idle Input::Interrupted
+  assert_eq! \-> s2 \-> State::Idle
+  assert! \-> acts2.is_empty ()

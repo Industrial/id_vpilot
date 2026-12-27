@@ -15,8 +15,30 @@
 --                      working_on Turn  (open while the turn runs)
 --                      waits_for PermissionRequest (open until answered; `answered`: allow)
 --   Turn               part_of Session, prompt, reply | error, outcome (ended, failed, interrupted)
---   ToolCall           part_of Turn (or Session), tool, tool_use_id
+--   ToolCall           part_of Turn (or Session), tool, tool_use_id,
+--                      input | input_ref, output | output_ref, status, exit (Bash)
+--                      read File, edited File, ran Command, fetched URL, spawned Subagent
 --   PermissionRequest  part_of Turn (or Session), session Session, tool, what, allowed
+--
+-- From the transcript (`src/transcript.vlt`):
+--
+--   Message            part_of Turn, role (user, assistant), text | text_ref, at
+--   Thinking           part_of Turn, duration_ms, text | text_ref, at
+--   ToolResult         result_of ToolCall, status, text | text_ref, at
+--   Subagent           part_of Turn, description, agent_type, text | text_ref (its prompt), agent_id
+--   Todo               part_of Session, items (JSON), done, total (the latest list)
+--   Usage              part_of Turn, model, input_tokens, output_tokens, cache_read_tokens,
+--                      cache_write_tokens, cost_micros (an estimate at list prices)
+--   File               path, part_of Repository (the longest repository path it is under)
+--   Command            text | text_ref
+--   URL                url
+--   Commit             sha, subject;  Session committed / pushed Commit
+--   PullRequest        url, number;   Session opened PullRequest
+--   Pending            part_of Session, text | text_ref, status (sent);
+--                      Session queued Pending (open until it is sent)
+--
+-- `at` is milliseconds since the epoch. Text over INLINE bytes is kept beside
+-- the graph by its SHA-256 (`*_ref`, hex), fetched with GET /blobs/HEX.
 --
 -- `via` and `answered` are statement properties: statements about the
 -- `runs_on` and `waits_for` statements.
@@ -25,13 +47,27 @@
 -- `branch:PATH#NAME`, `s:ID` (a session), `s:ID/turn`, `s:ID/turn/tool:T`,
 -- `s:ID/turn/perm` (or `s:ID/perm` outside a turn), and the open edges
 -- `s:ID/runs_on`, `s:ID/runs_in`, `s:ID/working_on`, `s:ID/waits_for`.
+-- `s:ID/tool:T` is a tool call (the hooks and the transcript both name it),
+-- `s:ID/last` the last turn the hooks started, `s:ID/tt` the turn the
+-- transcript is in (set by each prompt line), `s:ID/item` a statement's
+-- subject made and dropped in one plan. `file:P`, `cmd:C`, `url:U`,
+-- `commit:SHA`, `pr:URL` are this host's, across sessions.
 
 import std::collections::BTreeSet
+
+import serde_json::Value
+import sha2::{Digest, Sha256}
 
 import crate::fact::{Fact, Stamped}
 
 -- The kinds vpilot writes.
-pub const KINDS : [&str; 8] = ["Host", "Slot", "Repository", "Branch", "Session", "Turn", "ToolCall", "PermissionRequest"]
+pub const KINDS : [&str; 20] = [
+  "Host", "Slot", "Repository", "Branch", "Session", "Turn", "ToolCall", "PermissionRequest",
+  "Message", "Thinking", "ToolResult", "Subagent", "Todo", "Usage", "File", "Command", "URL", "Commit", "PullRequest", "Pending",
+]
+
+-- Text longer than this (bytes) is kept by hash beside the graph.
+pub const INLINE : usize = 1024
 
 -- A predicate: its name, the subject it takes (a kind, `edge:PRED` for a
 -- statement property, or "" for any), what it points at (`kind:K`, or a value
@@ -56,8 +92,8 @@ spec name domain range one = PredSpec {
 pub predicates : Vec PredSpec
 predicates = [
   spec "name" "" "str" true,
-  spec "number" "Slot" "int" true,
-  spec "path" "Repository" "str" true,
+  spec "number" "" "int" true,
+  spec "path" "" "str" true,
   spec "part_of" "" "" true,
   spec "id" "Session" "str" true,
   spec "dir" "Session" "str" true,
@@ -79,6 +115,42 @@ predicates = [
   spec "what" "PermissionRequest" "str" true,
   spec "allowed" "PermissionRequest" "bool" true,
   spec "session" "PermissionRequest" "kind:Session" true,
+  spec "role" "Message" "str" true,
+  spec "text" "" "str" true,
+  spec "text_ref" "" "str" true,
+  spec "at" "" "int" true,
+  spec "duration_ms" "" "int" true,
+  spec "input" "ToolCall" "str" true,
+  spec "input_ref" "ToolCall" "str" true,
+  spec "output" "ToolCall" "str" true,
+  spec "output_ref" "ToolCall" "str" true,
+  spec "status" "" "str" true,
+  spec "exit" "ToolCall" "int" true,
+  spec "result_of" "ToolResult" "kind:ToolCall" true,
+  spec "read" "ToolCall" "kind:File" true,
+  spec "edited" "ToolCall" "kind:File" true,
+  spec "ran" "ToolCall" "kind:Command" true,
+  spec "fetched" "ToolCall" "kind:URL" true,
+  spec "spawned" "ToolCall" "kind:Subagent" true,
+  spec "url" "" "str" true,
+  spec "description" "Subagent" "str" true,
+  spec "agent_type" "Subagent" "str" true,
+  spec "agent_id" "Subagent" "str" true,
+  spec "items" "Todo" "str" true,
+  spec "done" "Todo" "int" true,
+  spec "total" "Todo" "int" true,
+  spec "model" "Usage" "str" true,
+  spec "input_tokens" "Usage" "int" true,
+  spec "output_tokens" "Usage" "int" true,
+  spec "cache_read_tokens" "Usage" "int" true,
+  spec "cache_write_tokens" "Usage" "int" true,
+  spec "cost_micros" "Usage" "int" true,
+  spec "sha" "Commit" "str" true,
+  spec "subject" "Commit" "str" true,
+  spec "committed" "Session" "kind:Commit" false,
+  spec "pushed" "Session" "kind:Commit" false,
+  spec "opened" "Session" "kind:PullRequest" false,
+  spec "queued" "Session" "kind:Pending" false,
 ].to_vec ()
 
 -- What a statement points at: something with a key, or a value.
@@ -96,11 +168,15 @@ pub data Op
   | Say String String String Obj
   | End String
   | Forget String
+  | Alias String String
+  | Keep String String
 
 -- Make: a new entity (key, kind). Say: a statement (its key, "" for none;
 -- the subject's key; the predicate; the object). End: retract the statement
 -- with that key. Forget: drop the key and every key under it (`key/...`)
--- once the transaction is in.
+-- once the transaction is in. Alias: a second key (the first) for what
+-- the other key names, if it names anything. Keep: text kept beside the
+-- graph under its hash (hex, content), before the transaction.
 
 make : &str -> &str -> Op
 make key kind = Op::Make (key.to_string ()) (kind.to_string ())
@@ -132,6 +208,19 @@ plan_of known host s =
   | f is Fact::TurnEnded reply               = turn_over known (&me) "ended" "reply" reply
   | f is Fact::TurnFailed message            = turn_over known (&me) "failed" "error" message
   | f is Fact::SessionEnded reason           = ended known (&me) reason
+  | f is Fact::TurnInterrupted               = interrupted known (&me)
+  | f is Fact::Said role said                = message known (&me) role said s.at_ms
+  | f is Fact::Thought said ms               = thought known (&me) said (*ms) s.at_ms
+  | f is Fact::ToolUsed id tool input        = tool_used known (&me) id tool input
+  | f is Fact::ToolOutput id status out exit = tool_output known (&me) (id, status) out (*exit) s.at_ms
+  | f is Fact::Spawned id agent              = spawned known (&me) id agent
+  | f is Fact::Todos items done total        = todos known (&me) items (*done) (*total)
+  | f is Fact::Used model i o r w cost       = used known (&me) model ([*i, *o, *r, *w].to_vec ()) (*cost)
+  | f is Fact::Committed sha subject         = committed known (&me) sha subject
+  | f is Fact::Pushed sha                    = pushed known (&me) sha
+  | f is Fact::Opened url n                  = opened known (&me) url (*n)
+  | f is Fact::Queued n said                 = queued (&me) (*n) said
+  | f is Fact::Dequeued n                    = dequeued known (&me) (*n)
   | _                                        = Vec::new ()
 
 started : &BTreeSet String -> &str -> &str -> &str -> &str -> &str -> Vec Op
@@ -197,6 +286,7 @@ turn_started known me prompt =
   ops.push (say (&turn) "part_of" (to me))
   ops.push (say (&turn) "prompt" (text prompt))
   ops.push (named (&"{me}/working_on") me "working_on" (to (&turn)))
+  ops.push (Op::Alias "{me}/last" turn)
   ops
 
 interrupted : &BTreeSet String -> &str -> Vec Op
@@ -220,9 +310,9 @@ owner known me =
 
 tool_called : &BTreeSet String -> &str -> &str -> &str -> Vec Op
 tool_called known me tool id =
-  up = owner known me
-  key = "{up}/tool:{id}"
-  [make (&key) "ToolCall", say (&key) "part_of" (to (&up)), say (&key) "tool" (text tool), say (&key) "tool_use_id" (text id)].to_vec ()
+  key = "{me}/tool:{id}"
+  | known.contains (&key) = Vec::new ()
+  | _                     = made_call (&key) (&owner known me) tool id
 
 asked : &BTreeSet String -> &str -> &str -> &str -> Vec Op
 asked known me tool what =
@@ -280,21 +370,234 @@ ended known me reason =
   ops.push (Op::Forget (me.to_string ()))
   ops
 
--- The keys a plan leaves known: those made and named added, those forgotten
--- dropped (with everything under them). What `store` does with the graph's
--- ids, without them.
+made_call : &str -> &str -> &str -> &str -> Vec Op
+made_call key up tool id = [make key "ToolCall", say key "part_of" (to up), say key "tool" (text tool), say key "tool_use_id" (text id)].to_vec ()
+
+-- The hex SHA-256 of `content`.
+pub hash_of : &str -> String
+hash_of content = ((Sha256::digest (content.as_bytes ())).iter ().map (\b -> format!("{b:02x}"))).collect ()
+
+-- A text statement: inline when it is short, else kept by hash (`PRED_ref`).
+long : &str -> &str -> &str -> Vec Op
+long key pred content =
+  | content.len () <= INLINE = [say key pred (text content)].to_vec ()
+  | _ =
+    h = hash_of content
+    [Op::Keep (h.clone ()) (content.to_string ()), say key (&"{pred}_ref") (text (&h))].to_vec ()
+
+at_ms : u64 -> Obj
+at_ms ms = Obj::Number (ms as i64)
+
+-- What transcript lines belong to: the transcript's turn, else the hooks'.
+said_owner : &BTreeSet String -> &str -> String
+said_owner known me =
+  tt = "{me}/tt"
+  | known.contains (&tt) = tt
+  | _                    = owner known me
+
+-- A prompt line: the transcript is in the hooks' open turn now (or the last
+-- one, when the hooks saw it end before the line was read).
+retargeted : &BTreeSet String -> &str -> Vec Op
+retargeted known me =
+  turn = "{me}/turn"
+  last = "{me}/last"
+  | known.contains (&turn) = [Op::Alias "{me}/tt" turn].to_vec ()
+  | known.contains (&last) = [Op::Alias "{me}/tt" last].to_vec ()
+  | _                      = Vec::new ()
+
+message : &BTreeSet String -> &str -> &str -> &str -> u64 -> Vec Op
+message known me role said ms =
+  mut ops = Vec::new ()
+  | role == "user" = ops.extend (retargeted known me)
+  | _              = ()
+  up = said_owner (&after known (&ops)) me
+  key = "{me}/item"
+  ops.push (make (&key) "Message")
+  ops.push (say (&key) "part_of" (to (&up)))
+  ops.push (say (&key) "role" (text role))
+  ops.extend (long (&key) "text" said)
+  ops.push (say (&key) "at" (at_ms ms))
+  ops.push (Op::Forget key)
+  ops
+
+thought : &BTreeSet String -> &str -> &str -> u64 -> u64 -> Vec Op
+thought known me said took ms =
+  key = "{me}/item"
+  mut ops = [make (&key) "Thinking", say (&key) "part_of" (to (&said_owner known me)), say (&key) "duration_ms" (Obj::Number (took as i64)), say (&key) "at" (at_ms ms)].to_vec ()
+  | !said.is_empty () = ops.extend (long (&key) "text" said)
+  | _                 = ()
+  ops.push (Op::Forget key)
+  ops
+
+-- Something this host's sessions share (a file, a command, a URL, a commit,
+-- a pull request): made once, with its value and what it is part of.
+thing : &BTreeSet String -> &str -> &str -> &str -> &str -> Option String -> Vec Op
+thing known kind key pred value up =
+  | known.contains key = Vec::new ()
+  | _ =
+    mut ops = [make key kind].to_vec ()
+    ops.extend (long key pred value)
+    | up is Some u = ops.push (say key "part_of" (to (&u)))
+    | _            = ()
+    ops
+
+-- The repository a path is under: the longest repository path that is a prefix.
+repo_of : &BTreeSet String -> &str -> Option String
+repo_of known path = ((known.iter ().filter (\k -> (k.strip_prefix "repo:").is_some_and (\r -> path.starts_with (&"{r}/")))).max_by_key (\k -> k.len ())).cloned ()
+
+str_in : &Value -> &str -> String
+str_in v key = (((v.get key).and_then (\x -> x.as_str ())).unwrap_or "").to_string ()
+
+-- What a tool call touched, by its input.
+touched : &BTreeSet String -> &str -> &str -> &str -> &Value -> Vec Op
+touched known me call tool input =
+  file = [str_in input "file_path", str_in input "notebook_path"].concat ()
+  command = str_in input "command"
+  url = str_in input "url"
+  fk = "file:{file}"
+  | tool == "Read" && !file.is_empty () =
+    [thing known "File" (&fk) "path" (&file) (repo_of known (&file)), [say call "read" (to (&fk))].to_vec ()].concat ()
+  | matches!(tool, "Edit" | "Write" | "MultiEdit" | "NotebookEdit") && !file.is_empty () =
+    [thing known "File" (&fk) "path" (&file) (repo_of known (&file)), [say call "edited" (to (&fk))].to_vec ()].concat ()
+  | tool == "Bash" && !command.is_empty () =
+    ck = "cmd:{command}"
+    [thing known "Command" (&ck) "text" (&command) None, [say call "ran" (to (&ck))].to_vec ()].concat ()
+  | tool == "WebFetch" && !url.is_empty () =
+    uk = "url:{url}"
+    [thing known "URL" (&uk) "url" (&url) None, [say call "fetched" (to (&uk))].to_vec ()].concat ()
+  | tool == "Task" || tool == "Agent" = subagent known me call input
+  | _ = Vec::new ()
+
+subagent : &BTreeSet String -> &str -> &str -> &Value -> Vec Op
+subagent known me call input =
+  id = (call.rsplit "tool:").next ().unwrap_or ""
+  key = "{me}/agent:{id}"
+  mut ops = [make (&key) "Subagent", say (&key) "part_of" (to (&said_owner known me)), say (&key) "description" (text (&str_in input "description")), say (&key) "agent_type" (text (&str_in input "subagent_type"))].to_vec ()
+  ops.extend (long (&key) "text" (&str_in input "prompt"))
+  ops.push (say call "spawned" (to (&key)))
+  ops
+
+tool_used : &BTreeSet String -> &str -> &str -> &str -> &str -> Vec Op
+tool_used known me id tool input =
+  key = "{me}/tool:{id}"
+  mut ops = Vec::new ()
+  | !known.contains (&key) = ops.extend (made_call (&key) (&said_owner known me) tool id)
+  | _                      = ()
+  ops.extend (long (&key) "input" input)
+  parsed = (((serde_json::from_str input) : Result Value serde_json::Error).ok ()).unwrap_or Value::Null
+  ops.extend (touched known me (&key) tool (&parsed))
+  ops
+
+tool_output : &BTreeSet String -> &str -> (&String, &String) -> &str -> Option i64 -> u64 -> Vec Op
+tool_output known me which out exit ms =
+  (id, status) = which
+  key = "{me}/tool:{id}"
+  item = "{me}/item"
+  | !known.contains (&key) = Vec::new ()
+  | _ =
+    mut ops = [make (&item) "ToolResult", say (&item) "result_of" (to (&key)), say (&item) "status" (text status), say (&item) "at" (at_ms ms)].to_vec ()
+    ops.extend (long (&item) "text" out)
+    ops.push (Op::Forget item)
+    ops.push (say (&key) "status" (text status))
+    ops.extend (long (&key) "output" out)
+    | exit is Some n = ops.push (say (&key) "exit" (Obj::Number n))
+    | _              = ()
+    ops
+
+spawned : &BTreeSet String -> &str -> &str -> &str -> Vec Op
+spawned known me id agent =
+  key = "{me}/agent:{id}"
+  | known.contains (&key) = [say (&key) "agent_id" (text agent)].to_vec ()
+  | _                     = Vec::new ()
+
+-- A one-valued statement that changes: the open one ended, the new one said.
+replaced : &BTreeSet String -> &str -> &str -> &str -> Obj -> Vec Op
+replaced known st subject pred o = [closed known st, [named st subject pred o].to_vec ()].concat ()
+
+todos : &BTreeSet String -> &str -> &str -> u64 -> u64 -> Vec Op
+todos known me items done total =
+  key = "{me}/todo"
+  mut ops = Vec::new ()
+  | !known.contains (&key) = ops.extend ([make (&key) "Todo", say (&key) "part_of" (to me)].to_vec ())
+  | _                      = ()
+  ops.extend (replaced known (&"{key}/items") (&key) "items" (text items))
+  ops.extend (replaced known (&"{key}/done") (&key) "done" (Obj::Number (done as i64)))
+  ops.extend (replaced known (&"{key}/total") (&key) "total" (Obj::Number (total as i64)))
+  ops
+
+used : &BTreeSet String -> &str -> &str -> Vec u64 -> Option u64 -> Vec Op
+used known me model tokens cost =
+  key = "{me}/item"
+  n = \i -> Obj::Number ((((tokens.get i).copied ()).unwrap_or 0) as i64)
+  mut ops = [
+    make (&key) "Usage",
+    say (&key) "part_of" (to (&said_owner known me)),
+    say (&key) "model" (text model),
+    say (&key) "input_tokens" (n 0),
+    say (&key) "output_tokens" (n 1),
+    say (&key) "cache_read_tokens" (n 2),
+    say (&key) "cache_write_tokens" (n 3),
+  ].to_vec ()
+  | cost is Some c = ops.push (say (&key) "cost_micros" (Obj::Number (c as i64)))
+  | _              = ()
+  ops.push (Op::Forget key)
+  ops
+
+committed : &BTreeSet String -> &str -> &str -> &str -> Vec Op
+committed known me sha subject =
+  key = "commit:{sha}"
+  mut ops = thing known "Commit" (&key) "sha" sha None
+  | !known.contains (&key) = ops.push (say (&key) "subject" (text subject))
+  | _                      = ()
+  ops.push (say me "committed" (to (&key)))
+  ops
+
+pushed : &BTreeSet String -> &str -> &str -> Vec Op
+pushed known me sha =
+  key = "commit:{sha}"
+  [thing known "Commit" (&key) "sha" sha None, [say me "pushed" (to (&key))].to_vec ()].concat ()
+
+opened : &BTreeSet String -> &str -> &str -> u64 -> Vec Op
+opened known me url n =
+  key = "pr:{url}"
+  mut ops = thing known "PullRequest" (&key) "url" url None
+  | !known.contains (&key) = ops.push (say (&key) "number" (Obj::Number (n as i64)))
+  | _                      = ()
+  ops.push (say me "opened" (to (&key)))
+  ops
+
+queued : &str -> u64 -> &str -> Vec Op
+queued me n said =
+  key = "{me}/queued:{n}"
+  mut ops = [make (&key) "Pending", say (&key) "part_of" (to me)].to_vec ()
+  ops.extend (long (&key) "text" said)
+  ops.push (named (&"{key}/edge") me "queued" (to (&key)))
+  ops
+
+dequeued : &BTreeSet String -> &str -> u64 -> Vec Op
+dequeued known me n =
+  key = "{me}/queued:{n}"
+  | known.contains (&key) = [[say (&key) "status" (text "sent")].to_vec (), closed known (&"{key}/edge"), [Op::Forget key].to_vec ()].concat ()
+  | _                     = Vec::new ()
+
+-- The keys a plan leaves known, step by step: those made, named and aliased
+-- added, those forgotten dropped (with everything under them). What `store`
+-- does with the graph's ids, without them.
 pub after : &BTreeSet String -> &[Op] -> BTreeSet String
 after known ops =
   mut keys = known.clone ()
   mut it = ops.iter ()
   loop
     Some op = it.next () else break
-    | op is Op::Make k _ = keys.insert (k.clone ())
-    | op is Op::Say st _ _ _ && !st.is_empty () = keys.insert (st.clone ())
-    | _ = false
-  mut gone = ops.iter ()
-  loop
-    Some op = gone.next () else break
+    | op is Op::Make k _ =
+      keys.insert (k.clone ())
+      ()
+    | op is Op::Say st _ _ _ && !st.is_empty () =
+      keys.insert (st.clone ())
+      ()
+    | op is Op::Alias k old && keys.contains old =
+      keys.insert (k.clone ())
+      ()
     | op is Op::Forget k =
       prefix = "{k}/"
       keys.retain (\x -> x != k && !x.starts_with (&prefix))
@@ -357,7 +660,7 @@ test "a turn, a tool call and a permission prompt: the open edges close when the
   ].to_vec ()
   (plans, known) = replay facts
   assert! \-> plans[1].contains (&named "s:v1/working_on" "s:v1" "working_on" (to "s:v1/turn"))
-  assert! \-> plans[2].contains (&say "s:v1/turn/tool:t1" "part_of" (to "s:v1/turn"))
+  assert! \-> plans[2].contains (&say "s:v1/tool:t1" "part_of" (to "s:v1/turn"))
   assert! \-> plans[3].contains (&named "s:v1/waits_for" "s:v1" "waits_for" (to "s:v1/turn/perm"))
   assert! \-> plans[3].contains (&say "s:v1/turn/perm" "session" (to "s:v1"))
   assert_eq! \-> plans[4] \-> [say "s:v1/turn/perm" "allowed" (Obj::Flag true), say "s:v1/waits_for" "answered" (Obj::Flag true), Op::End ("s:v1/waits_for".to_string ()), Op::Forget ("s:v1/waits_for".to_string ()), Op::Forget ("s:v1/turn/perm".to_string ())].to_vec ()
@@ -395,3 +698,57 @@ test "every predicate's subject and object kinds are declared kinds"
     | _ = ()
     | !p.domain.is_empty () && !p.domain.starts_with "edge:" = assert! \-> KINDS.contains (&p.domain.as_str ())
     | _ = ()
+
+test "a transcript's turn: its messages, its tool calls with input and output, the file read, the command run, its tokens"
+  big = "x".repeat 2000
+  facts = [
+    at 1 (Fact::SessionStarted ("/home/user/work".to_string ()) ("host".to_string ()) (Some ("/home/user/work".to_string ())) None None),
+    at 2 (Fact::TurnStarted ("count".to_string ())),
+    at 3 (Fact::Said ("user".to_string ()) ("count".to_string ())),
+    at 4 (Fact::ToolCall ("Read".to_string ()) ("r1".to_string ())),
+    at 5 (Fact::ToolUsed ("r1".to_string ()) ("Read".to_string ()) (serde_json::json!({"file_path": "/home/user/work/notes.txt"}).to_string ())),
+    at 6 (Fact::ToolOutput ("r1".to_string ()) ("ok".to_string ()) (big.clone ()) None),
+    at 7 (Fact::ToolUsed ("b1".to_string ()) ("Bash".to_string ()) (serde_json::json!({"command": "wc -l notes.txt"}).to_string ())),
+    at 8 (Fact::ToolOutput ("b1".to_string ()) ("ok".to_string ()) ("3 notes.txt".to_string ()) (Some 0)),
+    at 9 (Fact::TurnEnded ("3".to_string ())),
+    at 10 (Fact::Said ("assistant".to_string ()) ("3".to_string ())),
+    at 11 (Fact::Used ("claude-haiku-5-5".to_string ()) 4 198 63056 19500 (Some 4630)),
+  ].to_vec ()
+  (plans, known) = replay facts
+  assert! \-> plans[2].contains (&Op::Alias ("s:v1/tt".to_string ()) ("s:v1/turn".to_string ()))
+  assert! \-> plans[2].contains (&say "s:v1/item" "part_of" (to "s:v1/tt"))
+  assert! \-> plans[2].contains (&say "s:v1/item" "at" (Obj::Number 3))
+  -- The hook made the call; the transcript adds to it.
+  assert! \-> !plans[4].contains (&make "s:v1/tool:r1" "ToolCall")
+  assert! \-> plans[4].contains (&make "file:/home/user/work/notes.txt" "File")
+  assert! \-> plans[4].contains (&say "file:/home/user/work/notes.txt" "part_of" (to "repo:/home/user/work"))
+  assert! \-> plans[4].contains (&say "s:v1/tool:r1" "read" (to "file:/home/user/work/notes.txt"))
+  h = hash_of $ &big
+  assert! \-> plans[5].contains (&Op::Keep (h.clone ()) (big.clone ()))
+  assert! \-> plans[5].contains (&say "s:v1/tool:r1" "output_ref" (text (&h)))
+  assert! \-> plans[5].contains (&say "s:v1/item" "text_ref" (text (&h)))
+  assert! \-> plans[6].contains (&make "s:v1/tool:b1" "ToolCall")
+  assert! \-> plans[6].contains (&say "s:v1/tool:b1" "ran" (to "cmd:wc -l notes.txt"))
+  assert! \-> plans[7].contains (&say "s:v1/tool:b1" "exit" (Obj::Number 0))
+  -- After the Stop hook the reply still lands in its turn.
+  assert! \-> plans[9].contains (&say "s:v1/item" "part_of" (to "s:v1/tt"))
+  assert! \-> plans[10].contains (&say "s:v1/item" "cost_micros" (Obj::Number 4630))
+  assert! \-> known.contains "file:/home/user/work/notes.txt"
+  assert! \-> !known.contains "s:v1/item"
+
+test "a todo list replaces the last one; a queued prompt is pending until it is sent"
+  facts = [
+    at 1 (Fact::SessionStarted ("/w".to_string ()) ("host".to_string ()) None None None),
+    at 2 (Fact::Todos ("[]".to_string ()) 0 2),
+    at 3 (Fact::Todos ("[]".to_string ()) 1 2),
+    at 4 (Fact::Queued 1 ("next".to_string ())),
+    at 5 (Fact::Dequeued 1),
+  ].to_vec ()
+  (plans, known) = replay facts
+  assert! \-> plans[1].contains (&make "s:v1/todo" "Todo")
+  assert! \-> !plans[2].contains (&make "s:v1/todo" "Todo")
+  assert! \-> plans[2].contains (&Op::End ("s:v1/todo/done".to_string ()))
+  assert! \-> plans[2].contains (&named "s:v1/todo/done" "s:v1/todo" "done" (Obj::Number 1))
+  assert! \-> plans[3].contains (&named "s:v1/queued:1/edge" "s:v1" "queued" (to "s:v1/queued:1"))
+  assert! \-> plans[4].contains (&Op::End ("s:v1/queued:1/edge".to_string ()))
+  assert! \-> !known.contains "s:v1/queued:1"

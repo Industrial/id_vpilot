@@ -27,7 +27,8 @@ import crate::event::{Hook, HookEvent, name_of, parse_entry, replies_of}
 import crate::fact::{Fact, Facts, Stamped}
 import crate::fsm::{Action, Input, State, awaiting, starting, state_name, step}
 import crate::launch::{COLS, Launch, ROWS, hook_command, session_id}
-import crate::screen::{Policy, Screen, api_errors, prompt_keys, recognise, replies}
+import crate::screen::{Policy, Screen, api_errors, partial_of, prompt_keys, recognise, replies}
+import crate::transcript::{Tally, facts_of}
 
 -- Wall-clock milliseconds, for facts and events.
 pub class Clock
@@ -56,6 +57,9 @@ pub const HISTORY : usize = 1000
 -- Least milliseconds between two screen snapshots in a session's stream.
 pub const SNAPSHOT_MS : u64 = 250
 
+-- Least milliseconds between two partial-text events while a turn runs.
+pub const PARTIAL_MS : u64 = 100
+
 -- How long `stop` waits for claude to exit after `/exit` before hanging up.
 pub const STOP_GRACE_SECS : u64 = 10
 
@@ -72,6 +76,11 @@ pub data Live
   pub claude_session String
   pub last_text      String
   pub snapshot_ms    u64
+  pub tally          Tally
+  pub partial        String
+  pub partial_ms     u64
+  pub queue          (Vec (u64, String))
+  pub queued         u64
 
 -- One session.
 @derive Clone
@@ -135,7 +144,8 @@ with_parser c f = rust
 -- The event kept in the history; the watchers to tell.
 remembered : &mut Live -> u64 -> Event -> Vec (u64, Queue (u64, Event))
 remembered l at e =
-  l.history.push ((at, e))
+  | !matches!(e, Event::Partial(_)) = l.history.push ((at, e))
+  | _                               = ()
   | l.history.len () > HISTORY = ignore (l.history.remove 0)
   | _                          = ()
   l.watchers.clone ()
@@ -192,6 +202,15 @@ noticed_in l screen text now shown =
   | fresh = (changed, snap, Some last)
   | _     = (changed, snap, None)
 
+-- New partial text while a turn runs, at most every PARTIAL_MS.
+partial_in : &mut Live -> Option String -> u64 -> Option String
+partial_in l partial now =
+  | l.state == State::Running && partial.as_ref () is Some t && *t != l.partial && now >= l.partial_ms + PARTIAL_MS =
+    l.partial := t.clone ()
+    l.partial_ms := now
+    Some $ t.clone ()
+  | _ = None
+
 joined : &mut Live -> u64 -> Queue (u64, Event) -> (Vec (u64, Event), bool)
 joined l w q =
   l.watchers.push ((w, q))
@@ -239,12 +258,25 @@ removed d id =
 -- A fact about a session, now.
 record : Daemon -> String -> Fact -> Effect () Never HNil
 record d session fact =
+  now = d.clock.0.now_ms ()
+  record_at d session now fact
+
+-- A fact about a session, at `at_ms`.
+record_at : Daemon -> String -> u64 -> Fact -> Effect () Never HNil
+record_at d session at_ms fact =
   stamped = Stamped {
     session,
-    at_ms = d.clock.0.now_ms (),
+    at_ms,
     fact,
   }
   d.facts.0.publish stamped
+
+-- The transcript's new lines through the session's tally: what they say.
+tallied : &mut Live -> &[String] -> Vec (u64, Fact)
+tallied l lines =
+  (t, said) = facts_of (l.tally.clone ()) lines
+  l.tally := t
+  said
 
 -- An event to the session's history and to every watcher. The end of the
 -- session ends every watcher's stream.
@@ -274,8 +306,32 @@ apply_now d c input =
   | stepped is Some (old, next, acts) =
     d2 = d.clone ()
     c2 = c.clone ()
-    announce = announced (d.clone ()) (c.clone ()) old next
-    (announce.widen ()).flat_map (move \_ -> acted d2 c2 acts)
+    announce = announced (d.clone ()) (c.clone ()) (old.clone ()) (next.clone ())
+    d3 = d.clone ()
+    c3 = c.clone ()
+    ((announce.widen ()).flat_map (move \_ -> acted d2 c2 acts)).flat_map (move \_ -> drained d3 c3 old next)
+
+-- The input box is back: the first prompt queued while the turn ran is sent,
+-- on a fiber of its own.
+drained : Daemon -> Cell -> State -> State -> Effect () VpilotError HNil
+drained d c old next =
+  | next == State::Idle && old != State::Idle && (with_live (&c) (\l -> popped l)).flatten () is Some (n, text) =
+    sent = ((record d (c.launch.id.clone ()) (Fact::Dequeued n)).widen ()).flat_map (move \_ -> typed (c.term.clone ()) (prompt_keys (&text)))
+    effect!
+      let _fiber = ~sent.fork_daemon();
+      ()
+  | _ = succeed (())
+
+popped : &mut Live -> Option (u64, String)
+popped l =
+  | l.queue.is_empty () = None
+  | _                   = Some $ l.queue.remove 0
+
+enqueued : &mut Live -> String -> u64
+enqueued l text =
+  l.queued := l.queued + 1
+  l.queue.push ((l.queued, text))
+  l.queued
 
 acted : Daemon -> Cell -> Vec Action -> Effect () VpilotError HNil
 acted d c acts =
@@ -338,7 +394,18 @@ told_now d c got =
   with_live (&c) (move \l -> moved_to l next)
   entries = (lines.iter ().filter_map (\l -> (parse_entry l).ok ())).collect () : Vec crate::event::Entry
   events = ((replies_of (&entries)).into_iter ().map (\t -> publish (d.clone ()) (c.clone ()) (Event::Reply t))).collect () : Vec (Effect () Never HNil)
-  ((all events Concurrency::Sequential).map (\done -> done.len ())).widen ()
+  replies = events.len ()
+  said = (with_live (&c) (\l -> tallied l (&lines))).unwrap_or_default ()
+  now = d.clock.0.now_ms ()
+  id = c.launch.id.clone ()
+  facts = (said.into_iter ().map (\p -> record_at (d.clone ()) (id.clone ()) (stamp_of p.0 now) p.1)).collect () : Vec (Effect () Never HNil)
+  (((all events Concurrency::Sequential).flat_map (move \_ -> all facts Concurrency::Sequential)).map (move \_ -> replies)).widen ()
+
+-- A line's own time, else now.
+stamp_of : u64 -> u64 -> u64
+stamp_of at now =
+  | at > 0 = at
+  | _      = now
 
 -- The turn's reply, read from the transcript: again every 100 ms, for up to
 -- 3 s, until one is there. No reply in that time (a turn of tool calls only,
@@ -375,7 +442,9 @@ output_now d c bytes =
     screen = recognise $ &text
     snap_text = text.clone ()
     shown = api_errors $ &text
+    partial = partial_of $ &text
     noticed = (with_live (&c) (move \l -> noticed_in l screen text now shown)).unwrap_or ((false, false, None))
+    fresh = (with_live (&c) (move \l -> partial_in l partial now)).flatten ()
     d2 = d.clone ()
     c2 = c.clone ()
     effect!
@@ -389,7 +458,10 @@ output_now d c bytes =
           ~apply(d.clone(), c.clone(), Input::Failed(m));
       }
       if noticed.1 {
-          ~publish(d2, c2, Event::Screen(snap_text));
+          ~publish(d2.clone(), c2.clone(), Event::Screen(snap_text));
+      }
+      if let Some(t) = fresh {
+          ~publish(d2, c2, Event::Partial(t));
       }
       ()
 
@@ -505,6 +577,11 @@ fresh_live = Live {
   claude_session = String::new (),
   last_text = String::new (),
   snapshot_ms = 0,
+  tally = Tally::default (),
+  partial = String::new (),
+  partial_ms = 0,
+  queue = Vec::new (),
+  queued = 0,
 }
 
 -- A spawned session, registered and running on its own fiber.
@@ -568,14 +645,27 @@ typed t keys =
 state_of : &Cell -> State
 state_of c = (with_live c (\l -> l.state.clone ())).unwrap_or (State::Stopped (String::new ()))
 
--- send: a prompt, typed. Claude Code queues one sent while a turn runs.
+-- send: a prompt, typed; one sent while a turn runs (or waits for a
+-- permission) is queued, and typed when the input box is back.
 pub send : Daemon -> String -> String -> Effect Value VpilotError HNil
 send d id text =
   | cell_of (&d) (&id) is Err e = fail e
   | cell_of (&d) (&id) is Ok c  =
     s = state_of $ &c
-    | !matches!(s, State::Idle | State::Running) = fail $ Usage "{id} is {state_name (&s)}: a prompt needs the input box"
-    | _                                          = (typed (c.term.clone ()) $ prompt_keys $ &text).map (move \_ -> ok_with (json!({"id": id})))
+    | matches!(s, State::Running | State::AwaitingPermission(_, _)) =
+      kept = text.clone ()
+      n = (with_live (&c) (move \l -> enqueued l kept)).unwrap_or 0
+      ((record d (id.clone ()) (Fact::Queued n text)).map (move \_ -> ok_with (json!({"id": id, "queued": n})))).widen ()
+    | s != State::Idle = fail $ Usage "{id} is {state_name (&s)}: a prompt needs the input box"
+    | _                = (typed (c.term.clone ()) $ prompt_keys $ &text).map (move \_ -> ok_with (json!({"id": id})))
+
+-- interrupt: Esc, the running turn ended.
+pub interrupt : Daemon -> String -> Effect Value VpilotError HNil
+interrupt d id =
+  | cell_of (&d) (&id) is Err e = fail e
+  | cell_of (&d) (&id) is Ok c  =
+    | !matches!(state_of (&c), State::Running | State::AwaitingPermission(_, _)) = fail $ Usage "{id} has no turn running"
+    | _ = (apply d c Input::Interrupted).map (move \_ -> ok_with (json!({"id": id})))
 
 -- answer: allow or deny the pending permission prompt, or the MCP dialog.
 pub answer : Daemon -> String -> bool -> Effect Value VpilotError HNil
@@ -844,7 +934,9 @@ test "a whole session against a scripted terminal: dialogs, a turn, a permission
     assert_eq! \-> listed["sessions"][0]["claude_session"] \-> "73383f5f-1079-45e7-a406-f3f4bd566f24"
     assert_eq! \-> after["sessions"].as_array ().map (\a -> a.len ()) \-> Some 0
     kinds = ((recorded_of (&rec)).iter ().map (\f -> (kind_of (&f.fact)).to_string ())).collect () : Vec String
-    assert_eq! \-> kinds \-> (["session_started", "turn_started", "turn_ended", "permission_requested", "permission_answered", "session_ended"].map (\k -> k.to_string ())).to_vec ()
+    assert! \-> kinds.contains (&"said".to_string ()) && kinds.contains (&"usage".to_string ())
+    hooks = ((kinds.iter ().filter (\k -> *k != "said" && *k != "usage")).cloned ()).collect () : Vec String
+    assert_eq! \-> hooks \-> (["session_started", "turn_started", "turn_ended", "permission_requested", "permission_answered", "session_ended"].map (\k -> k.to_string ())).to_vec ()
     launched = crate::backend::launched_of $ &sc
     assert_eq! \-> launched[0].settings \-> "/run/v/sessions/v5-1/settings.json"
     assert_eq! \-> launched[0].hook_command \-> "'/bin/vpilot' hook --socket '/run/v/hook.sock' --session 'v5-1'"
@@ -1012,3 +1104,51 @@ test "a turn an API error ended (no Stop hook) is back to idle, with one error e
     kinds = ((recorded_of (&rec)).iter ().map (\f -> (kind_of (&f.fact)).to_string ())).collect () : Vec String
     assert! \-> kinds.contains (&"turn_failed".to_string ())
   | exit is other = panic! \-> "the failed turn: {other | ?}"
+
+-- A prompt sent mid-turn waits for the input box; an interrupt ends a turn.
+@cfg test
+queue_scenario : Scripted -> Daemon -> Effect (Vec String, Value) VpilotError HNil
+queue_scenario sc d =
+  out = sc.term.output.clone ()
+  start_req = Start {
+    dir = "/w".to_string (),
+    branch = None,
+    vm = None,
+    backend = "scripted".to_string (),
+    args = Vec::new (),
+  }
+  effect!
+    let tick = || sleep::<VpilotError, HNil>(Duration::from_millis(20));
+    let started = ~start(d.clone(), start_req);
+    let id = started["id"].as_str().unwrap_or_default().to_string();
+    let mut seen: Vec<String> = Vec::new();
+    ~out.offer::<VpilotError, HNil>(frame("idle"));
+    ~tick();
+    ~send(d.clone(), id.clone(), "first".to_string());
+    ~ingest(d.clone(), hook_line(&id, "ok-UserPromptSubmit"));
+    let queued = ~send(d.clone(), id.clone(), "second".to_string());
+    seen.push(state_now(&d, &id));
+    ~interrupt(d.clone(), id.clone());
+    seen.push(state_now(&d, &id));
+    ~sleep::<VpilotError, HNil>(Duration::from_millis(400));
+    ~out.offer::<VpilotError, HNil>(None);
+    ~tick();
+    (seen, queued)
+
+test "a prompt sent while a turn runs is queued and sent when the turn ends; an interrupt is Esc"
+  sc = scripted ()
+  rec = Recorded::default ()
+  d = world (sc.clone ()) (rec.clone ())
+  exit = id_effect::testing::run_test (queue_scenario (sc.clone ()) d)
+  | exit is id_effect::Exit::Success (seen, queued) =
+    assert_eq! \-> seen \-> ["running".to_string (), "idle".to_string ()].to_vec ()
+    assert_eq! \-> queued["queued"] \-> 1
+    typed = typed_of $ &sc.term
+    at_esc = (typed.iter ().position (\k -> *k == ESC)).expect "esc"
+    at_second = (typed.iter ().position (\k -> k == "second")).expect "the queued prompt"
+    assert! \-> at_esc < at_second
+    kinds = ((recorded_of (&rec)).iter ().map (\f -> (kind_of (&f.fact)).to_string ())).collect () : Vec String
+    assert! \-> kinds.contains (&"queued".to_string ())
+    assert! \-> kinds.contains (&"turn_interrupted".to_string ())
+    assert! \-> kinds.contains (&"dequeued".to_string ())
+  | exit is other = panic! \-> "the queued prompt: {other | ?}"

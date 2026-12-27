@@ -20,6 +20,7 @@ transcript. The other subcommands are clients of its Unix-socket API.
 | `src/launch.vlt` | Pure: the claude command line, the clean environment, vpilot's hooks-only settings |
 | `src/api.vlt` | Pure: the API's request, response and event lines |
 | `src/fact.vlt` | Facts and the `FactSink` capability (none, JSONL, fan-out, recorded) |
+| `src/transcript.vlt` | Pure: each transcript line as facts (messages, thinking, tool calls and results, todos, usage, commits and pull requests), through a per-session tally |
 | `src/graph.vlt` | Pure: the graph's schema, and each fact as a plan of statements over keys |
 | `src/store.vlt` | Feature `graph`: the id_effect_graph file store, the `GraphFacts` sink, the Graph RPC service for Atlas (bearer token) |
 | `src/store_off.vlt` | The same API without the graph: the crates.io build |

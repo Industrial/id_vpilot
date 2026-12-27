@@ -90,12 +90,59 @@ vagent_argv vagent l g =
   argv.push (guest_command l)
   argv.push ("--info".to_string ())
   argv.push (info_path l)
-  | g.export =
-    argv.push ("--export".to_string ())
+  | !l.dir.is_empty () =
     argv.push ("--host-repo".to_string ())
     argv.push (l.dir.clone ())
   | _ = ()
+  | g.export = argv.push ("--export".to_string ())
+  | _        = ()
   argv
+
+-- A clone URL the guest can use for a remote URL: https stays, an ssh one
+-- (`git@host:o/r.git`, `ssh://git@host/o/r`) becomes its https form;
+-- anything else (a path, file://) is none.
+pub https_of : &str -> Option String
+https_of url =
+  u = url.trim ()
+  | u.starts_with "https://" = Some $ u.to_string ()
+  | (u.strip_prefix "ssh://") is Some rest =
+    (host, path) = (rest.split_once '/')?
+    bare = ((host.rsplit '@').next ())?
+    name = ((bare.split ':').next ()).unwrap_or bare
+    Some "https://{name}/{path}"
+  | (u.split_once ':') is Some (left, path) && left.contains '@' && !path.starts_with '/' =
+    bare = ((left.rsplit '@').next ())?
+    Some "https://{bare}/{path}"
+  | _ = None
+
+-- The git directory holding a checkout's config: `.git`, or for a worktree
+-- the common directory its `.git` file leads to.
+config_of : &std::path::Path -> Option std::path::PathBuf
+config_of dir =
+  dot = dir.join ".git"
+  | dot.is_dir () = Some $ dot.join "config"
+  | _ =
+    text = ((fs::read_to_string (&dot)).ok ())?
+    line = (text.trim ().strip_prefix "gitdir:")?
+    gitdir = dir.join (line.trim ())
+    common = ((fs::read_to_string (gitdir.join "commondir")).ok ()).map (\c -> gitdir.join (c.trim ()))
+    Some $ (common.unwrap_or gitdir).join "config"
+
+-- The `origin` remote's URL in a checkout's git config.
+pub origin_of : &str -> Option String
+origin_of dir =
+  config = (config_of (std::path::Path::new dir))?
+  text = ((fs::read_to_string config).ok ())?
+  mut inside = false
+  mut found = None
+  mut lines = text.lines ()
+  loop
+    Some raw = lines.next () else break
+    line = raw.trim ()
+    | line.starts_with '[' = inside := line == "[remote \"origin\"]"
+    | inside && found.is_none () && (line.strip_prefix "url") is Some rest && (rest.trim_start ().strip_prefix '=') is Some v = found := Some (v.trim ().to_string ())
+    | _ = ()
+  found
 
 -- A repository URL vagent's guest can clone: http(s), one plain word.
 valid_repo : &str -> Result () String
@@ -118,10 +165,22 @@ prepared_vm l =
   | _                         = ()
   | g.export && l.dir.is_empty () =
     return Err $ "an exported vm session needs the host repository (dir)".to_string ()
-  | g.export && !(std::path::Path::new (&l.dir)).is_dir () =
+  | !l.dir.is_empty () && !(std::path::Path::new (&l.dir)).is_dir () =
     return Err "{l.dir} is not a directory"
   | _ = ()
   mut out = l.clone ()
+  -- The guest clones the host repository's origin (in its https form) unless told otherwise.
+  | g.repo.is_none () && !l.dir.is_empty () =
+    | (origin_of (&l.dir)).and_then (\u -> https_of (&u)) is Some r =
+      (valid_repo $ &r)?
+      out.vm := Some $ Guest {
+        slot = g.slot,
+        base = g.base.clone (),
+        repo = Some r,
+        export = g.export,
+      }
+    | _ = ()
+  | _ = ()
   out.hook_command := relay_command ()
   (written_settings $ &out)?
   Ok out
@@ -414,3 +473,32 @@ test "the share's directory comes from vagent's --info, once it is there"
   (fs::write (&i) (serde_json::json!({"work": "relative"}).to_string ())).expect "write"
   assert! \-> (work_of (&i)).is_err ()
   (fs::remove_dir_all $ &d).ok ()
+
+test "a host repository goes to vagent as --host-repo, and its origin, in https form, as --repo"
+  d = scratch "origin"
+  (fs::create_dir_all (d.join ".git")).expect "git dir"
+  (fs::write (d.join ".git/config") "[core]\n\tbare = false\n[remote \"origin\"]\n\turl = git@github.com:Industrial/id_vgateway.git\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n").expect "config"
+  dir = d.to_string_lossy ().to_string ()
+  mut l = sample $ (d.join "s").to_string_lossy ().to_string ()
+  l.dir := dir.clone ()
+  l.vm := Some $ Guest {
+    slot = 1,
+    base = None,
+    repo = None,
+    export = true,
+  }
+  out = (prepared_vm l).expect "prepared"
+  g = (out.vm.clone ()).expect "vm"
+  assert_eq! \-> g.repo \-> Some ("https://github.com/Industrial/id_vgateway.git".to_string ())
+  argv = vagent_argv "vagent" (&out) (&g)
+  assert! \-> (argv.windows 2).any (\w -> w[0] == "--host-repo" && w[1] == dir)
+  assert! \-> (argv.windows 2).any (\w -> w[0] == "--repo" && w[1] == "https://github.com/Industrial/id_vgateway.git")
+  assert! \-> argv.contains (&"--export".to_string ())
+  (fs::remove_dir_all $ &d).ok ()
+
+test "remote URLs in https form"
+  assert_eq! \-> https_of "https://github.com/o/r" \-> Some ("https://github.com/o/r".to_string ())
+  assert_eq! \-> https_of "git@github.com:o/r.git" \-> Some ("https://github.com/o/r.git".to_string ())
+  assert_eq! \-> https_of "ssh://git@github.com:22/o/r" \-> Some ("https://github.com/o/r".to_string ())
+  assert_eq! \-> https_of "/srv/git/r" \-> None
+  assert_eq! \-> https_of "file:///srv/r" \-> None

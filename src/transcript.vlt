@@ -1,0 +1,382 @@
+-- The whole transcript as facts: each line of a Claude Code transcript
+-- (`~/.claude/projects/<dir>/<session>.jsonl`), read in order, says what it
+-- says as `Fact`s stamped with the line's own time. Pure: the daemon keeps a
+-- `Tally` per session and hands it each new line.
+--
+--   a prompt (a user line with text)   Said "user"
+--   assistant text                     Said "assistant"
+--   a thinking block                   Thought (text, often empty; ms since the line before)
+--   a tool_use block                   ToolUsed (and Todos for TodoWrite)
+--   a tool_result block                ToolOutput (and Spawned for Task/Agent, and
+--                                      Committed / Pushed / Opened read off a Bash
+--                                      call's output: `git commit`, `git push`,
+--                                      `gh pr create`)
+--   the end of a turn (turn_duration),
+--   or the next prompt                 Used: the turn's tokens, each model call once
+--
+-- Any other line (attachments, snapshots, api-request lines, a subagent's
+-- sidechain) says nothing. Fixture: `src/fixtures/transcripts/read-bash.jsonl`,
+-- a real Claude Code 2.1.330 session (haiku, one Read and one Bash call),
+-- paths anonymised.
+
+import std::collections::{BTreeMap, HashMap}
+
+import serde_json::Value
+
+import crate::fact::Fact
+
+-- What the lines so far leave to the next: the turn's model calls (message id
+-- to input, output, cache read, cache write 5m, cache write 1h tokens; a call
+-- spans several lines, each with its usage, so the last one counts) and its
+-- model, every tool call's tool and Bash command, the last line's time.
+@derive Debug Clone Default PartialEq
+pub data Tally
+  pub model   String
+  pub used    (BTreeMap String (u64, u64, u64, u64, u64))
+  pub tools   (HashMap String (String, String))
+  pub last_ms u64
+
+str_at : &Value -> &str -> String
+str_at v key = (((v.get key).and_then (\x -> x.as_str ())).unwrap_or "").to_string ()
+
+num_at : &Value -> &str -> u64
+num_at v key = ((v.get key).and_then (\x -> x.as_u64 ())).unwrap_or 0
+
+flag_at : &Value -> &str -> bool
+flag_at v key = ((v.get key).and_then (\x -> x.as_bool ())).unwrap_or false
+
+numbers : &str -> char -> Option (Vec i64)
+numbers text sep = ((text.split sep).map (\p -> (p.parse ()).ok ())).collect ()
+
+-- An RFC 3339 UTC time (`2026-12-27T13:46:55.396Z`) in milliseconds since the epoch.
+pub at_of : &str -> Option u64
+at_of text =
+  (date, clock) = (text.split_once 'T')?
+  | !clock.ends_with 'Z' =
+    return None
+  (hms, frac) = ((clock.trim_end_matches 'Z').split_once '.').unwrap_or ((clock.trim_end_matches 'Z', ""))
+  ymd = (numbers date '-')?
+  t = (numbers hms ':')?
+  | ymd.len () != 3 || t.len () != 3 =
+    return None
+  three = (((frac.chars ()).chain ("000".chars ())).take 3).collect () : String
+  ms = ((three.parse ()).ok ())? : i64
+  (y, mo, d) = (ymd[0], ymd[1], ymd[2])
+  -- Days from the civil date (Howard Hinnant's algorithm).
+  y2 = y - ((mo <= 2) as i64)
+  era = y2.div_euclid 400
+  yoe = y2 - era * 400
+  mp = (mo + 9) % 12
+  doy = (153 * mp + 2) / 5 + d - 1
+  doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+  days = era * 146097 + doe - 719468
+  total = ((days * 24 + t[0]) * 60 + t[1]) * 60 + t[2]
+  (u64::try_from (total * 1000 + ms)).ok ()
+
+-- List prices in dollars per million tokens: input, output, cache read (a
+-- 5-minute cache write is 1.25 times input, a 1-hour one 2 times). The first
+-- prefix that matches the model wins.
+const PRICES : [(&str, (f64, f64, f64)); 12] = [
+  ("claude-fable-5-2", (8.0, 40.0, 0.2)),
+  ("claude-mythos-5-2", (8.0, 40.0, 0.2)),
+  ("claude-fable-5", (10.0, 50.0, 1.0)),
+  ("claude-mythos-5", (10.0, 50.0, 1.0)),
+  ("claude-opus-5-5", (4.0, 20.0, 0.2)),
+  ("claude-opus-", (5.0, 25.0, 0.5)),
+  ("claude-sonnet-5-5", (2.0, 10.0, 0.1)),
+  ("claude-sonnet-5", (2.0, 10.0, 0.2)),
+  ("claude-sonnet-4", (3.0, 15.0, 0.3)),
+  ("claude-haiku-5-5", (0.1, 0.5, 0.01)),
+  ("claude-haiku-4-5", (1.0, 5.0, 0.1)),
+  ("claude-3", (3.0, 15.0, 0.3)),
+]
+
+-- A model's list price; None for a model not listed.
+pub price_of : &str -> Option (f64, f64, f64)
+price_of model = ((PRICES.iter ()).find (\p -> model.starts_with (p.0))).map (\p -> p.1)
+
+-- Tokens priced, in millionths of a dollar.
+pub cost_of : &str -> (u64, u64, u64, u64, u64) -> Option u64
+cost_of model tokens =
+  (i, o, r) = (price_of model)?
+  (input, output, read, w5, w1) = tokens
+  micros = (input as f64) * i + (output as f64) * o + (read as f64) * r + (w5 as f64) * i * 1.25 + (w1 as f64) * i * 2.0
+  Some ((micros.round ()) as u64)
+
+hex : &str -> bool
+hex s = s.chars ().all (\c -> c.is_ascii_hexdigit ())
+
+commit_of : &str -> Option (String, String)
+commit_of line =
+  inner = (line.trim ().strip_prefix '[')?
+  (head, subject) = (inner.split_once "] ")?
+  words = (head.split_whitespace ()).collect () : Vec &str
+  sha = (words.last ())?
+  | words.len () >= 2 && sha.len () >= 7 && sha.len () <= 40 && hex sha = Some ((sha.to_string (), subject.to_string ()))
+  | _                                                                    = None
+
+-- The commits a `git commit` printed: `[branch abc1234] subject`.
+pub commits_in : &str -> Vec (String, String)
+commits_in text = ((text.lines ()).filter_map (\l -> commit_of l)).collect ()
+
+push_of : &str -> Option String
+push_of line =
+  words = (line.split_whitespace ()).collect () : Vec &str
+  range = ((words.first ()).map (\w -> w.trim_start_matches '+')).unwrap_or ""
+  to = (((range.rsplit "..").next ()).unwrap_or "").trim_start_matches '.'
+  | words.len () >= 3 && words[2] == "->" && range.contains ".." && to.len () >= 7 && hex to = Some $ to.to_string ()
+  | _                                                                                        = None
+
+-- The shas a `git push` moved a ref to: `   abc1234..def5678  main -> main`.
+pub pushes_in : &str -> Vec String
+pushes_in text = ((text.lines ()).filter_map (\l -> push_of l)).collect ()
+
+pull_of : &str -> Option (String, u64)
+pull_of word =
+  rest = (word.strip_prefix "https://")?
+  parts = (rest.split '/').collect () : Vec &str
+  n = ((parts.get 4).and_then (\p -> (p.parse ()).ok ())) : Option u64
+  | parts.len () == 5 && parts[3] == "pull" && n.is_some () = Some (("https://{rest}", n.unwrap_or 0))
+  | _                                                       = None
+
+-- The pull requests `gh pr create` printed: `https://github.com/O/R/pull/N`.
+pub pulls_in : &str -> Vec (String, u64)
+pulls_in text = ((text.split_whitespace ()).filter_map (\w -> pull_of w)).collect ()
+
+-- A tool_result's text: a string, or its text parts joined.
+result_text : &Value -> String
+result_text content =
+  | content.as_str () is Some s       = s.to_string ()
+  | content.as_array () is Some parts = (((parts.iter ()).filter_map (\p -> (p.get "text").and_then (\x -> x.as_str ()))).collect () : Vec &str).join "\n"
+  | _                                 = String::new ()
+
+-- The turn's tokens as one Used fact, and the turn's calls forgotten; nothing
+-- when no call was counted.
+flushed : &mut Tally -> u64 -> Vec (u64, Fact)
+flushed t at =
+  | t.used.is_empty () = Vec::new ()
+  | _ =
+    ins = ((t.used.values ()).map (\u -> u.0)).sum () : u64
+    outs = ((t.used.values ()).map (\u -> u.1)).sum () : u64
+    reads = ((t.used.values ()).map (\u -> u.2)).sum () : u64
+    w5 = ((t.used.values ()).map (\u -> u.3)).sum () : u64
+    w1 = ((t.used.values ()).map (\u -> u.4)).sum () : u64
+    t.used.clear ()
+    cost = cost_of (&t.model) ((ins, outs, reads, w5, w1))
+    [(at, Fact::Used (t.model.clone ()) ins outs reads (w5 + w1) cost)].to_vec ()
+
+usage_of : &Value -> (u64, u64, u64, u64, u64)
+usage_of u =
+  split = u.get "cache_creation"
+  w5 = (split.and_then (\c -> c.get "ephemeral_5m_input_tokens")).and_then (\x -> x.as_u64 ())
+  w1 = (split.and_then (\c -> c.get "ephemeral_1h_input_tokens")).and_then (\x -> x.as_u64 ())
+  base = (num_at u "input_tokens", num_at u "output_tokens", num_at u "cache_read_input_tokens")
+  | w5.is_some () || w1.is_some () = (base.0, base.1, base.2, w5.unwrap_or 0, w1.unwrap_or 0)
+  | _                              = (base.0, base.1, base.2, num_at u "cache_creation_input_tokens", 0)
+
+todos_of : &Value -> Fact
+todos_of input =
+  todos = ((input.get "todos").cloned ()).unwrap_or (Value::Array (Vec::new ()))
+  items = ((todos.as_array ()).cloned ()).unwrap_or_default ()
+  done = ((items.iter ()).filter (\x -> str_at x "status" == "completed")).count ()
+  Fact::Todos (todos.to_string ()) (done as u64) (items.len () as u64)
+
+tool_use : &mut Tally -> &Value -> u64 -> Vec (u64, Fact)
+tool_use t part at =
+  input = ((part.get "input").cloned ()).unwrap_or Value::Null
+  id = str_at part "id"
+  tool = str_at part "name"
+  t.tools.insert (id.clone ()) ((tool.clone (), str_at (&input) "command"))
+  mut out = [(at, Fact::ToolUsed id (tool.clone ()) (input.to_string ()))].to_vec ()
+  | tool == "TodoWrite" = out.push ((at, todos_of (&input)))
+  | _                   = ()
+  out
+
+-- What one assistant content block says.
+assistant_part : &mut Tally -> &Value -> u64 -> u64 -> Vec (u64, Fact)
+assistant_part t part at since =
+  kind = str_at part "type"
+  text = str_at part "text"
+  | kind == "text" && !text.is_empty () = [(at, Fact::Said ("assistant".to_string ()) text)].to_vec ()
+  | kind == "thinking"                  = [(at, Fact::Thought (str_at part "thinking") since)].to_vec ()
+  | kind == "tool_use"                  = tool_use t part at
+  | _                                   = Vec::new ()
+
+status_of : bool -> bool -> String
+status_of interrupted error =
+  | interrupted = "interrupted".to_string ()
+  | error       = "error".to_string ()
+  | _           = "ok".to_string ()
+
+-- A Bash call's exit code: 0, or what its error says (`Exit code N`).
+exit_of : &str -> bool -> &str -> Option i64
+exit_of tool error text =
+  | tool != "Bash" = None
+  | !error         = Some 0
+  | _              = ((text.strip_prefix "Exit code ").and_then (\r -> r.split_whitespace ().next ())).and_then (\n -> (n.parse ()).ok ())
+
+-- What a Bash call's output shows: commits, pushes, pull requests.
+shown_by : &str -> &str -> u64 -> Vec (u64, Fact)
+shown_by command text at =
+  mut out = Vec::new ()
+  | command.contains "git commit" = out.extend ((commits_in text).into_iter ().map (\c -> (at, Fact::Committed (c.0) (c.1))))
+  | _                             = ()
+  | command.contains "git push" = out.extend ((pushes_in text).into_iter ().map (\s -> (at, Fact::Pushed s)))
+  | _                           = ()
+  | command.contains "gh pr create" = out.extend ((pulls_in text).into_iter ().map (\p -> (at, Fact::Opened (p.0) (p.1))))
+  | _                               = ()
+  out
+
+-- What one tool_result block says, with the line's toolUseResult.
+result_part : &Tally -> &Value -> &Value -> u64 -> Vec (u64, Fact)
+result_part t part extra at =
+  id = str_at part "tool_use_id"
+  text = result_text ((part.get "content").unwrap_or (&Value::Null))
+  error = flag_at part "is_error"
+  (tool, command) = ((t.tools.get (&id)).cloned ()).unwrap_or_default ()
+  mut out = [(at, Fact::ToolOutput (id.clone ()) (status_of (flag_at extra "interrupted") error) (text.clone ()) (exit_of (&tool) error (&text)))].to_vec ()
+  agent = str_at extra "agentId"
+  | (tool == "Task" || tool == "Agent") && !agent.is_empty () = out.push ((at, Fact::Spawned id agent))
+  | _                                                         = ()
+  stderr = str_at extra "stderr"
+  | tool == "Bash" && !error = out.extend (shown_by (&command) (&"{text}\n{stderr}") at)
+  | _                        = ()
+  out
+
+parts_of : &Value -> Vec Value
+parts_of content =
+  | content.as_str () is Some s   = [serde_json::json!({"type": "text", "text": s})].to_vec ()
+  | content.as_array () is Some a = a.clone ()
+  | _                             = Vec::new ()
+
+user_line : Tally -> &Value -> &Value -> u64 -> (Tally, Vec (u64, Fact))
+user_line tally v content at =
+  mut t = tally
+  extra = ((v.get "toolUseResult").cloned ()).unwrap_or Value::Null
+  parts = parts_of content
+  prompt = (((parts.iter ()).filter (\p -> str_at p "type" == "text")).map (\p -> str_at p "text")).collect () : Vec String
+  results = ((parts.iter ()).filter (\p -> str_at p "type" == "tool_result")).collect () : Vec (&Value)
+  mut out = Vec::new ()
+  | results.is_empty () && !prompt.is_empty () =
+    out.extend (flushed (&mut t) at)
+    out.push ((at, Fact::Said ("user".to_string ()) (prompt.join "\n")))
+  | _ = ()
+  mut it = results.iter ()
+  loop
+    Some r = it.next () else break
+    out.extend (result_part (&t) r (&extra) at)
+  (t, out)
+
+assistant_line : Tally -> &Value -> &Value -> u64 -> u64 -> (Tally, Vec (u64, Fact))
+assistant_line tally v content at since =
+  mut t = tally
+  m = ((v.get "message").cloned ()).unwrap_or Value::Null
+  id = str_at (&m) "id"
+  | !id.is_empty () && (m.get "usage") is Some u =
+    t.used.insert id (usage_of u)
+    ()
+  | _ = ()
+  model = str_at (&m) "model"
+  | !model.is_empty () = t.model := model
+  | _                  = ()
+  parts = ((content.as_array ()).cloned ()).unwrap_or_default ()
+  mut out = Vec::new ()
+  mut it = parts.iter ()
+  loop
+    Some p = it.next () else break
+    out.extend (assistant_part (&mut t) p at since)
+  (t, out)
+
+stepped : Tally -> &Value -> (Tally, Vec (u64, Fact))
+stepped tally v =
+  mut t = tally
+  kind = str_at v "type"
+  at = (((v.get "timestamp").and_then (\x -> x.as_str ())).and_then (\s -> at_of s)).unwrap_or 0
+  since = (at.saturating_sub t.last_ms) * ((at > 0 && t.last_ms > 0) as u64)
+  t.last_ms := at.max t.last_ms
+  meta = flag_at v "isMeta" || flag_at v "isSidechain"
+  content = (((v.get "message").and_then (\m -> m.get "content")).cloned ()).unwrap_or Value::Null
+  | kind == "user" && !meta      = user_line t v (&content) at
+  | kind == "assistant" && !meta = assistant_line t v (&content) at since
+  | kind == "system" && str_at v "subtype" == "turn_duration" =
+    out = flushed (&mut t) at
+    (t, out)
+  | _ = (t, Vec::new ())
+
+-- One transcript line: the tally it leaves and what it says. A line that is
+-- not JSON says nothing.
+pub step : Tally -> &str -> (Tally, Vec (u64, Fact))
+step tally line =
+  parsed = (((serde_json::from_str line) : Result Value serde_json::Error).ok ())
+  | parsed is Some v = stepped tally (&v)
+  | _                = (tally, Vec::new ())
+
+-- Every line in turn, from `tally`.
+pub facts_of : Tally -> &[String] -> (Tally, Vec (u64, Fact))
+facts_of tally lines =
+  mut t = tally
+  mut out = Vec::new ()
+  mut it = lines.iter ()
+  loop
+    Some l = it.next () else break
+    (next, said) = step t l
+    t := next
+    out.extend said
+  (t, out)
+
+@cfg test
+fixture_lines : &str -> Vec String
+fixture_lines path = ((((std::fs::read_to_string "{env!("CARGO_MANIFEST_DIR")}/src/fixtures/{path}").expect "fixture").lines ()).map (\l -> l.to_string ())).collect ()
+
+@cfg test
+facts_in : Vec String -> Vec Fact
+facts_in lines =
+  (_, said) = facts_of (Tally::default ()) (&lines)
+  (said.iter ().map (\p -> p.1.clone ())).collect ()
+
+test "a real session: the prompt, a Read and a Bash call with their output, the reply, the turn's tokens"
+  (_, said) = facts_of (Tally::default ()) (&fixture_lines "transcripts/read-bash.jsonl")
+  facts = (said.iter ().map (\p -> p.1.clone ())).collect () : Vec Fact
+  assert_eq! \-> facts[0] \-> Fact::Said ("user".to_string ()) ("Use the Read tool to read notes.txt, then use the Bash tool to run: wc -l notes.txt. Then reply with just the number.".to_string ())
+  assert_eq! \-> facts[1] \-> Fact::ToolUsed ("toolu_019VTjjFmE19TxcBuY2D8K4h".to_string ()) ("Read".to_string ()) (serde_json::json!({"file_path": "/home/user/work/notes.txt"}).to_string ())
+  assert_eq! \-> facts[2] \-> Fact::ToolOutput ("toolu_019VTjjFmE19TxcBuY2D8K4h".to_string ()) ("ok".to_string ()) ("1\talpha\n2\tbeta\n3\tgamma\n4\t".to_string ()) None
+  assert! \-> matches!(&facts[3], Fact::ToolUsed(_, t, i) if t == "Bash" && i.contains("wc -l notes.txt"))
+  assert_eq! \-> facts[4] \-> Fact::ToolOutput ("toolu_01TYJNGyTWPPY8Hqnas5pKC2".to_string ()) ("ok".to_string ()) ("3 notes.txt".to_string ()) (Some 0)
+  assert_eq! \-> facts[5] \-> Fact::Said ("assistant".to_string ()) ("3".to_string ())
+  -- Two model calls; the first one's usage is on two lines and counted once.
+  assert_eq! \-> facts[6] \-> Fact::Used ("claude-haiku-5-5".to_string ()) 4 198 63056 19500 (Some 4630)
+  assert_eq! \-> facts.len () \-> 7
+  assert_eq! \-> said[0].0 \-> 1798379215396
+
+test "times are the line's own"
+  assert_eq! \-> at_of "1970-01-01T00:00:01.5Z" \-> Some 1500
+  assert_eq! \-> at_of "2026-12-27T13:46:55.396Z" \-> Some 1798379215396
+  assert_eq! \-> at_of "yesterday" \-> None
+
+test "git and gh output: commits, pushes and pull requests"
+  assert_eq! \-> commits_in "[main 1a2b3c4] fix: a thing\n 1 file changed" \-> [("1a2b3c4".to_string (), "fix: a thing".to_string ())].to_vec ()
+  assert_eq! \-> commits_in "[main (root-commit) 1a2b3c4] first" \-> [("1a2b3c4".to_string (), "first".to_string ())].to_vec ()
+  assert! \-> (commits_in "[x] not a commit").is_empty ()
+  assert_eq! \-> pushes_in "To github.com:o/r.git\n   1a2b3c4..5d6e7f8  main -> main" \-> ["5d6e7f8".to_string ()].to_vec ()
+  assert! \-> (pushes_in " * [new branch]      b -> b").is_empty ()
+  assert_eq! \-> pulls_in "https://github.com/o/r/pull/12\n" \-> [("https://github.com/o/r/pull/12".to_string (), 12)].to_vec ()
+
+test "a TodoWrite call, a subagent, a failed Bash call and a commit"
+  lines = [
+    serde_json::json!({"type": "assistant", "timestamp": "2026-01-01T00:00:00Z", "message": {"id": "m1", "model": "claude-opus-5-5", "usage": {"input_tokens": 10, "output_tokens": 20}, "content": [
+      {"type": "tool_use", "id": "a", "name": "TodoWrite", "input": {"todos": [{"content": "x", "status": "completed"}, {"content": "y", "status": "pending"}]}},
+      {"type": "tool_use", "id": "b", "name": "Task", "input": {"description": "look", "prompt": "look around"}},
+      {"type": "tool_use", "id": "c", "name": "Bash", "input": {"command": "false"}},
+      {"type": "tool_use", "id": "d", "name": "Bash", "input": {"command": "git commit -m x"}}]}}).to_string (),
+    serde_json::json!({"type": "user", "timestamp": "2026-01-01T00:00:01Z", "toolUseResult": {"agentId": "ag1"}, "message": {"content": [{"type": "tool_result", "tool_use_id": "b", "content": [{"type": "text", "text": "found it"}]}]}}).to_string (),
+    serde_json::json!({"type": "user", "timestamp": "2026-01-01T00:00:02Z", "message": {"content": [{"type": "tool_result", "tool_use_id": "c", "content": "Exit code 1", "is_error": true}]}}).to_string (),
+    serde_json::json!({"type": "user", "timestamp": "2026-01-01T00:00:03Z", "message": {"content": [{"type": "tool_result", "tool_use_id": "d", "content": "[main abc1234] x"}]}}).to_string (),
+    serde_json::json!({"type": "system", "subtype": "turn_duration", "timestamp": "2026-01-01T00:00:04Z"}).to_string (),
+  ].to_vec ()
+  facts = facts_in lines
+  assert! \-> facts.iter ().any (\f -> matches!(f, Fact::Todos(_, 1, 2)))
+  assert! \-> facts.contains (&Fact::ToolOutput ("b".to_string ()) ("ok".to_string ()) ("found it".to_string ()) None)
+  assert! \-> facts.contains (&Fact::Spawned ("b".to_string ()) ("ag1".to_string ()))
+  assert! \-> facts.contains (&Fact::ToolOutput ("c".to_string ()) ("error".to_string ()) ("Exit code 1".to_string ()) (Some 1))
+  assert! \-> facts.contains (&Fact::Committed ("abc1234".to_string ()) ("x".to_string ()))
+  assert! \-> facts.contains (&Fact::Used ("claude-opus-5-5".to_string ()) 10 20 0 0 (Some 440))

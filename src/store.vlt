@@ -13,6 +13,11 @@
 -- The token is new at every start: 32 random bytes, hex, in the token file
 -- (0600, in the runtime directory, which is 0700). Any other caller gets 401.
 --
+-- Long text (tool output, long messages, thinking) is kept beside the graph,
+-- content-addressed: `blobs/HEX` next to the graph's directory (0600 files,
+-- 0700 directory), HEX the SHA-256 the `*_ref` statements carry. The same
+-- bearer fetches one with `GET /blobs/HEX` (200 with the text, 404).
+--
 -- What each fact says is `src/graph.vlt`'s plan; this module turns a plan
 -- into a transaction and keeps the ids of what it made under the plan's keys.
 -- A transaction that fails is said on stderr and dropped: the session goes on.
@@ -58,6 +63,7 @@ host_name =
 pub data GraphFacts
   pub graph Graph
   pub host  String
+  pub blobs String
   pub keys  (Arc (tokio::sync::Mutex (HashMap String Ref)))
 
 instance FactSink GraphFacts
@@ -101,16 +107,22 @@ schema_draft have = rust
   }
   d
 
--- A plan as a transaction valid from `at_ms`, and the placeholders it makes
--- under each key. A step naming a key nobody made is left out.
-pub draft_of : &HashMap String Ref -> &[Op] -> u64 -> (id_effect_graph::TxDraft, Vec (String, id_effect_graph::Temp))
+-- A plan as a transaction valid from `at_ms`, the placeholders it makes
+-- under each key, and the keys it aliases to ids already known. A step
+-- naming a key nobody made is left out.
+pub draft_of : &HashMap String Ref -> &[Op] -> u64 -> (id_effect_graph::TxDraft, Vec (String, id_effect_graph::Temp), Vec (String, Ref))
 draft_of known ops at_ms = rust
   use id_effect_graph::{DraftObject, Node, Temp, Timestamp, TxDraft, Value};
   let mut d = TxDraft::new(SPACE).source("vpilot").valid_from(Timestamp(at_ms as i64));
   let mut temps: HashMap<String, Temp> = HashMap::new();
   let mut made: Vec<(String, Temp)> = Vec::new();
-  let node = |temps: &HashMap<String, Temp>, k: &str| -> Option<Node> {
-      temps.get(k).map(|t| Node::from(*t)).or_else(|| known.get(k).map(Node::from))
+  let mut aliased: Vec<(String, Ref)> = Vec::new();
+  let node = |temps: &HashMap<String, Temp>, aliased: &[(String, Ref)], k: &str| -> Option<Node> {
+      temps
+          .get(k)
+          .map(|t| Node::from(*t))
+          .or_else(|| aliased.iter().rev().find(|(a, _)| a == k).map(|(_, r)| Node::from(r)))
+          .or_else(|| known.get(k).map(Node::from))
   };
   for op in ops {
       match op {
@@ -120,9 +132,9 @@ draft_of known ops at_ms = rust
               made.push((k.clone(), t));
           }
           Op::Say(st, subject, pred, obj) => {
-              let Some(s) = node(&temps, subject) else { continue };
+              let Some(s) = node(&temps, &aliased, subject) else { continue };
               let o: DraftObject = match obj {
-                  Obj::To(k) => match node(&temps, k) {
+                  Obj::To(k) => match node(&temps, &aliased, k) {
                       Some(n) => n.into(),
                       None => continue,
                   },
@@ -141,10 +153,49 @@ draft_of known ops at_ms = rust
                   d.retract(r.id().clone());
               }
           }
-          Op::Forget(_) => {}
+          Op::Alias(k, old) => {
+              if let Some(t) = temps.get(old).copied() {
+                  temps.insert(k.clone(), t);
+                  made.push((k.clone(), t));
+              } else if let Some(r) = aliased.iter().rev().find(|(a, _)| a == old).map(|(_, r)| r.clone()).or_else(|| known.get(old).cloned()) {
+                  aliased.push((k.clone(), r));
+              }
+          }
+          Op::Forget(_) | Op::Keep(_, _) => {}
       }
   }
-  (d, made)
+  (d, made, aliased)
+
+-- Text kept in `dir` under its hash: written once (to a temporary name, then
+-- renamed), 0600; the directory 0700.
+pub kept : &str -> &str -> &str -> Result () String
+kept dir hash content = rust
+  use std::io::Write;
+  use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+  let path = std::path::Path::new(dir).join(hash);
+  if path.exists() {
+      return Ok(());
+  }
+  std::fs::create_dir_all(dir)
+      .and_then(|_| std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)))
+      .map_err(|e| format!("making {dir}: {e}"))?;
+  let part = std::path::Path::new(dir).join(format!(".{hash}.{}", std::process::id()));
+  let mut f = std::fs::OpenOptions::new()
+      .write(true)
+      .create(true)
+      .truncate(true)
+      .mode(0o600)
+      .open(&part)
+      .map_err(|e| format!("writing {}: {e}", part.display()))?;
+  f.write_all(content.as_bytes()).map_err(|e| format!("writing {}: {e}", part.display()))?;
+  std::fs::rename(&part, &path).map_err(|e| format!("keeping {}: {e}", path.display()))
+
+-- Where a graph in `dir` keeps its blobs: `blobs` beside it.
+pub blobs_of : &str -> String
+blobs_of dir =
+  p = std::path::Path::new dir
+  | p.parent () is Some up && !up.as_os_str ().is_empty () = (up.join "blobs").to_string_lossy ().to_string ()
+  | _                                                       = "{dir}-blobs"
 
 -- One fact into the graph: its plan, transacted; the keys updated.
 transacted : GraphFacts -> Stamped -> Effect () Never HNil
@@ -152,6 +203,7 @@ transacted g fact = rust
   let keys = g.keys.clone();
   let graph = g.graph.clone();
   let host = g.host.clone();
+  let blobs = g.blobs.clone();
   id_effect::from_async(move || async move { Ok::<_, Never>(keys.lock_owned().await) }).flat_map(move |mut held| {
       let known: BTreeSet<String> = held.keys().cloned().collect();
       let ops = plan_of(&known, &host, &fact);
@@ -159,8 +211,22 @@ transacted g fact = rust
           return succeed(());
       }
       let left = after(&known, &ops);
-      let (draft, made) = draft_of(&held, &ops, fact.at_ms);
+      let (draft, made, aliased) = draft_of(&held, &ops, fact.at_ms);
       let kind = kind_of(&fact.fact).to_string();
+      for op in &ops {
+          if let Op::Keep(hash, content) = op {
+              if let Err(e) = kept(&blobs, hash, content) {
+                  eprintln!("vpilot: graph: {kind}: {e}");
+              }
+          }
+      }
+      for (k, r) in aliased {
+          held.insert(k, r);
+      }
+      if draft.is_empty() {
+          held.retain(|k, _| left.contains(k));
+          return succeed(());
+      }
       graph
           .transact(draft)
           .map(move |receipt| {
@@ -187,8 +253,8 @@ declared graph = suspend $ move \->
 -- What the graph already holds of this host: the keys of its host, slots,
 -- repositories and branches, and the edges a killed daemon left open (closed
 -- now, the sessions ended as `daemon_stopped`).
-recovered : Graph -> String -> Effect GraphFacts VpilotError HNil
-recovered graph host = rust
+recovered : Graph -> String -> String -> Effect GraphFacts VpilotError HNil
+recovered graph host blobs = rust
   use id_effect_graph::{Datum, Query, Timestamp, TxDraft, Value, edge, edge_as, kind, v};
   let q_host = Query::find([v("h")]).when(kind(v("h"), "Host")).when(edge(v("h"), "name", Value::Str(host.clone())));
   let q_slot = Query::find([v("x"), v("n")]).when(kind(v("x"), "Slot")).when(edge(v("x"), "number", v("n")));
@@ -198,6 +264,22 @@ recovered graph host = rust
       .when(edge(v("x"), "name", v("b")))
       .when(edge(v("x"), "part_of", v("r")))
       .when(edge(v("r"), "path", v("p")));
+  let shared = |k: &str, p: &str| Query::find([v("x"), v("p")]).when(kind(v("x"), k)).when(edge(v("x"), p, v("p")));
+  let q_things = [("File", "path", "file"), ("Command", "text", "cmd"), ("URL", "url", "url"), ("Commit", "sha", "commit"), ("PullRequest", "url", "pr")];
+  let mut things: Effect<Vec<(String, Ref)>, VpilotError, HNil> = succeed(Vec::new());
+  for (k, p, prefix) in q_things {
+      let g = graph.clone();
+      things = things.flat_map(move |mut acc| {
+          g.query(shared(k, p)).map_err(|e| Io(format!("reading the graph: {e}"))).map(move |rows| {
+              for r in &rows.rows {
+                  if let (Datum::Ref(x), Datum::Value(Value::Str(s))) = (&r.0[0], &r.0[1]) {
+                      acc.push((format!("{prefix}:{s}"), x.clone()));
+                  }
+              }
+              acc
+          })
+      });
+  }
   let q_open = Query::find([v("st"), v("pred"), v("s")]).when(kind(v("s"), "Session")).when(edge_as(v("st"), v("s"), v("pred"), v("_o")));
   let g = graph.clone();
   graph
@@ -207,7 +289,8 @@ recovered graph host = rust
       .zip(graph.query(q_branch))
       .zip(graph.query(q_open))
       .map_err(|e| Io(format!("reading the graph: {e}")))
-      .flat_map(move |((((hosts, slots), repos), branches), open)| {
+      .zip(things)
+      .flat_map(move |(((((hosts, slots), repos), branches), open), shared)| {
           let text = |d: &Datum| match d {
               Datum::Value(Value::Str(s)) => Some(s.clone()),
               Datum::Value(Value::Int(n)) => Some(n.to_string()),
@@ -218,7 +301,7 @@ recovered graph host = rust
               Datum::Ref(r) => Some(r.clone()),
               _ => None,
           };
-          let mut keys: HashMap<String, Ref> = HashMap::new();
+          let mut keys: HashMap<String, Ref> = shared.into_iter().collect();
           for r in &hosts.rows {
               if let Some(h) = reference(&r.0[0]) {
                   keys.insert("host".to_string(), h);
@@ -243,7 +326,7 @@ recovered graph host = rust
           let mut stale = TxDraft::new(SPACE).source("vpilot").valid_from(Timestamp(now));
           for r in &open.rows {
               let pred = text(&r.0[1]).unwrap_or_default();
-              if !matches!(pred.as_str(), "runs_on" | "runs_in" | "working_on" | "waits_for") {
+              if !matches!(pred.as_str(), "runs_on" | "runs_in" | "working_on" | "waits_for" | "queued") {
                   continue;
               }
               if let Some(st) = reference(&r.0[0]) {
@@ -258,6 +341,7 @@ recovered graph host = rust
           let found = GraphFacts {
               graph: g.clone(),
               host,
+              blobs,
               keys: Arc::new(tokio::sync::Mutex::new(keys)),
           };
           let closed: Effect<(), VpilotError, HNil> = if stale.is_empty() {
@@ -282,9 +366,10 @@ graph_facts dir host = rust
           Err(e) => return id_effect::fail(Usage(format!("the graph's writer for host {host}: {e}"))),
       };
       let shown = dir.clone();
+      let shown2 = dir.clone();
       id_effect_graph::Graph::file(&dir, id_effect_graph::GraphConfig::new(writer))
           .map_err(move |e| Io(format!("opening the graph in {shown}: {e}")))
-          .flat_map(move |graph| declared(graph.clone()).flat_map(move |_| recovered(graph, host)))
+          .flat_map(move |graph| declared(graph.clone()).flat_map(move |_| recovered(graph, host, blobs_of(&shown2))))
   })
 
 -- A new bearer token: 32 bytes from the kernel, as hex.
@@ -355,8 +440,8 @@ sink_of o = Facts $ Arc::new $ o.facts.clone ()
 
 -- The Graph service on axum: GET /rpc/ws, every request with the token's
 -- bearer as `atlas.HOST` or refused with 401; the daemon's space shared.
-pub graph_app : Graph -> String -> String -> Result axum::Router VpilotError
-graph_app graph host token = rust
+pub graph_app : Graph -> String -> String -> String -> Result axum::Router VpilotError
+graph_app graph host token blobs = rust
   use axum::extract::{Request, State};
   use axum::middleware::{Next, from_fn_with_state};
   use axum::response::{IntoResponse, Response};
@@ -392,6 +477,15 @@ graph_app graph host token = rust
       }
   }
 
+  // GET /blobs/HEX: a kept text, by its SHA-256.
+  async fn blob(State(dir): State<Arc<String>>, axum::extract::Path(hash): axum::extract::Path<String>) -> Response {
+      let named = hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+      match named.then(|| std::fs::read(std::path::Path::new(dir.as_str()).join(&hash))) {
+          Some(Ok(bytes)) => ([(axum::http::header::CONTENT_TYPE, "text/plain; charset=utf-8")], bytes).into_response(),
+          _ => axum::http::StatusCode::NOT_FOUND.into_response(),
+      }
+  }
+
   let writer = WriterId::new(writer_of(&host)).map_err(|e| Usage(format!("the graph's writer: {e}")))?;
   let mine = SpaceId::new(writer, SPACE).map_err(|e| Usage(format!("the graph's space: {e}")))?;
   let server = GraphServer::new(graph, OwnSpaces::new().share(mine));
@@ -401,6 +495,7 @@ graph_app graph host token = rust
       .router()
       .with_state(id_effect::DynEnv::new())
       .into_axum()
+      .merge(axum::Router::new().route("/blobs/{hash}", axum::routing::get(blob)).with_state(Arc::new(blobs)))
       .layer(from_fn_with_state(auth, authenticate)))
 
 -- The Graph service, until the daemon ends; nothing without a listener.
@@ -410,7 +505,7 @@ served o = rust
   let Some(listener) = taken else {
       return succeed(());
   };
-  let app = match graph_app(o.facts.graph.clone(), o.facts.host.clone(), o.token.clone()) {
+  let app = match graph_app(o.facts.graph.clone(), o.facts.host.clone(), o.token.clone(), o.facts.blobs.clone()) {
       Ok(app) => app,
       Err(e) => return id_effect::fail(e),
   };
@@ -471,7 +566,7 @@ in_memory = rust
   let writer = id_effect_graph::WriterId::new(writer_of("drakkar")).expect("writer");
   Graph::memory(id_effect_graph::GraphConfig::new(writer))
       .map_err(|e| Io(e.to_string()))
-      .flat_map(|graph| declared(graph.clone()).flat_map(move |_| recovered(graph, "drakkar".to_string())))
+      .flat_map(|graph| declared(graph.clone()).flat_map(move |_| recovered(graph, "drakkar".to_string(), std::env::temp_dir().join(format!("vpilot-blobs-{}", std::process::id())).to_string_lossy().to_string())))
 
 -- What the graph says after one whole session, now and while it ran.
 @cfg test
@@ -615,7 +710,7 @@ over_loopback = rust
   let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("runtime");
   rt.block_on(async {
       let g = run(in_memory()).await;
-      let app = graph_app(g.graph.clone(), "drakkar".to_string(), "t0ken".to_string()).expect("app");
+      let app = graph_app(g.graph.clone(), "drakkar".to_string(), "t0ken".to_string(), g.blobs.clone()).expect("app");
       let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
       let addr = listener.local_addr().expect("addr");
       tokio::spawn(async move {
@@ -691,9 +786,22 @@ graph_query at token_file what = rust
               mine(Query::find([v("t"), v("said")]).when(edge(v("t"), "error", v("said")))),
           ]
       }
-      _ => return id_effect::fail(Usage("graph needs `sessions` or `turns ID`".to_string())),
+      ["messages", id] => {
+          let mine = |q: Query| {
+              q.when(kind(v("m"), "Message"))
+                  .when(edge(v("m"), "part_of", v("t")))
+                  .when(edge(v("t"), "part_of", v("s")))
+                  .when(edge(v("s"), "id", id.to_string()))
+          };
+          vec![
+              mine(Query::find([v("m"), v("at"), v("role")]).when(edge(v("m"), "at", v("at"))).when(edge(v("m"), "role", v("role")))),
+              mine(Query::find([v("m"), v("said")]).when(edge(v("m"), "text", v("said")))),
+              mine(Query::find([v("m"), v("said")]).when(edge(v("m"), "text_ref", v("said")))),
+          ]
+      }
+      _ => return id_effect::fail(Usage("graph needs `sessions`, `turns ID` or `messages ID`".to_string())),
   };
-  let sessions = what.first().map(String::as_str) == Some("sessions");
+  let mode = what.first().cloned().unwrap_or_default();
   id_effect::from_async(move || async move {
       let token = std::fs::read_to_string(&token_file).map_err(|e| Io(format!("reading {token_file}: {e}")))?;
       let mut request = format!("ws://{at}/rpc/ws").into_client_request().map_err(|e| Usage(format!("{at}: {e}")))?;
@@ -719,7 +827,13 @@ graph_query at token_file what = rust
           let mut lines: Vec<serde_json::Value> = first
               .iter()
               .map(|(k, cols)| {
-                  if sessions {
+                  if mode == "messages" {
+                      serde_json::json!({
+                          "at": cols[0], "role": cols[1],
+                          "text": rest[0].get(k).map(|c| c[0].clone()),
+                          "text_ref": rest[1].get(k).map(|c| c[0].clone()),
+                      })
+                  } else if mode == "sessions" {
                       serde_json::json!({
                           "id": cols[0], "dir": cols[1], "backend": cols[2],
                           "runs_on": rest[0].get(k).map(|c| c[0].clone()),
@@ -735,9 +849,104 @@ graph_query at token_file what = rust
                   }
               })
               .collect();
-          lines.sort_by_key(|l| l.to_string());
+          lines.sort_by_key(|l| (l["at"].as_i64().unwrap_or(0), l.to_string()));
           for l in lines {
               println!("{l}");
           }
       })
   })
+
+-- A session's transcript, as the daemon records it: a prompt, a Read whose
+-- output is long, the reply.
+@cfg test
+a_transcript : &str -> u64 -> String -> Vec Stamped
+a_transcript id t big = [
+  stamped id t (Fact::SessionStarted ("/w".to_string ()) ("host".to_string ()) (Some ("/w".to_string ())) None None),
+  stamped id (t + 1) (Fact::TurnStarted ("read it".to_string ())),
+  stamped id (t + 2) (Fact::Said ("user".to_string ()) ("read it".to_string ())),
+  stamped id (t + 3) (Fact::ToolUsed ("r1".to_string ()) ("Read".to_string ()) (serde_json::json!({"file_path": "/w/notes.txt"}).to_string ())),
+  stamped id (t + 4) (Fact::ToolOutput ("r1".to_string ()) ("ok".to_string ()) big None),
+  stamped id (t + 5) (Fact::TurnEnded ("done".to_string ())),
+  stamped id (t + 6) (Fact::Said ("assistant".to_string ()) ("done".to_string ())),
+].to_vec ()
+
+-- Over loopback: the messages of a turn watched as they come, the file the
+-- Read touched, and the long output fetched by its hash (and refused
+-- without the token).
+@cfg test
+transcript_over_loopback : (Vec String, Vec String, String, bool, bool)
+transcript_over_loopback = rust
+  use id_effect::Exit;
+  use id_effect_graph::remote::GraphClient;
+  use id_effect_graph::{Query, edge, kind, v};
+  use id_effect_rpc::client::ws::{WsClient, WsClientConfig};
+  use id_effect_tokio::TokioRuntime;
+  use tokio::io::{AsyncReadExt, AsyncWriteExt};
+  use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+
+  async fn run<A: Send + 'static, E: std::fmt::Debug + Send + 'static>(eff: Effect<A, E>) -> A {
+      match TokioRuntime::current().expect("tokio").run(eff).await {
+          Exit::Success(a) => a,
+          Exit::Failure(cause) => panic!("failed: {cause:?}"),
+      }
+  }
+  async fn get(addr: std::net::SocketAddr, path: &str, token: &str) -> String {
+      let mut s = tokio::net::TcpStream::connect(addr).await.expect("connect");
+      let req = format!("GET {path} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n");
+      s.write_all(req.as_bytes()).await.expect("write");
+      let mut out = Vec::new();
+      s.read_to_end(&mut out).await.expect("read");
+      String::from_utf8_lossy(&out).to_string()
+  }
+  let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("runtime");
+  rt.block_on(async {
+      let g = run(in_memory()).await;
+      let app = graph_app(g.graph.clone(), "drakkar".to_string(), "t0ken".to_string(), g.blobs.clone()).expect("app");
+      let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+      let addr = listener.local_addr().expect("addr");
+      tokio::spawn(async move {
+          let _ = axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).await;
+      });
+      let mut request = format!("ws://{addr}/rpc/ws").into_client_request().expect("request");
+      request.headers_mut().insert("authorization", "Bearer t0ken".parse().expect("header"));
+      let atlas = GraphClient::new(WsClient::connect_with(request, &WsClientConfig::default()).await.expect("connect"));
+      let messages = || {
+          Query::find([v("role"), v("text")])
+              .when(kind(v("m"), "Message"))
+              .when(edge(v("m"), "role", v("role")))
+              .when(edge(v("m"), "text", v("text")))
+              .when(edge(v("m"), "part_of", v("t")))
+              .when(edge(v("t"), "prompt", "read it"))
+      };
+      let big = "line\n".repeat(400);
+      let facts = a_transcript("v1", 1000, big.clone());
+      // Watched from before the session: an empty answer sends nothing, so each change is one message.
+      let watch = atlas.watch(messages(), None).flat_map(|s| s.take(2).run_collect());
+      let g2 = g.clone();
+      let later = id_effect::sleep(std::time::Duration::from_millis(100)).flat_map(move |()| published(g2, facts));
+      let (changes, _) = run(id_effect::zip_par(watch, later.widen())).await;
+      let mut seen: Vec<String> = changes
+          .iter()
+          .flat_map(|c| c.added.iter().map(|r| r.0.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(" ")))
+          .collect();
+      seen.sort();
+      let read = run(rows_of(
+          g.graph.clone(),
+          Query::find([v("p")]).when(edge(v("c"), "read", v("f"))).when(edge(v("f"), "path", v("p"))).when(edge(v("f"), "part_of", v("r"))).when(kind(v("r"), "Repository")),
+      ))
+      .await;
+      let hash = crate::graph::hash_of(&big);
+      let fetched = get(addr, &format!("/blobs/{hash}"), "t0ken").await;
+      let refused = get(addr, &format!("/blobs/{hash}"), "wrong").await.starts_with("HTTP/1.1 401");
+      let missing = get(addr, &format!("/blobs/{}", "0".repeat(64)), "t0ken").await.starts_with("HTTP/1.1 404");
+      let body = fetched.split_once("\r\n\r\n").map(|p| p.1.to_string()).unwrap_or_default();
+      (seen, read, if body == big { "same".to_string() } else { fetched }, refused, missing)
+  })
+
+test "Atlas watches a turn's messages, sees the file its Read touched, and fetches the long output by hash"
+  (seen, read, body, refused, missing) = transcript_over_loopback ()
+  assert_eq! \-> seen \-> ["\"assistant\" \"done\"".to_string (), "\"user\" \"read it\"".to_string ()].to_vec ()
+  assert_eq! \-> read \-> ["\"/w/notes.txt\"".to_string ()].to_vec ()
+  assert_eq! \-> body \-> "same"
+  assert! \-> refused
+  assert! \-> missing

@@ -21,6 +21,19 @@ pub data Fact
   | PermissionRequested String String
   | PermissionAnswered bool
   | SessionEnded String
+  | TurnInterrupted
+  | Said String String
+  | Thought String u64
+  | ToolUsed String String String
+  | ToolOutput String String String (Option i64)
+  | Spawned String String
+  | Todos String u64 u64
+  | Used String u64 u64 u64 u64 (Option u64)
+  | Committed String String
+  | Pushed String
+  | Opened String u64
+  | Queued u64 String
+  | Dequeued u64
 
 -- SessionStarted: the directory it runs in, the backend, the repository it
 -- was started from (a directory or a URL), the branch and the slot, where known. TurnStarted: the prompt.
@@ -28,6 +41,22 @@ pub data Fact
 -- ended the turn instead. ToolCall: the tool and its
 -- tool_use_id. PermissionRequested: the tool and what it asks. SessionEnded:
 -- why.
+--
+-- From the transcript (`src/transcript.vlt`), stamped with the line's own
+-- time: TurnInterrupted: the operator interrupted the turn (Esc). Said: a
+-- message (its role, user or assistant, and its text). Thought: a thinking
+-- block (its text, often empty: Claude Code keeps only a signature; and the
+-- milliseconds since the line before it). ToolUsed: a tool call's
+-- tool_use_id, tool and input (JSON). ToolOutput: its result (tool_use_id,
+-- status ok/error/interrupted, the output text, a Bash exit code).
+-- Spawned: the subagent a Task/Agent call started (tool_use_id, agentId).
+-- Todos: the todo list a TodoWrite call set (JSON, done, total). Used: a
+-- turn's tokens (model, input, output, cache read, cache write, and the cost
+-- estimate in millionths of a dollar where the model's price is known).
+-- Committed / Pushed / Opened: a commit (sha, subject), a pushed sha, a pull
+-- request (URL, number) a Bash call's output showed.
+-- Queued / Dequeued: a prompt held while a turn ran (its number and text),
+-- and sent.
 
 -- A fact about one vpilot session, at a time (milliseconds since the epoch).
 @derive Debug Clone PartialEq Eq
@@ -46,6 +75,19 @@ kind_of f =
   | f is Fact::PermissionRequested _ _ = "permission_requested"
   | f is Fact::PermissionAnswered _    = "permission_answered"
   | f is Fact::SessionEnded _          = "session_ended"
+  | f is Fact::TurnInterrupted         = "turn_interrupted"
+  | f is Fact::Said _ _                = "said"
+  | f is Fact::Thought _ _             = "thought"
+  | f is Fact::ToolUsed _ _ _          = "tool_used"
+  | f is Fact::ToolOutput _ _ _ _      = "tool_output"
+  | f is Fact::Spawned _ _             = "spawned"
+  | f is Fact::Todos _ _ _             = "todos"
+  | f is Fact::Used _ _ _ _ _ _        = "usage"
+  | f is Fact::Committed _ _           = "committed"
+  | f is Fact::Pushed _                = "pushed"
+  | f is Fact::Opened _ _              = "opened"
+  | f is Fact::Queued _ _              = "queued"
+  | f is Fact::Dequeued _              = "dequeued"
 
 fields_of : &Fact -> serde_json::Value
 fields_of f =
@@ -57,6 +99,19 @@ fields_of f =
   | f is Fact::PermissionRequested tool what = serde_json::json!({"tool": tool, "what": what})
   | f is Fact::PermissionAnswered allow     = serde_json::json!({"allow": allow})
   | f is Fact::SessionEnded reason          = serde_json::json!({"reason": reason})
+  | f is Fact::TurnInterrupted               = serde_json::json!({})
+  | f is Fact::Said role text               = serde_json::json!({"role": role, "text": text})
+  | f is Fact::Thought text ms              = serde_json::json!({"text": text, "duration_ms": ms})
+  | f is Fact::ToolUsed id tool input       = serde_json::json!({"tool_use_id": id, "tool": tool, "input": input})
+  | f is Fact::ToolOutput id status out exit = serde_json::json!({"tool_use_id": id, "status": status, "output": out, "exit": exit})
+  | f is Fact::Spawned id agent             = serde_json::json!({"tool_use_id": id, "agent_id": agent})
+  | f is Fact::Todos items done total       = serde_json::json!({"items": items, "done": done, "total": total})
+  | f is Fact::Used model i o r w cost      = serde_json::json!({"model": model, "input_tokens": i, "output_tokens": o, "cache_read_tokens": r, "cache_write_tokens": w, "cost_micros": cost})
+  | f is Fact::Committed sha subject        = serde_json::json!({"sha": sha, "subject": subject})
+  | f is Fact::Pushed sha                   = serde_json::json!({"sha": sha})
+  | f is Fact::Opened url n                 = serde_json::json!({"url": url, "number": n})
+  | f is Fact::Queued n text                = serde_json::json!({"n": n, "text": text})
+  | f is Fact::Dequeued n                   = serde_json::json!({"n": n})
 
 -- A fact as one JSON object: `{"session", "at_ms", "kind", ...fields}`.
 pub fact_json : &Stamped -> serde_json::Value
