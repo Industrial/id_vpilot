@@ -14,7 +14,7 @@
 
 import crate::event::Hook
 import crate::fact::Fact
-import crate::screen::{Policy, Screen, dialog_keys, permission_keys}
+import crate::screen::{Policy, Screen, dialog_keys, mcp_keys, permission_keys}
 
 @derive Debug Clone PartialEq Eq
 pub data State
@@ -30,6 +30,9 @@ pub data Input
   = Seen Screen
   | Hooked Hook
   | Answered bool
+  -- The screen shows a new API error under the input box: a turn that ended
+  -- without a Stop (or a StopFailure) hook.
+  | Failed String
   | Exited String
 
 @derive Debug Clone PartialEq Eq
@@ -39,6 +42,8 @@ pub data Action
   -- Read the transcript until the turn's reply is in it: at Stop, Claude
   -- Code may not have written the assistant's line yet.
   | AwaitReply
+  -- A turn failed: tell the watchers.
+  | Report String
   | Record Fact
 
 -- The state's name in the API.
@@ -75,8 +80,16 @@ hooked s h =
   | h is Hook::PostToolUse _ _             = (State::Running, [Action::ReadTranscript].to_vec ())
   | h is Hook::PermissionRequest tool what = (State::AwaitingPermission (tool.clone ()) (what.clone ()), [Action::Record (Fact::PermissionRequested tool what)].to_vec ())
   | h is Hook::Stop text                   = (State::Idle, [Action::AwaitReply, Action::Record (Fact::TurnEnded text)].to_vec ())
+  | h is Hook::StopFailure _ message      = failed s message
   | h is Hook::SessionEnd reason           = (State::Stopped reason, [Action::ReadTranscript].to_vec ())
   | _                                      = (s, Vec::new ())
+
+-- A turn that an API error ended: back to the input box, with the error.
+-- Once: a failure the hook and the screen both report is reported by the first.
+failed : State -> String -> (State, Vec Action)
+failed s message =
+  | matches!(s, State::Running | State::AwaitingPermission(_, _)) = (State::Idle, [Action::Report (message.clone ()), Action::Record (Fact::TurnFailed message)].to_vec ())
+  | _                                                            = (s, Vec::new ())
 
 -- A tool call starts a turn's work; it does not undo a pending permission prompt.
 running_from : State -> State
@@ -88,6 +101,7 @@ answered : State -> bool -> (State, Vec Action)
 answered s allow =
   | s is State::AwaitingPermission _ _ && allow = (State::Running, [Action::Keys (permission_keys true), Action::Record (Fact::PermissionAnswered true)].to_vec ())
   | s is State::AwaitingPermission _ _          = (State::Idle, [Action::Keys (permission_keys false), Action::Record (Fact::PermissionAnswered false)].to_vec ())
+  | s == State::Dialog ("mcp".to_string ())        = (s, [Action::Keys (mcp_keys allow)].to_vec ())
   | _                                           = (s, Vec::new ())
 
 -- One step.
@@ -97,6 +111,7 @@ step p s input =
   | input is Input::Seen screen = seen p s screen
   | input is Input::Hooked h    = hooked s h
   | input is Input::Answered a  = answered s a
+  | input is Input::Failed m    = failed s m
   | _                          = (State::Stopped (exit_reason input), [Action::ReadTranscript].to_vec ())
 
 exit_reason : Input -> String
@@ -104,9 +119,14 @@ exit_reason i =
   | i is Input::Exited why = why
   | _                      = String::new ()
 
--- Whether `answer` has a prompt to answer.
+-- Whether `answer` has a prompt to answer: a permission prompt, or the
+-- MCP-approval dialog (allow: Enter takes its first option, every server of
+-- the project; deny: Esc rejects them all).
 pub awaiting : &State -> bool
-awaiting s = matches!(s, State::AwaitingPermission(_, _))
+awaiting s =
+  | s is State::AwaitingPermission _ _ = true
+  | s is State::Dialog d               = d == "mcp"
+  | _                                  = false
 
 @cfg test
 import crate::screen::{DOWN, ENTER, ESC, default_policy}
@@ -167,3 +187,39 @@ test "a dialog screen after start-up is not answered"
   (s, acts) = run $ [Input::Seen Screen::Ready, Input::Seen (Screen::Trust false)].to_vec ()
   assert_eq! \-> s \-> State::Idle
   assert! \-> acts.is_empty ()
+
+test "a turn an API error ended goes back to idle, with the error, once"
+  turn = [Input::Seen Screen::Ready, Input::Hooked (Hook::UserPromptSubmit ("hi".to_string ()))].to_vec ()
+  mut by_hook = turn.clone ()
+  by_hook.push (Input::Hooked (Hook::StopFailure ("authentication_failed".to_string ()) ("API Error: 401".to_string ())))
+  (s1, a1) = run (by_hook.clone ())
+  assert_eq! \-> s1 \-> State::Idle
+  assert! \-> a1.contains (&Action::Report ("API Error: 401".to_string ()))
+  assert! \-> a1.contains (&Action::Record (Fact::TurnFailed ("API Error: 401".to_string ())))
+  mut by_screen = turn.clone ()
+  by_screen.push (Input::Failed ("API Error: 401".to_string ()))
+  (s2, a2) = run (by_screen.clone ())
+  assert_eq! \-> s2 \-> State::Idle
+  assert! \-> a2.contains (&Action::Report ("API Error: 401".to_string ()))
+  mut both = by_screen.clone ()
+  both.push (Input::Hooked (Hook::StopFailure ("authentication_failed".to_string ()) ("API Error: 401".to_string ())))
+  (_, a3) = run both
+  assert_eq! \-> (a3.iter ().filter (\a -> matches!(a, Action::Report(_)))).count () \-> 1
+  (idle, a4) = run $ [Input::Seen Screen::Ready, Input::Failed ("old".to_string ())].to_vec ()
+  assert_eq! \-> idle \-> State::Idle
+  assert! \-> a4.is_empty ()
+
+test "the MCP dialog is answered like a prompt: allow Enter, deny Esc"
+  dialog = [Input::Seen Screen::Mcp].to_vec ()
+  (s, _) = run (dialog.clone ())
+  assert! \-> awaiting (&s)
+  mut deny = dialog.clone ()
+  deny.push (Input::Answered false)
+  (s2, a2) = run deny
+  assert_eq! \-> s2 \-> State::Dialog ("mcp".to_string ())
+  assert_eq! \-> a2.last () \-> Some (&Action::Keys (ESC.to_string ()))
+  mut allow = dialog.clone ()
+  allow.push (Input::Answered true)
+  (_, a3) = run allow
+  assert_eq! \-> a3.last () \-> Some (&Action::Keys (ENTER.to_string ()))
+  assert! \-> !awaiting (&State::Idle)

@@ -37,6 +37,14 @@ hooks, MCP servers and login apply as they always do.
 At start-up vpilot accepts the workspace-trust dialog (you named the
 directory) and rejects a project's new MCP servers (it enables none). Any
 other dialog waits for you: `vpilot screen` shows it, `vpilot keys` answers it.
+Should the MCP dialog stay up (state `dialog:mcp`), `vpilot answer ID allow`
+takes the servers (Enter) and `vpilot reject-mcp ID` (or `answer ID deny`)
+rejects them all (Esc).
+
+A turn that an API error ends (a rate limit, a refused credential, …) gets no
+`Stop` hook: Claude Code fires `StopFailure` and shows `API Error: …` above the
+input box. Either one puts the session back to `idle` with one `error` event
+carrying the message, and a `turn_failed` fact.
 
 ## Use
 
@@ -48,6 +56,7 @@ vpilot send v1798…-1 "reply with OK"
 vpilot watch v1798…-1                              # events as JSON lines, until the session ends
 vpilot answer v1798…-1 allow                       # or deny, when a permission prompt is up
 vpilot screen v1798…-1                             # the terminal as it is
+vpilot reject-mcp v1798…-1                         # the MCP dialog: Esc (answer … allow takes the servers)
 vpilot keys v1798…-1 down enter                    # raw keys, for a dialog vpilot leaves to you
 vpilot stop v1798…-1                               # /exit, then hang up after 10 s
 ```
@@ -76,8 +85,8 @@ line back, or, for `watch`, one line per event until the session ends.
 | `{"op":"start","dir":D,"branch":B?,"backend":"host"?,"args":[…]?}` | `{"id","dir","backend"}` |
 | `{"op":"start","slot":N,"branch":B,"backend":"vm"?,"base":REF?,"repo":URL?,"export":false?,"dir":HOST_REPO?,"args":[…]?}` | `{"id","dir","backend"}` (`vm` is the default when `slot` is given; `export` needs `dir`) |
 | `{"op":"send","id":I,"text":T}` | `{"ok":true,"id"}` (refused unless `idle` or `running`) |
-| `{"op":"answer","id":I,"allow":true\|false}` | `{"ok":true,"id","allow"}` (refused with no prompt up) |
-| `{"op":"keys","id":I,"keys":K}` | `{"ok":true,"id"}` |
+| `{"op":"answer","id":I,"allow":true\|false}` | `{"ok":true,"id","allow"}`: a permission prompt, or the MCP dialog (allow Enter, deny Esc); refused with neither up |
+| `{"op":"keys","id":I,"keys":K}` | `{"ok":true,"id"}`: `K` is written as it is (the CLI turns the names below into bytes) |
 | `{"op":"screen","id":I}` | `{"ok":true,"id","screen":TEXT}` |
 | `{"op":"watch","id":I,"screen":false?}` | a stream of events (the history first) |
 | `{"op":"stop","id":I}` | `{"ok":true,"id","stopped":true}` |
@@ -90,8 +99,13 @@ A refusal is `{"ok":false,"error":E}`. Events (`watch`) all carry
 | `state` | `state` |
 | `hook` | `hook` (the hook event's name), `detail` (prompt, tool and what it asks, last message, …) |
 | `reply` | `text`: the assistant's text, from the transcript |
+| `error` | `message`: the API error that ended a turn (the state goes back to `idle`) |
 | `screen` | `text`: the terminal's text (with `"screen":true` only; at most every 250 ms) |
 | `end` | `reason` |
+
+`vpilot keys ID KEY...` takes key names: `enter`, `esc`, `up`, `down`, `tab`,
+`space`, `backspace`; any other word is typed as text. A backslash escape
+(`'\e'`, `'\x1b'`, `'\n'`) is refused rather than typed as two characters.
 
 With socat: `echo '{"op":"list"}' | socat - UNIX-CONNECT:$XDG_RUNTIME_DIR/vpilot/api.sock`.
 
@@ -135,7 +149,7 @@ The guest's model access is the slot's business (vagent's per-session bearer
 and the host's gateway); vpilot passes no credential.
 
 `--facts FILE` appends session facts as JSON lines: `session_started`,
-`turn_started`, `turn_ended`, `tool_call`, `permission_requested`,
+`turn_started`, `turn_ended`, `turn_failed` (`error`), `tool_call`, `permission_requested`,
 `permission_answered`, `session_ended`, each with `session` and `at_ms`. The
 sink is a capability (`FactSink` in `src/fact.vlt`); a graph store is the next
 implementation.

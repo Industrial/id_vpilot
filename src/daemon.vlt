@@ -27,7 +27,7 @@ import crate::event::{Hook, HookEvent, name_of, parse_entry, replies_of}
 import crate::fact::{Fact, Facts, Stamped}
 import crate::fsm::{Action, Input, State, awaiting, state_name, step}
 import crate::launch::{COLS, Launch, ROWS, hook_command, session_id}
-import crate::screen::{Policy, Screen, prompt_keys, recognise, replies}
+import crate::screen::{Policy, Screen, api_errors, prompt_keys, recognise, replies}
 
 -- Wall-clock milliseconds, for facts and events.
 pub class Clock
@@ -68,6 +68,7 @@ pub data Live
   pub transcript     String
   pub offset         usize
   pub hook_offset    usize
+  pub errors_seen    usize
   pub claude_session String
   pub last_text      String
   pub snapshot_ms    u64
@@ -174,9 +175,13 @@ processed p bytes =
   p.process bytes
   (p.screen ().contents (), p.screen ().cursor_position ())
 
--- Whether the recognised screen changed, and whether a snapshot is due.
-noticed_in : &mut Live -> Screen -> String -> u64 -> (bool, bool)
-noticed_in l screen text now =
+-- Whether the recognised screen changed, whether a snapshot is due, and a
+-- new API error under the input box (more of them on the screen than before).
+noticed_in : &mut Live -> Screen -> String -> u64 -> (usize, String) -> (bool, bool, Option String)
+noticed_in l screen text now shown =
+  (count, last) = shown
+  fresh = count > l.errors_seen && screen == Screen::Ready
+  l.errors_seen := count
   changed = l.seen != screen
   l.seen := screen
   snap = text != l.last_text && (changed || now >= l.snapshot_ms + SNAPSHOT_MS)
@@ -184,7 +189,8 @@ noticed_in l screen text now =
     l.last_text := text
     l.snapshot_ms := now
   | _ = ()
-  (changed, snap)
+  | fresh = (changed, snap, Some last)
+  | _     = (changed, snap, None)
 
 joined : &mut Live -> u64 -> Queue (u64, Event) -> (Vec (u64, Event), bool)
 joined l w q =
@@ -281,6 +287,7 @@ act d c a =
   | a is Action::Keys k   = c.term.0.write (k.into_bytes ())
   | a is Action::ReadTranscript = (transcribed d c).map (\_ -> ())
   | a is Action::AwaitReply     = awaited_reply d c
+  | a is Action::Report m        = (publish d c (Event::Failed m)).widen ()
   | a is Action::Record f = (record d (c.launch.id.clone ()) f).widen ()
 
 -- The transcript's new lines: the assistant's text, as Reply events.
@@ -342,7 +349,8 @@ output_now d c bytes =
     answer = replies (&bytes) cursor
     screen = recognise $ &text
     snap_text = text.clone ()
-    noticed = (with_live (&c) (move \l -> noticed_in l screen text now)).unwrap_or ((false, false))
+    shown = api_errors $ &text
+    noticed = (with_live (&c) (move \l -> noticed_in l screen text now shown)).unwrap_or ((false, false, None))
     d2 = d.clone ()
     c2 = c.clone ()
     effect!
@@ -351,6 +359,9 @@ output_now d c bytes =
       }
       if noticed.0 {
           ~apply(d.clone(), c.clone(), Input::Seen(screen));
+      }
+      if let Some(m) = noticed.2.clone() {
+          ~apply(d.clone(), c.clone(), Input::Failed(m));
       }
       if noticed.1 {
           ~publish(d2, c2, Event::Screen(snap_text));
@@ -465,6 +476,7 @@ fresh_live = Live {
   transcript = String::new (),
   offset = 0,
   hook_offset = 0,
+  errors_seen = 0,
   claude_session = String::new (),
   last_text = String::new (),
   snapshot_ms = 0,
@@ -531,12 +543,12 @@ send d id text =
     | !matches!(s, State::Idle | State::Running) = fail $ Usage "{id} is {state_name (&s)}: a prompt needs the input box"
     | _                                          = (typed (c.term.clone ()) $ prompt_keys $ &text).map (move \_ -> ok_with (json!({"id": id})))
 
--- answer: allow or deny the pending permission prompt.
+-- answer: allow or deny the pending permission prompt, or the MCP dialog.
 pub answer : Daemon -> String -> bool -> Effect Value VpilotError HNil
 answer d id allow =
   | cell_of (&d) (&id) is Err e = fail e
   | cell_of (&d) (&id) is Ok c  =
-    | !awaiting (&state_of (&c)) = fail $ Usage "{id} has no permission prompt"
+    | !awaiting (&state_of (&c)) = fail $ Usage "{id} has no prompt to answer (a permission prompt or the MCP dialog)"
     | _                          = (apply d c (Input::Answered allow)).map (move \_ -> ok_with (json!({"id": id, "allow": allow})))
 
 -- keys: raw keys, for a dialog vpilot does not know.
@@ -675,6 +687,7 @@ detail_of h =
   | h is Hook::PermissionRequest tool what = "{tool}: {what}"
   | h is Hook::Notification m             = m.clone ()
   | h is Hook::Stop text                  = text.clone ()
+  | h is Hook::StopFailure kind m          = "{kind}: {m}"
   | h is Hook::SessionEnd why             = why.clone ()
   | h is Hook::OtherHook _                = String::new ()
 
@@ -919,3 +932,49 @@ test "a backend that relays its hooks through a file drives the session as the h
     assert! \-> history.iter ().any (\e -> e["event"] == "hook" && e["hook"] == "SessionStart")
     assert! \-> history.iter ().any (\e -> e["event"] == "reply" && e["text"] == "OK")
   | exit is other = panic! \-> "the relayed session failed: {other | ?}"
+
+@cfg test
+failure_scenario : Scripted -> Daemon -> Effect (Vec String, Vec Value) VpilotError HNil
+failure_scenario sc d =
+  out = sc.term.output.clone ()
+  start_req = Start {
+    dir = "/w".to_string (),
+    branch = None,
+    vm = None,
+    backend = "scripted".to_string (),
+    args = Vec::new (),
+  }
+  effect!
+    let tick = || sleep::<VpilotError, HNil>(Duration::from_millis(20));
+    let started = ~start(d.clone(), start_req);
+    let id = started["id"].as_str().unwrap_or_default().to_string();
+    let mut seen: Vec<String> = Vec::new();
+    ~out.offer::<VpilotError, HNil>(frame("idle"));
+    ~tick();
+    ~send(d.clone(), id.clone(), "reply with OK".to_string());
+    ~ingest(d.clone(), hook_line(&id, "ok-UserPromptSubmit"));
+    seen.push(state_now(&d, &id));
+    ~out.offer::<VpilotError, HNil>(frame("api-error"));
+    ~tick();
+    seen.push(state_now(&d, &id));
+    ~ingest(d.clone(), hook_line(&id, "failure-StopFailure"));
+    seen.push(state_now(&d, &id));
+    let (_w, history, _live) = ~watch(d.clone(), id.clone(), false);
+    ~out.offer::<VpilotError, HNil>(None);
+    ~tick();
+    (seen, history)
+
+test "a turn an API error ended (no Stop hook) is back to idle, with one error event"
+  sc = scripted ()
+  rec = Recorded::default ()
+  d = world (sc.clone ()) (rec.clone ())
+  exit = id_effect::testing::run_test (failure_scenario (sc.clone ()) d)
+  | exit is id_effect::Exit::Success (seen, history) =
+    assert_eq! \-> seen \-> ["running".to_string (), "idle".to_string (), "idle".to_string ()].to_vec ()
+    failures = (history.iter ().filter (\e -> e["event"] == "error")).collect () : Vec (&Value)
+    assert_eq! \-> failures.len () \-> 1
+    assert_eq! \-> failures[0]["message"] \-> "API Error: 401 Invalid bearer token"
+    assert! \-> history.iter ().any (\e -> e["event"] == "hook" && e["hook"] == "StopFailure")
+    kinds = ((recorded_of (&rec)).iter ().map (\f -> (kind_of (&f.fact)).to_string ())).collect () : Vec String
+    assert! \-> kinds.contains (&"turn_failed".to_string ())
+  | exit is other = panic! \-> "the failed turn: {other | ?}"

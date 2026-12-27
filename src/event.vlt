@@ -18,13 +18,16 @@ pub data Hook
   | PermissionRequest String String
   | Notification String
   | Stop String
+  | StopFailure String String
   | SessionEnd String
   | OtherHook String
 
 -- SessionStart: the transcript path and the model.
 -- PreToolUse, PostToolUse: the tool and its tool_use_id.
 -- PermissionRequest: the tool and a one-line summary of what it asks to do.
--- Stop: the last assistant message. SessionEnd: the reason.
+-- Stop: the last assistant message. StopFailure (an API error ended the
+-- turn instead): the error's kind (rate_limit, authentication_failed, ...)
+-- and its message. SessionEnd: the reason.
 
 -- A hook event with the session it belongs to (Claude Code's session id).
 @derive Debug Clone PartialEq Eq
@@ -44,6 +47,16 @@ summary_of input =
   | input.get "file_path" is Some p = (p.as_str ().unwrap_or "").to_string ()
   | _                              = input.to_string ()
 
+-- What a failed turn says: the message Claude Code showed, else the error's
+-- details, else its kind.
+failure_of : &Value -> String
+failure_of v =
+  shown = str_of v "last_assistant_message"
+  details = str_of v "error_details"
+  | !shown.is_empty ()   = shown
+  | !details.is_empty () = details
+  | _                    = str_of v "error"
+
 pub hook_of : &Value -> Hook
 hook_of v =
   name = str_of v "hook_event_name"
@@ -55,6 +68,7 @@ hook_of v =
   | name == "PermissionRequest" = Hook::PermissionRequest tool (summary_of ((v.get "tool_input").unwrap_or (&Value::Null)))
   | name == "Notification"      = Hook::Notification $ str_of v "message"
   | name == "Stop"              = Hook::Stop $ str_of v "last_assistant_message"
+  | name == "StopFailure"       = Hook::StopFailure (str_of v "error") (failure_of v)
   | name == "SessionEnd"        = Hook::SessionEnd $ str_of v "reason"
   | _                           = Hook::OtherHook name
 
@@ -104,6 +118,7 @@ name_of h =
   | h is Hook::PermissionRequest _ _ = "PermissionRequest".to_string ()
   | h is Hook::Notification _        = "Notification".to_string ()
   | h is Hook::Stop _                = "Stop".to_string ()
+  | h is Hook::StopFailure _ _       = "StopFailure".to_string ()
   | h is Hook::SessionEnd _          = "SessionEnd".to_string ()
   | h is Hook::OtherHook n           = n.clone ()
 
@@ -209,7 +224,7 @@ test "a hook event that is not a JSON object is refused"
   assert_eq! \-> ((parse_hook (&serde_json::json!({"hook_event_name": "Elicitation"}).to_string ())).expect "p").hook \-> Hook::OtherHook ("Elicitation".to_string ())
 
 test "the recorded transcripts round-trip line by line"
-  mut names = ["transcripts/ok.jsonl", "transcripts/permission.jsonl"].into_iter ()
+  mut names = ["transcripts/ok.jsonl", "transcripts/permission.jsonl", "transcripts/api-error.jsonl"].into_iter ()
   loop
     Some name = names.next () else break
     text = fixture name
@@ -246,3 +261,10 @@ test "an envelope carries the session and the event, and reads back"
   assert_eq! \-> id \-> "v1-2"
   assert_eq! \-> ev.hook \-> Hook::Stop ("OK".to_string ())
   assert! \-> (parse_envelope (&envelope "v1" "not json")).is_err ()
+
+test "a turn an API error ended is a StopFailure with the message Claude Code showed"
+  got = ((parse_hook (&fixture "hooks/failure-StopFailure.json")).expect "parse").hook
+  assert_eq! \-> got \-> Hook::StopFailure ("authentication_failed".to_string ()) ("Please run /login · API Error: 401 Invalid bearer token".to_string ())
+  assert_eq! \-> name_of (&got) \-> "StopFailure"
+  bare = (parse_hook "\u{7b}\"hook_event_name\":\"StopFailure\",\"error\":\"rate_limit\"\u{7d}").expect "parse"
+  assert_eq! \-> bare.hook \-> Hook::StopFailure ("rate_limit".to_string ()) ("rate_limit".to_string ())

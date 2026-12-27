@@ -16,13 +16,15 @@ pub data Fact
   = SessionStarted String String
   | TurnStarted String
   | TurnEnded String
+  | TurnFailed String
   | ToolCall String String
   | PermissionRequested String String
   | PermissionAnswered bool
   | SessionEnded String
 
 -- SessionStarted: the directory and the backend. TurnStarted: the prompt.
--- TurnEnded: the last assistant message. ToolCall: the tool and its
+-- TurnEnded: the last assistant message. TurnFailed: the API error that
+-- ended the turn instead. ToolCall: the tool and its
 -- tool_use_id. PermissionRequested: the tool and what it asks. SessionEnded:
 -- why.
 
@@ -38,6 +40,7 @@ kind_of f =
   | f is Fact::SessionStarted _ _      = "session_started"
   | f is Fact::TurnStarted _           = "turn_started"
   | f is Fact::TurnEnded _             = "turn_ended"
+  | f is Fact::TurnFailed _            = "turn_failed"
   | f is Fact::ToolCall _ _            = "tool_call"
   | f is Fact::PermissionRequested _ _ = "permission_requested"
   | f is Fact::PermissionAnswered _    = "permission_answered"
@@ -48,6 +51,7 @@ fields_of f =
   | f is Fact::SessionStarted dir backend   = serde_json::json!({"dir": dir, "backend": backend})
   | f is Fact::TurnStarted prompt           = serde_json::json!({"prompt": prompt})
   | f is Fact::TurnEnded text               = serde_json::json!({"text": text})
+  | f is Fact::TurnFailed message          = serde_json::json!({"error": message})
   | f is Fact::ToolCall tool id             = serde_json::json!({"tool": tool, "tool_use_id": id})
   | f is Fact::PermissionRequested tool what = serde_json::json!({"tool": tool, "what": what})
   | f is Fact::PermissionAnswered allow     = serde_json::json!({"allow": allow})
