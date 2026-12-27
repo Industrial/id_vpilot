@@ -81,6 +81,7 @@ pub data Live
   pub partial_ms     u64
   pub queue          (Vec (u64, String))
   pub queued         u64
+  pub unreadable     bool
 
 -- One session.
 @derive Clone
@@ -381,8 +382,27 @@ transcribed_now d c =
   at = with_live (&c) (\l -> (l.transcript.clone (), l.offset))
   | at is Some (path, offset) && !path.is_empty () =
     c2 = c.clone ()
-    (c.backend.0.transcript (c.launch.clone ()) path offset).flat_map (move \got -> told d c2 got)
+    c3 = c.clone ()
+    read = (c.backend.0.transcript (c.launch.clone ()) path offset).catch (move \e -> unread c3 e)
+    read.flat_map (move \got -> told d c2 got)
   | _ = succeed 0
+
+-- A transcript that cannot be read: said on stderr once per session, and
+-- read again next time (nothing new from it now).
+unread : Cell -> VpilotError -> Effect (Vec String, usize) VpilotError HNil
+unread c e =
+  at = (with_live (&c) (\l -> l.offset)).unwrap_or 0
+  first = (with_live (&c) (\l -> first_unreadable l)).unwrap_or false
+  | first =
+    eprintln! \-> "vpilot: {c.launch.id}: the transcript cannot be read (the graph gets no messages until it can): {e}"
+    succeed ((Vec::new (), at))
+  | _ = succeed ((Vec::new (), at))
+
+first_unreadable : &mut Live -> bool
+first_unreadable l =
+  was = l.unreadable
+  l.unreadable := true
+  !was
 
 -- Lazy: nothing happens until the effect runs.
 told : Daemon -> Cell -> (Vec String, usize) -> Effect usize VpilotError HNil
@@ -582,6 +602,7 @@ fresh_live = Live {
   partial_ms = 0,
   queue = Vec::new (),
   queued = 0,
+  unreadable = false,
 }
 
 -- A spawned session, registered and running on its own fiber.

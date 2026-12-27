@@ -19,6 +19,8 @@
 
 import std::fs
 import std::io::{Read, Seek, SeekFrom}
+@cfg test
+import std::io::Write
 
 import id_effect::{Effect, HNil, Never, suspend}
 
@@ -41,11 +43,18 @@ pub const TRANSCRIPT_LINE_MAX : usize = 16777216
 -- Most bytes of vagent's --info file read.
 pub const INFO_MAX : u64 = 65536
 
--- What a hook runs in the guest: POSIX sh, coreutils and jq. It appends the
--- event as one line (under flock where the guest has it, else one O_APPEND
--- write), prints nothing to stdout and always exits 0.
+-- What a hook runs in the guest: POSIX sh, coreutils and jq. It makes the
+-- session's transcript readable by the share's group (the guest's Claude Code
+-- writes it 0600; the host daemon reads it as a member of that group, and
+-- every hook does it again, so a transcript made later is covered too), then
+-- appends the event as one line (under flock where the guest has it, else one
+-- O_APPEND write), prints nothing to stdout and always exits 0.
 pub relay_command : String
-relay_command = "mkdir -p /work/.vpilot 2>/dev/null; \u{7b} command -v flock >/dev/null 2>&1 && flock 9; jq -c . >> {RELAY_FILE}; \u{7d} 9>>/work/.vpilot/hooks.lock >/dev/null 2>&1; exit 0"
+relay_command = relay_in "/work"
+
+-- The relay for a share mounted at `work` (the guest's is /work).
+pub relay_in : &str -> String
+relay_in work = "mkdir -p {work}/.vpilot 2>/dev/null; e=$(cat); t=$(printf \"%s\n\" \"$e\" | jq -r .transcript_path 2>/dev/null); case \"$t\" in {work}/home/.claude/*) chmod g+r -- \"$t\" 2>/dev/null;; esac; \u{7b} command -v flock >/dev/null 2>&1 && flock 9; printf \"%s\n\" \"$e\" | jq -c . >> {work}/.vpilot/hooks.jsonl; \u{7d} 9>>{work}/.vpilot/hooks.lock >/dev/null 2>&1; exit 0"
 
 -- What vagent runs in the guest: claude in the session's clone, with the
 -- operator's arguments and vpilot's settings. The settings go on the command
@@ -391,6 +400,27 @@ test "the relay is a quiet POSIX sh line that appends one JSON line"
   assert! \-> c.contains "jq -c . >> /work/.vpilot/hooks.jsonl"
   assert! \-> c.ends_with "exit 0"
   assert! \-> c.contains ">/dev/null 2>&1"
+  assert! \-> c.contains "case \"$t\" in /work/home/.claude/*) chmod g+r"
+
+test "the relay, run, makes the transcript group-readable and appends the event"
+  d = scratch "relay"
+  work = d.to_string_lossy ().to_string ()
+  t = d.join "home/.claude/projects/p/s.jsonl"
+  (fs::create_dir_all ((t.parent ()).expect "dir")).expect "dirs"
+  (fs::write (&t) "x\n").expect "transcript"
+  (fs::set_permissions (&t) (std::os::unix::fs::PermissionsExt::from_mode 0o600)).expect "0600"
+  has_jq = (((std::process::Command::new "jq").arg "--version").output ()).is_ok_and (\o -> o.status.success ())
+  | has_jq =
+    event = serde_json::json!({"hook_event_name": "Stop", "transcript_path": t.to_string_lossy ()}).to_string ()
+    mut child = (((((std::process::Command::new "sh").arg "-c").arg (relay_in (&work))).stdin (std::process::Stdio::piped ())).spawn ()).expect "sh"
+    (((child.stdin.take ()).expect "stdin").write_all (event.as_bytes ())).expect "event"
+    (child.wait ()).expect "wait"
+    mode = std::os::unix::fs::PermissionsExt::mode (&((fs::metadata (&t)).expect "meta").permissions ())
+    assert_eq! \-> mode & 0o777 \-> 0o640
+    line = (fs::read_to_string (d.join ".vpilot/hooks.jsonl")).expect "relayed"
+    assert! \-> line.contains "\"hook_event_name\":\"Stop\""
+  | _ = ()
+  (fs::remove_dir_all $ &d).ok ()
 
 test "a vm launch needs a slot and a branch, and gets the relay as its hooks"
   d = scratch "prepare"

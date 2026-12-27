@@ -144,6 +144,10 @@ event as one line to `/work/.vpilot/hooks.jsonl` (POSIX sh, jq, `flock` when
 there; nothing on stdout; exit 0), and the daemon reads that file on the
 slot's share (`work` in vagent's `--info`) every 100 ms. Transcript paths in
 hook events are guest paths; only `/work/home/.claude/…` maps, to the share.
+The guest's Claude Code writes its transcript 0600; the relay makes it
+group-readable (`chmod g+r`, at every hook) so the daemon, a member of the
+share's group, can read it. A transcript the daemon cannot read is said
+once per session on stderr.
 The share is the guest's, so it is untrusted: files are opened from the share's
 root one component at a time with `O_NOFOLLOW` (no link is followed), only
 regular files are read (`O_NONBLOCK`, so a FIFO cannot hang the daemon), in
