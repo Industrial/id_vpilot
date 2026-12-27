@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 (2026-12-27)
 
 - The VM backend: `start --slot N --branch B [--base REF] [--repo URL]
   [--export]` (API: `slot`, `base`, `repo`, `export`; `vm` is the default
