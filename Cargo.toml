@@ -36,6 +36,8 @@ vt100 = "0.16"
 # kill(2) and openat(2) with O_NOFOLLOW: interrupting vagent, reading a guest's share without following its links.
 libc = "0.2"
 serde_json = "1"
+# The graph's blobs: long text kept beside it by its SHA-256.
+sha2 = "0.10"
 
 # >>> graph: stripped from the crates.io manifest by bin/crates-io (everything up to `<<< graph`)
 # The graph (feature `graph`, on by default here): the daemon's facts as a temporal statement
