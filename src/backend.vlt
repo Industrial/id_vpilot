@@ -288,6 +288,8 @@ hang_up (it ScriptedTerm) =
 pub data Scripted
   pub term     ScriptedTerm
   pub lines    (Arc (Mutex (Vec String)))
+  -- Other transcripts (a subagent's), by path.
+  pub files    (Arc (Mutex (Vec (String, Vec String))))
   pub launched (Arc (Mutex (VecDeque Launch)))
   pub refuse   bool
   pub relay    (Option (Arc (Mutex (Vec String))))
@@ -299,6 +301,7 @@ scripted = Scripted {
     typed = Arc::new $ Mutex::new $ Vec::new (),
   },
   lines = Arc::new $ Mutex::new $ Vec::new (),
+  files = Arc::new $ Mutex::new $ Vec::new (),
   launched = Arc::new $ Mutex::new $ VecDeque::new (),
   refuse = false,
   relay = None,
@@ -321,8 +324,9 @@ spawn (it Scripted) _l =
   | it.refuse = fail $ Spawn $ "scripted refusal".to_string ()
   | _         = succeed $ Term $ Arc::new t
 
-transcript (it Scripted) _l _path offset =
-  lines = (it.lines.lock ().map (\v -> v.clone ())).unwrap_or_default ()
+transcript (it Scripted) _l path offset =
+  named = (it.files.lock ().ok ()).and_then (\v -> ((v.iter ()).find (\f -> f.0 == path)).map (\f -> f.1.clone ()))
+  lines = named.unwrap_or_else (\-> (it.lines.lock ().map (\v -> v.clone ())).unwrap_or_default ())
   | offset >= lines.len () = succeed (Vec::new (), offset)
   | _                      = succeed (((lines.get (std::ops::RangeFrom { start = offset })).unwrap_or (&[])).to_vec (), lines.len ())
 

@@ -34,6 +34,8 @@ pub data Hook
 pub data HookEvent
   pub session_id      String
   pub transcript_path String
+  -- The subagent a tool call's hook fired in; "" in the main conversation.
+  pub agent_id        String
   pub hook            Hook
 
 str_of : &Value -> &str -> String
@@ -81,6 +83,7 @@ parse_hook text =
   Ok (HookEvent {
     session_id = str_of (&v) "session_id",
     transcript_path = str_of (&v) "transcript_path",
+    agent_id = str_of (&v) "agent_id",
     hook = hook_of $ &v,
   })
 
@@ -105,6 +108,7 @@ parse_envelope line =
   Ok ((id, HookEvent {
     session_id = str_of event "session_id",
     transcript_path = str_of event "transcript_path",
+    agent_id = str_of event "agent_id",
     hook = hook_of event,
   }))
 
@@ -268,3 +272,10 @@ test "a turn an API error ended is a StopFailure with the message Claude Code sh
   assert_eq! \-> name_of (&got) \-> "StopFailure"
   bare = (parse_hook "\u{7b}\"hook_event_name\":\"StopFailure\",\"error\":\"rate_limit\"\u{7d}").expect "parse"
   assert_eq! \-> bare.hook \-> Hook::StopFailure ("rate_limit".to_string ()) ("rate_limit".to_string ())
+
+test "a hook a subagent's tool call fired names the agent"
+  text = serde_json::json!({"session_id": "s", "transcript_path": "/t.jsonl", "hook_event_name": "PreToolUse", "tool_name": "Read", "tool_use_id": "t1", "agent_id": "ag1"}).to_string ()
+  ev = (parse_hook (&text)).expect "hook"
+  assert_eq! \-> ev.agent_id \-> "ag1"
+  main = ((parse_hook (&fixture "hooks/permission-PreToolUse.json")).expect "p").agent_id
+  assert_eq! \-> main \-> ""
