@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.1 (2026-12-27)
+
+- Fixed: VM sessions had no messages in the graph. The guest writes its
+  transcript 0600, so the host daemon could not read it; the guest relay now
+  makes it group-readable at every hook.
+- A transcript the daemon cannot read is said on stderr once per session.
+
 ## 0.5.0 (2026-12-27)
 
 - The whole transcript in the graph: each session's Claude Code transcript is
