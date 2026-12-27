@@ -208,3 +208,33 @@ test "external CLAUDE.md imports are declined: Enter on No, else up to it"
 test "the MCP dialog: Enter takes the servers, Esc rejects them"
   assert_eq! \-> mcp_keys true \-> ENTER
   assert_eq! \-> mcp_keys false \-> ESC
+
+-- A tool call's row: `● Name(…)`.
+tool_row : &str -> bool
+tool_row rest =
+  name = ((rest.split '(').next ()).unwrap_or ""
+  rest.contains '(' && !name.is_empty () && name.chars ().all (\c -> c.is_ascii_alphanumeric () || c == '_' || c == '-' || c == ':')
+
+-- The assistant's text as the screen shows it while a turn runs: the last
+-- `● ` block above the input box that is not a tool call's row, its
+-- continuation lines (indented two spaces) unindented. Best effort: the
+-- terminal wraps long lines, and markdown is drawn, not given.
+pub partial_of : &str -> Option String
+partial_of text =
+  lines = (text.lines ()).collect () : Vec &str
+  -- The input box's top rule: the last rule with a `❯` line under it.
+  rule = (((0 .. lines.len ()).filter (\i -> lines[*i].starts_with "────" && ((lines.get (*i + 1)).is_some_and (\l -> l.starts_with "❯")))).last ()).unwrap_or (lines.len ())
+  above = (lines.get (std::ops::RangeTo { end = rule })).unwrap_or (&[])
+  start = (((0 .. above.len ()).filter (\i -> (above[*i].strip_prefix "● ").is_some_and (\r -> !tool_row r))).last ())?
+  first = ((above[start].strip_prefix "● ").unwrap_or "").to_string ()
+  rest = ((above.iter ().skip (start + 1)).take_while (\l -> l.is_empty () || l.starts_with "  ")).map (\l -> (l.strip_prefix "  ").unwrap_or l)
+  mut all = [first].to_vec ()
+  all.extend (rest.map (\l -> l.trim_end ().to_string ()))
+  joined = ((all.join "\n").trim_end ()).to_string ()
+  | joined.is_empty () = None
+  | _                  = Some joined
+
+test "the reply being written is read off the screen, not the tool rows or the input box"
+  shown = "❯ count the lines\n\n● Read(notes.txt)\n  ⎿  Read 4 lines\n\n● There are three lines:\n  alpha, beta\n  and gamma\n\n✻ Thinking…\n\n────────────\n❯ \n────────────\n"
+  assert_eq! \-> partial_of shown \-> Some ("There are three lines:\nalpha, beta\nand gamma".to_string ())
+  assert_eq! \-> partial_of "❯ hi\n\n● Bash(ls)\n\n────\n❯ \n" \-> None

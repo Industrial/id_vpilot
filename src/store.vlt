@@ -786,9 +786,22 @@ graph_query at token_file what = rust
               mine(Query::find([v("t"), v("said")]).when(edge(v("t"), "error", v("said")))),
           ]
       }
-      _ => return id_effect::fail(Usage("graph needs `sessions` or `turns ID`".to_string())),
+      ["messages", id] => {
+          let mine = |q: Query| {
+              q.when(kind(v("m"), "Message"))
+                  .when(edge(v("m"), "part_of", v("t")))
+                  .when(edge(v("t"), "part_of", v("s")))
+                  .when(edge(v("s"), "id", id.to_string()))
+          };
+          vec![
+              mine(Query::find([v("m"), v("at"), v("role")]).when(edge(v("m"), "at", v("at"))).when(edge(v("m"), "role", v("role")))),
+              mine(Query::find([v("m"), v("said")]).when(edge(v("m"), "text", v("said")))),
+              mine(Query::find([v("m"), v("said")]).when(edge(v("m"), "text_ref", v("said")))),
+          ]
+      }
+      _ => return id_effect::fail(Usage("graph needs `sessions`, `turns ID` or `messages ID`".to_string())),
   };
-  let sessions = what.first().map(String::as_str) == Some("sessions");
+  let mode = what.first().cloned().unwrap_or_default();
   id_effect::from_async(move || async move {
       let token = std::fs::read_to_string(&token_file).map_err(|e| Io(format!("reading {token_file}: {e}")))?;
       let mut request = format!("ws://{at}/rpc/ws").into_client_request().map_err(|e| Usage(format!("{at}: {e}")))?;
@@ -814,7 +827,13 @@ graph_query at token_file what = rust
           let mut lines: Vec<serde_json::Value> = first
               .iter()
               .map(|(k, cols)| {
-                  if sessions {
+                  if mode == "messages" {
+                      serde_json::json!({
+                          "at": cols[0], "role": cols[1],
+                          "text": rest[0].get(k).map(|c| c[0].clone()),
+                          "text_ref": rest[1].get(k).map(|c| c[0].clone()),
+                      })
+                  } else if mode == "sessions" {
                       serde_json::json!({
                           "id": cols[0], "dir": cols[1], "backend": cols[2],
                           "runs_on": rest[0].get(k).map(|c| c[0].clone()),
@@ -830,7 +849,7 @@ graph_query at token_file what = rust
                   }
               })
               .collect();
-          lines.sort_by_key(|l| l.to_string());
+          lines.sort_by_key(|l| (l["at"].as_i64().unwrap_or(0), l.to_string()));
           for l in lines {
               println!("{l}");
           }

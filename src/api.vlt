@@ -13,6 +13,10 @@
 --   {"op":"screen","id":I}
 --   {"op":"watch","id":I,"screen":true|false?}
 --   {"op":"stop","id":I}
+--   {"op":"interrupt","id":I}                 (Esc: the running turn ends)
+--   {"op":"input","id":I,"text":T,"attachments":[PATH..]?}  (send, with each path as @PATH)
+--   A prompt sent while a turn runs is queued: held, and sent when the input
+--   box is back ({"queued":N}; the graph shows it as a Pending).
 --
 -- A response is {"ok":true,...} or {"ok":false,"error":E}.
 
@@ -38,6 +42,8 @@ pub data Request
   | Show String
   | Watch String bool
   | Stop String
+  | Interrupt String
+  | Input String String (Vec String)
 
 field : &Value -> &str -> Result String String
 field v key =
@@ -61,6 +67,8 @@ request_of v =
   | op == "screen" = Ok $ Request::Show ((field v "id")?)
   | op == "watch"  = Ok $ Request::Watch ((field v "id")?) $ flag v "screen"
   | op == "stop"   = Ok $ Request::Stop ((field v "id")?)
+  | op == "interrupt" = Ok $ Request::Interrupt ((field v "id")?)
+  | op == "input"  = Ok $ Request::Input ((field v "id")?) ((field v "text")?) (strings_of ((v.get "attachments").unwrap_or (&Value::Null)))
   | _              = Err "unknown op \"{op}\""
 
 -- The backend a start names, else `vm` when it gives a slot, else `host`.
@@ -128,6 +136,8 @@ request_json r =
   | r is Request::Show id       = json!({"op": "screen", "id": id})
   | r is Request::Watch id s    = json!({"op": "watch", "id": id, "screen": s})
   | r is Request::Stop id       = json!({"op": "stop", "id": id})
+  | r is Request::Interrupt id  = json!({"op": "interrupt", "id": id})
+  | r is Request::Input id t a  = json!({"op": "input", "id": id, "text": t, "attachments": a})
 
 pub ok_with : Value -> Value
 ok_with fields =
@@ -150,11 +160,14 @@ pub data Event
   | Failed String
   | Screen String
   | Ended String
+  | Partial String
 
 -- StateIs: the state's name. Hooked: a hook event's name and its detail line.
 -- Reply: assistant text from the transcript. Failed: the API error that
 -- ended a turn (no reply follows). Screen: the terminal's text.
 -- Ended: the session is over, and why.
+-- Partial: the assistant text the screen shows while a turn runs (not
+-- kept in the history; the reply follows).
 
 pub event_json : &str -> u64 -> &Event -> Value
 event_json session at_ms e =
@@ -164,6 +177,7 @@ event_json session at_ms e =
   | e is Event::Failed message   = json!({"session": session, "at_ms": at_ms, "event": "error", "message": message})
   | e is Event::Screen text     = json!({"session": session, "at_ms": at_ms, "event": "screen", "text": text})
   | e is Event::Ended why       = json!({"session": session, "at_ms": at_ms, "event": "end", "reason": why})
+  | e is Event::Partial text    = json!({"session": session, "at_ms": at_ms, "event": "partial", "text": text})
 
 -- Whether a watcher wants the event: screens only when asked for.
 pub wanted : bool -> &Event -> bool
@@ -226,3 +240,15 @@ test "responses and events"
   assert_eq! \-> event_json "v1" 5 (&Event::Reply ("OK".to_string ())) \-> json!({"session": "v1", "at_ms": 5, "event": "reply", "text": "OK"})
   assert! \-> !(wanted false (&Event::Screen (String::new ())))
   assert! \-> wanted false (&Event::Reply (String::new ()))
+
+-- A prompt with its attachments: each path as an `@PATH` mention, Claude
+-- Code's own way of attaching a file (an image too).
+pub attached : &str -> &[String] -> String
+attached text paths =
+  mentions = (paths.iter ().map (\p -> " @{p}")).collect () : String
+  "{text}{mentions}"
+
+test "an input's attachments are @ mentions after its text"
+  assert_eq! \-> attached "look" (&["/w/a.png".to_string (), "/w/b.rs".to_string ()]) \-> "look @/w/a.png @/w/b.rs"
+  assert_eq! \-> parse_request (&json!({"op": "input", "id": "v1", "text": "t", "attachments": ["/a"]}).to_string ()) \-> Ok (Request::Input ("v1".to_string ()) ("t".to_string ()) (["/a".to_string ()].to_vec ()))
+  assert_eq! \-> parse_request (&json!({"op": "interrupt", "id": "v1"}).to_string ()) \-> Ok (Request::Interrupt ("v1".to_string ()))
