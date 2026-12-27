@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.5.0 (2026-12-27)
+
+- The whole transcript in the graph: each session's Claude Code transcript is
+  read as it grows and written as statements: Message (role, text), Thinking,
+  ToolResult, Subagent (from Task/Agent calls), Todo (the latest TodoWrite
+  list), Usage per turn (tokens and a list-price cost estimate), File (read /
+  edited, part of its Repository), Command (ran), URL (fetched), Commit
+  (committed / pushed) and PullRequest (opened), read off `git commit`,
+  `git push` and `gh pr create` output. ToolCall gains its input, output,
+  status and Bash exit code. Existing kinds are unchanged.
+- Long text (over 1024 bytes) is kept beside the graph by its SHA-256
+  (`blobs/HEX`, `*_ref` statements) and served at `GET /blobs/HEX` behind the
+  graph's bearer token.
+- `partial` watch events: the assistant text the screen shows while a turn
+  runs, at most every 100 ms.
+- `interrupt` (op and verb): Esc; the turn ends as `interrupted`.
+- A prompt sent while a turn runs is queued and typed when the input box is
+  back (`{"queued":N}`, a Pending in the graph); `input` op and
+  `send --attach PATH` add files as `@PATH` mentions.
+- `vpilot graph messages ID`.
+- Fixed: a VM session started from HOST_REPO cloned vagent's default
+  repository. HOST_REPO now always goes to vagent as `--host-repo`, and
+  without `--repo` the guest clones its origin remote (in https form).
+
 ## 0.4.0 (2026-12-27)
 
 - The daemon's graph: every session's facts as statements in an
