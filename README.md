@@ -224,7 +224,7 @@ end, and writes the whole conversation in:
 | `Subagent` | `part_of` → Turn, `description`, `agent_type`, `text` or `text_ref` (its prompt), `agent_id`; `spawned` from its Task/Agent ToolCall. Its own transcript (0.6) is read like the session's: its `Message`, `Thinking`, `ToolCall` (with their `ToolResult`s, `File`s, `Command`s, …) and `Usage` are `part_of` the Subagent, not the Turn (a subagent inside a subagent is `part_of` its parent Subagent) |
 | `Todo` | `part_of` → Session, `items` (the TodoWrite list, JSON), `done`, `total` (int; the latest list: each one replaces the last) |
 | `Usage` | `part_of` → Turn, `model`, `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens`, `cost_micros` (an estimate at list prices, in millionths of a dollar; absent for a model vpilot has no price for). One per turn, each model call counted once |
-| `File` | `path`, `part_of` → Repository (the longest repository path it is under) |
+| `File` | `path`, `part_of` → Repository (the longest repository path it is under). `path` is the host's: a VM session's guest clone path `/work/repo/REL` is stored as `REPO/REL`, REPO its Repository's `path` (HOST_REPO, the host directory; or, started without one, the clone URL), so host and VM sessions of one repository share their File entities (0.6) |
 | `Command` | `text` or `text_ref` (a Bash command; the same text is the same Command) |
 | `URL` | `url` |
 | `Commit` | `sha`, `subject`; `Session` `committed` / `pushed` → Commit (read off `git commit` / `git push` output) |
