@@ -20,6 +20,7 @@ import serde_json::Value
 
 import crate::api::Request
 import crate::backend::{BackendTool, host}
+import crate::vm::vm
 import crate::cli::{Command, DaemonOptions, USAGE, defaults, parse_args}
 import crate::common::VpilotError
 import crate::common::VpilotError::Usage
@@ -40,7 +41,8 @@ daemon_for o exe =
     policy = default_policy (),
   }
   facts = facts_for $ &o.facts
-  daemon_of config ([BackendTool (Arc::new (host (o.state_dir.clone ()) ("git".to_string ())))].to_vec ()) facts (ClockTool (Arc::new SystemClock))
+  backends = [BackendTool (Arc::new (host (o.state_dir.clone ()) ("git".to_string ()))), BackendTool (Arc::new (vm (o.vagent.clone ())))].to_vec ()
+  daemon_of config backends facts (ClockTool (Arc::new SystemClock))
 
 facts_for : &Option String -> Facts
 facts_for path =

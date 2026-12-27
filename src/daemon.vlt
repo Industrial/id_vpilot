@@ -67,6 +67,7 @@ pub data Live
   pub watchers       (Vec (u64, Queue (u64, Event)))
   pub transcript     String
   pub offset         usize
+  pub hook_offset    usize
   pub claude_session String
   pub last_text      String
   pub snapshot_ms    u64
@@ -292,7 +293,7 @@ transcribed_now d c =
   at = with_live (&c) (\l -> (l.transcript.clone (), l.offset))
   | at is Some (path, offset) && !path.is_empty () =
     c2 = c.clone ()
-    (c.backend.0.transcript path offset).flat_map (move \got -> told d c2 got)
+    (c.backend.0.transcript (c.launch.clone ()) path offset).flat_map (move \got -> told d c2 got)
   | _ = succeed 0
 
 -- Lazy: nothing happens until the effect runs.
@@ -367,11 +368,50 @@ pumped d c got =
   | got is Some bytes = output d c bytes
   | _                 = fail $ Closed $ "the terminal closed".to_string ()
 
--- The session's use: the terminal, pumped until claude has gone.
+-- The session's use: the terminal, pumped until claude has gone; beside it,
+-- the backend's hook relay, read until then.
 used : Daemon -> Cell -> Effect () VpilotError HNil
 used d c =
+  d2 = d.clone ()
+  c2 = c.clone ()
   repeated = Effect::repeat (move \-> pump (d.clone ()) (c.clone ())) (Schedule::forever ())
-  (repeated.map (\_ -> ())).catch (\e -> ended_ok e)
+  pumping = (repeated.map (\_ -> ())).catch (\e -> ended_ok e)
+  pumping.race_first (relaying d2 c2)
+
+-- How often a relayed backend's hook file is read.
+pub const RELAY_MS : u64 = 100
+
+-- The backend's relayed hook events, every RELAY_MS, as long as the session
+-- runs. A backend whose hooks reach the hook socket has no relay: this then
+-- waits for the session's end, so the terminal decides when the use is over.
+relaying : Daemon -> Cell -> Effect () VpilotError HNil
+relaying d c =
+  c2 = c.clone ()
+  repeated = Effect::repeat (move \-> relayed (d.clone ()) (c.clone ())) (Schedule::spaced (Duration::from_millis RELAY_MS))
+  (repeated.map (\_ -> ())).catch (move \_ -> (c2.done.wait ()).widen ())
+
+-- One read of the relay: each new event applied. A read that fails (the
+-- share is the guest's) is tried again next time; no relay ends the reading.
+relayed : Daemon -> Cell -> Effect () VpilotError HNil
+relayed d c =
+  offset = (with_live (&c) (\l -> l.hook_offset)).unwrap_or 0
+  c2 = c.clone ()
+  read = (c.backend.0.hooks (c.launch.clone ()) offset).catch (move \_ -> succeed (Some (Vec::new (), offset)))
+  read.flat_map (move \got -> relayed_lines d c2 got)
+
+relayed_lines : Daemon -> Cell -> Option (Vec String, usize) -> Effect () VpilotError HNil
+relayed_lines d c got =
+  | got is None = fail $ Closed $ "no relay".to_string ()
+  | got is Some (lines, next) =
+    with_live (&c) (move \l -> relay_moved l next)
+    events = (lines.iter ().filter_map (\line -> (crate::event::parse_hook line).ok ())).collect () : Vec HookEvent
+    steps = (events.into_iter ().map (\ev -> (hooked (d.clone ()) (c.clone ()) ev).catch (\_ -> succeed (())))).collect () : Vec (Effect () VpilotError HNil)
+    (all steps Concurrency::Sequential).map (\_ -> ())
+
+relay_moved : &mut Live -> usize -> ()
+relay_moved l next =
+  l.hook_offset := next
+  ()
 
 ended_ok : VpilotError -> Effect () VpilotError HNil
 ended_ok e =
@@ -406,6 +446,7 @@ launch_of d s =
     id = id.clone (),
     dir = s.dir.clone (),
     branch = s.branch.clone (),
+    vm = s.vm.clone (),
     backend = s.backend.clone (),
     claude = d.config.claude.clone (),
     args = s.args.clone (),
@@ -423,6 +464,7 @@ fresh_live = Live {
   watchers = Vec::new (),
   transcript = String::new (),
   offset = 0,
+  hook_offset = 0,
   claude_session = String::new (),
   last_text = String::new (),
   snapshot_ms = 0,
@@ -507,7 +549,8 @@ summary_of : &Cell -> Value
 summary_of c =
   got = with_live c (\l -> (state_name (&l.state), l.claude_session.clone (), l.transcript.clone (), pending_of (&l.state)))
   (state, claude, transcript, pending) = got.unwrap_or ((state_name (&State::Stopped (String::new ())), String::new (), String::new (), Value::Null))
-  json!({"id": c.launch.id, "dir": c.launch.dir, "backend": c.launch.backend, "state": state, "claude_session": claude, "transcript": transcript, "permission": pending})
+  slot = (c.launch.vm.clone ()).map (\g -> g.slot)
+  json!({"id": c.launch.id, "dir": c.launch.dir, "backend": c.launch.backend, "branch": c.launch.branch, "slot": slot, "state": state, "claude_session": claude, "transcript": transcript, "permission": pending})
 
 pending_of : &State -> Value
 pending_of s =
@@ -695,6 +738,7 @@ scenario sc d =
   start_req = Start {
     dir = "/w".to_string (),
     branch = None,
+    vm = None,
     backend = "scripted".to_string (),
     args = ["--model".to_string (), "haiku".to_string ()].to_vec (),
   }
@@ -766,6 +810,7 @@ test "a session that does not spawn is not listed, and its settings are released
   req = Start {
     dir = "/w".to_string (),
     branch = None,
+    vm = None,
     backend = "scripted".to_string (),
     args = Vec::new (),
   }
@@ -780,6 +825,7 @@ test "requests for an unknown session or backend say so"
   req = Start {
     dir = "/w".to_string (),
     branch = None,
+    vm = None,
     backend = "vm".to_string (),
     args = Vec::new (),
   }
@@ -795,6 +841,7 @@ live_scenario sc d =
   start_req = Start {
     dir = "/w".to_string (),
     branch = None,
+    vm = None,
     backend = "scripted".to_string (),
     args = Vec::new (),
   }
@@ -819,3 +866,56 @@ test "a watcher sees events that happen after it joins (and an unwatch not yet r
   | exit is id_effect::Exit::Success lines =
     assert_eq! \-> lines.len () \-> 2
   | exit is other = panic! \-> "no live events: {other | ?}"
+
+@cfg test
+relay_scenario : Scripted -> Arc (Mutex (Vec String)) -> Daemon -> Effect (Vec String, Vec Value) VpilotError HNil
+relay_scenario sc relay d =
+  out = sc.term.output.clone ()
+  start_req = Start {
+    dir = String::new (),
+    branch = Some $ "probe".to_string (),
+    vm = Some $ crate::launch::Guest {
+      slot = 2,
+      base = None,
+      repo = None,
+      export = false,
+    },
+    backend = "scripted".to_string (),
+    args = Vec::new (),
+  }
+  sc_lines = Arc::clone $ &sc.lines
+  transcript = fixture "transcripts/ok.jsonl"
+  effect!
+    let push = |lines: Vec<String>| { if let Ok(mut r) = relay.lock() { r.extend(lines); } };
+    let relayed_hook = |name: &str| fixture(&format!("hooks/{name}.json"));
+    let tick = || sleep::<VpilotError, HNil>(Duration::from_millis(250));
+    let started = ~start(d.clone(), start_req);
+    let id = started["id"].as_str().unwrap_or_default().to_string();
+    let mut seen: Vec<String> = Vec::new();
+    ~out.offer::<VpilotError, HNil>(frame("idle"));
+    ~tick();
+    push(vec![relayed_hook("ok-SessionStart").replace('\n', ""), relayed_hook("ok-UserPromptSubmit").replace('\n', "")]);
+    ~tick();
+    seen.push(state_now(&d, &id));
+    if let Ok(mut l) = sc_lines.lock() { *l = transcript.lines().map(|s| s.to_string()).collect(); }
+    push(vec!["not json".to_string(), relayed_hook("ok-Stop").replace('\n', "")]);
+    ~tick();
+    ~tick();
+    seen.push(state_now(&d, &id));
+    let (_w, history, _live) = ~watch(d.clone(), id.clone(), false);
+    ~out.offer::<VpilotError, HNil>(None);
+    ~tick();
+    seen.push(state_now(&d, &id));
+    (seen, history)
+
+test "a backend that relays its hooks through a file drives the session as the hook socket does"
+  relay = Arc::new $ Mutex::new $ Vec::new ()
+  mut sc = scripted ()
+  sc.relay := Some $ Arc::clone $ &relay
+  d = world (sc.clone ()) (Recorded::default ())
+  exit = id_effect::testing::run_test (relay_scenario (sc.clone ()) relay d)
+  | exit is id_effect::Exit::Success (seen, history) =
+    assert_eq! \-> seen \-> ["running".to_string (), "idle".to_string (), "stopped".to_string ()].to_vec ()
+    assert! \-> history.iter ().any (\e -> e["event"] == "hook" && e["hook"] == "SessionStart")
+    assert! \-> history.iter ().any (\e -> e["event"] == "reply" && e["text"] == "OK")
+  | exit is other = panic! \-> "the relayed session failed: {other | ?}"

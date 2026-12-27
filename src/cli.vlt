@@ -1,9 +1,10 @@
 -- The command line.
 --
---   vpilot daemon [--socket P] [--hook-socket P] [--claude PROG] [--state-dir D] [--runtime-dir D] [--facts FILE]
+--   vpilot daemon [--socket P] [--hook-socket P] [--claude PROG] [--vagent PROG] [--state-dir D] [--runtime-dir D] [--facts FILE]
 --   vpilot hook --socket P --session ID          (run by Claude Code's hooks)
 --   vpilot [--socket P] ls
---   vpilot [--socket P] start DIR [--branch B] [--backend NAME] [-- CLAUDE_ARGS...]
+--   vpilot [--socket P] start DIR [--branch B] [--backend host] [-- CLAUDE_ARGS...]
+--   vpilot [--socket P] start [HOST_REPO] --slot N --branch B [--base REF] [--repo URL] [--export] [-- CLAUDE_ARGS...]
 --   vpilot [--socket P] send ID TEXT...
 --   vpilot [--socket P] answer ID allow|deny
 --   vpilot [--socket P] keys ID KEY...            (enter, esc, up, down, tab, or text)
@@ -11,15 +12,18 @@
 --   vpilot [--socket P] watch ID [--screen]
 --   vpilot [--socket P] stop ID
 
-import crate::api::{Request, Start}
+import serde_json::{Value, json}
 
-pub const USAGE : &str = "usage: vpilot daemon [--socket P] [--hook-socket P] [--claude PROG] [--state-dir D] [--runtime-dir D] [--facts FILE]\n       vpilot [--socket P] ls\n       vpilot [--socket P] start DIR [--branch B] [--backend host] [-- CLAUDE_ARGS...]\n       vpilot [--socket P] send ID TEXT...\n       vpilot [--socket P] answer ID allow|deny\n       vpilot [--socket P] keys ID KEY...   (enter, esc, up, down, tab, or text)\n       vpilot [--socket P] screen ID\n       vpilot [--socket P] watch ID [--screen]\n       vpilot [--socket P] stop ID\n       vpilot hook --socket P --session ID  (what Claude Code's hooks run)\n  daemon  drive claude sessions; serve the API on --socket ($XDG_RUNTIME_DIR/vpilot/api.sock)\n  ls      the sessions and their states\n  start   claude in DIR (or a new worktree of DIR on --branch), typed for and read by the daemon\n  send    a prompt; answer  the pending permission prompt; keys  raw keys\n  screen  the terminal as it is; watch  the session's events as JSON lines; stop  /exit, then hang up"
+import crate::api::{Request, start_of}
+
+pub const USAGE : &str = "usage: vpilot daemon [--socket P] [--hook-socket P] [--claude PROG] [--vagent PROG] [--state-dir D] [--runtime-dir D] [--facts FILE]\n       vpilot [--socket P] ls\n       vpilot [--socket P] start DIR [--branch B] [--backend host] [-- CLAUDE_ARGS...]\n       vpilot [--socket P] start [HOST_REPO] --slot N --branch B [--base REF] [--repo URL] [--export] [-- CLAUDE_ARGS...]\n       vpilot [--socket P] send ID TEXT...\n       vpilot [--socket P] answer ID allow|deny\n       vpilot [--socket P] keys ID KEY...   (enter, esc, up, down, tab, or text)\n       vpilot [--socket P] screen ID\n       vpilot [--socket P] watch ID [--screen]\n       vpilot [--socket P] stop ID\n       vpilot hook --socket P --session ID  (what Claude Code's hooks run)\n  daemon  drive claude sessions; serve the API on --socket ($XDG_RUNTIME_DIR/vpilot/api.sock)\n  ls      the sessions and their states\n  start   claude in DIR (or a new worktree of DIR on --branch), typed for and read by the daemon;\n          with --slot, in vagent's microVM N on a new branch B (--export pushes it from HOST_REPO)\n  send    a prompt; answer  the pending permission prompt; keys  raw keys\n  screen  the terminal as it is; watch  the session's events as JSON lines; stop  /exit, then hang up"
 
 @derive Debug Clone PartialEq Eq
 pub data DaemonOptions
   pub socket      String
   pub hook_socket String
   pub claude      String
+  pub vagent      String
   pub state_dir   String
   pub runtime_dir String
   pub facts       (Option String)
@@ -41,6 +45,7 @@ defaults runtime state home =
     socket = "{run}/api.sock",
     hook_socket = "{run}/hook.sock",
     claude = "claude".to_string (),
+    vagent = "vagent".to_string (),
     state_dir = st,
     runtime_dir = run,
     facts = None,
@@ -50,6 +55,17 @@ value : Option (&String) -> &str -> Result String String
 value v flag =
   | v is Some s = Ok $ s.clone ()
   | v is None   = Err "{flag} needs a value"
+
+slot_of : String -> Result u32 String
+slot_of s = (s.parse ()).map_err (\_ -> "--slot {s}: not a slot number")
+
+-- The fields that were given (a null field is one that was not).
+without_nulls : Value -> Value
+without_nulls v = rust
+  match v {
+      Value::Object(m) => Value::Object(m.into_iter().filter(|(_, x)| !x.is_null()).collect()),
+      other => other,
+  }
 
 -- A key by name, or the text itself.
 pub key_of : &str -> String
@@ -68,7 +84,11 @@ parse_args args base =
   mut words = Vec::new ()
   mut passthrough = Vec::new ()
   mut branch = None
-  mut backend = "host".to_string ()
+  mut backend = None
+  mut slot = None
+  mut base = None
+  mut repo = None
+  mut export = false
   mut screens = false
   mut session = String::new ()
   mut rest = false
@@ -88,7 +108,12 @@ parse_args args base =
     | a.as_str () is "--facts"      = o.facts := Some (value (it.next ()) "--facts")?
     | a.as_str () is "--runtime-dir" = o.runtime_dir := (value (it.next ()) "--runtime-dir")?
     | a.as_str () is "--branch"     = branch := Some (value (it.next ()) "--branch")?
-    | a.as_str () is "--backend"    = backend := (value (it.next ()) "--backend")?
+    | a.as_str () is "--backend"    = backend := Some (value (it.next ()) "--backend")?
+    | a.as_str () is "--slot"       = slot := Some (slot_of ((value (it.next ()) "--slot")?))?
+    | a.as_str () is "--base"       = base := Some (value (it.next ()) "--base")?
+    | a.as_str () is "--repo"       = repo := Some (value (it.next ()) "--repo")?
+    | a.as_str () is "--export"     = export := true
+    | a.as_str () is "--vagent"     = o.vagent := (value (it.next ()) "--vagent")?
     | a.as_str () is "--session"    = session := (value (it.next ()) "--session")?
     | a.as_str () is "--screen"     = screens := true
     | a.starts_with "--"            =
@@ -102,12 +127,10 @@ parse_args args base =
   | verb == "hook" && session.is_empty () = Err $ "hook needs --session".to_string ()
   | verb == "hook"   = Ok $ Command::Hook (o.socket.clone ()) session
   | verb == "ls"     = client Request::List
-  | verb == "start"  = client $ Request::Begin (Start {
-    dir = (need 1 "a directory")?,
-    branch,
-    backend,
-    args = passthrough,
-  })
+  | verb == "start"  =
+    dir = (words.get 1).cloned ()
+    fields = json!({"dir": dir, "branch": branch, "backend": backend, "slot": slot, "base": base, "repo": repo, "export": export, "args": passthrough})
+    client $ Request::Begin ((start_of (&without_nulls fields))?)
   | verb == "send"   =
     id = (need 1 "a session")?
     text = ((words.iter ().skip 2).cloned ().collect ()) : Vec String
@@ -145,13 +168,32 @@ test "the defaults live under the runtime and state directories"
 
 test "start passes everything after -- to claude"
   got = parse_args (&strs (&["start", "/w", "--branch", "b", "--", "--model", "haiku"])) (opts ())
-  expected = Command::Client ("/run/user/1/vpilot/api.sock".to_string ()) (Request::Begin (Start {
+  expected = Command::Client ("/run/user/1/vpilot/api.sock".to_string ()) (Request::Begin (crate::api::Start {
     dir = "/w".to_string (),
     branch = Some $ "b".to_string (),
     backend = "host".to_string (),
     args = strs (&["--model", "haiku"]),
+    vm = None,
   }))
   assert_eq! \-> got \-> Ok expected
+
+test "start --slot is a vm session on a new branch"
+  got = parse_args (&strs (&["start", "--slot", "2", "--branch", "probe", "--base", "dev", "--", "--model", "haiku"])) (opts ())
+  expected = Command::Client ("/run/user/1/vpilot/api.sock".to_string ()) (Request::Begin (crate::api::Start {
+    dir = String::new (),
+    branch = Some $ "probe".to_string (),
+    backend = "vm".to_string (),
+    args = strs (&["--model", "haiku"]),
+    vm = Some $ crate::launch::Guest {
+      slot = 2,
+      base = Some $ "dev".to_string (),
+      repo = None,
+      export = false,
+    },
+  }))
+  assert_eq! \-> got \-> Ok expected
+  assert! \-> (parse_args (&strs (&["start", "--slot", "x", "--branch", "b"])) (opts ())).is_err ()
+  assert! \-> (parse_args (&strs (&["start", "--slot", "2"])) (opts ())).is_err ()
 
 test "client verbs"
   s = "/s".to_string ()

@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+- The VM backend: `start --slot N --branch B [--base REF] [--repo URL]
+  [--export]` (API: `slot`, `base`, `repo`, `export`; `vm` is the default
+  backend with a slot) runs the session in vagent's microVM N through
+  `vagent run --tty`. Hooks relay through `/work/.vpilot/hooks.jsonl` on the
+  guest's share; transcripts are read from the share. Everything on the share
+  is untrusted: no link followed, regular files only, bounded lines.
+- `vpilot daemon --vagent PROG`; the NixOS module's `vagent` option.
+- `list` shows each session's `branch` and `slot`.
+- The `Backend` capability gains `hooks` (a relayed backend's events), and
+  `transcript` takes the launch.
+
 ## 0.1.0 (2026-12-27)
 
 - `vpilot daemon`: starts the real interactive `claude` in PTYs it owns, gets
