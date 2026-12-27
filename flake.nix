@@ -23,9 +23,13 @@
       id_vpilot = final.callPackage ./nix/package.nix {};
     };
 
+    nixosModules.default = import ./nix/module.nix self;
+
     checks = forAllSystems (pkgs: {
       # The package builds with its tests on (nix/package.nix: doCheck).
       package = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
+      # The module on a VM: the user service, its socket, a session with a stand-in claude.
+      module = pkgs.testers.runNixOSTest (import ./nix/test.nix self);
     });
 
     formatter = forAllSystems (pkgs: pkgs.alejandra);

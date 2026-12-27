@@ -1,0 +1,103 @@
+# services.id_vpilot: the vpilot daemon as a systemd *user* service.
+#
+# Every user session gets `vpilot.service` (enable it for the operator with
+# `systemctl --user enable --now vpilot`, or set `autoStart`). It serves the
+# API on `socket` (default `$XDG_RUNTIME_DIR/vpilot/api.sock`) and starts
+# `claude` in PTYs of its own, as the user, with the user's own Claude Code
+# login and settings.
+self: {
+  config,
+  lib,
+  pkgs,
+  ...
+}: let
+  cfg = config.services.id_vpilot;
+  args =
+    [
+      "daemon"
+      "--socket"
+      cfg.socket
+      "--hook-socket"
+      cfg.hookSocket
+      "--claude"
+      cfg.claude
+    ]
+    ++ lib.optionals (cfg.facts != null) ["--facts" cfg.facts];
+in {
+  options.services.id_vpilot = {
+    enable = lib.mkEnableOption "vpilot, a daemon that drives interactive Claude Code sessions for its user";
+
+    package = lib.mkOption {
+      type = lib.types.package;
+      default = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
+      defaultText = lib.literalExpression "id_vpilot.packages.\${system}.default";
+      description = "The id_vpilot package (binary `vpilot`).";
+    };
+
+    claude = lib.mkOption {
+      type = lib.types.str;
+      default = "claude";
+      example = lib.literalExpression ''"''${pkgs.claude-code}/bin/claude"'';
+      description = "The `claude` program the daemon starts: a name looked up on the service's PATH, or an absolute path.";
+    };
+
+    socket = lib.mkOption {
+      type = lib.types.str;
+      default = "%t/vpilot/api.sock";
+      description = "The API socket (`%t` is the user's runtime directory). Only the user can reach it (0600 in a 0700 directory).";
+    };
+
+    hookSocket = lib.mkOption {
+      type = lib.types.str;
+      default = "%t/vpilot/hook.sock";
+      description = "The socket the sessions' hooks (`vpilot hook`) write their events to.";
+    };
+
+    facts = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      example = "%h/.local/state/vpilot/facts.jsonl";
+      description = "A JSONL file the daemon appends session facts to (sessions, turns, tool calls, permission requests). Null: no facts.";
+    };
+
+    path = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [
+        "/run/wrappers/bin"
+        "%h/.nix-profile/bin"
+        "/etc/profiles/per-user/%u/bin"
+        "/nix/var/nix/profiles/default/bin"
+        "/run/current-system/sw/bin"
+      ];
+      description = "The service's PATH: what claude and its tools find, as in the user's own shell.";
+    };
+
+    autoStart = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = "Start the daemon with every user session (`default.target`).";
+    };
+  };
+
+  config = lib.mkIf cfg.enable {
+    environment.systemPackages = [cfg.package];
+
+    systemd.user.services.vpilot = {
+      description = "vpilot: drive interactive Claude Code sessions";
+      wantedBy = lib.optionals cfg.autoStart ["default.target"];
+      environment.PATH = lib.mkForce (lib.concatStringsSep ":" cfg.path);
+      serviceConfig = {
+        Type = "simple";
+        ExecStart = "${lib.getExe cfg.package} ${lib.escapeShellArgs args}";
+        # vpilot stops its sessions (and removes its sockets) on SIGINT, and
+        # exits 130 for it (id_effect_cli's exit for an interrupt): a clean stop.
+        KillSignal = "SIGINT";
+        SuccessExitStatus = "130";
+        TimeoutStopSec = "30s";
+        Restart = "on-failure";
+        RestartSec = "5s";
+        UMask = "0077";
+      };
+    };
+  };
+}
