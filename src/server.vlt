@@ -1,0 +1,227 @@
+-- The daemon's two Unix sockets, and the client's end of the API one.
+--
+--   api.sock   one request line per connection; one response line, or for
+--              `watch` one line per event until the session ends
+--   hook.sock  `vpilot hook` connects, writes one envelope line, leaves
+--
+-- Both sockets are made 0600 in a 0700 directory: only the operator reaches
+-- them. Every accepted connection is served on its own fiber, a child of the
+-- accepting one, so the daemon's end interrupts them all.
+
+import std::os::unix::fs::PermissionsExt
+import std::sync::Arc
+
+import id_effect::{Effect, HNil, Never, Schedule, fail, succeed, suspend}
+
+import serde_json::Value
+
+import crate::api::{Request, error_line, parse_request}
+import crate::common::VpilotError
+import crate::common::VpilotError::{Closed, Io, Usage}
+import crate::daemon::{Daemon, answer, ingest, keys, list, screen_of, send, start, stop, unwatch, watch}
+
+-- A connection's two halves.
+@derive Clone
+pub data Conn
+  reader (Arc (tokio::sync::Mutex (tokio::io::BufReader tokio::net::unix::OwnedReadHalf)))
+  writer (Arc (tokio::sync::Mutex tokio::net::unix::OwnedWriteHalf))
+
+conn_of : tokio::net::UnixStream -> Conn
+conn_of s = rust
+  let (r, w) = s.into_split();
+  Conn {
+      reader: Arc::new(tokio::sync::Mutex::new(tokio::io::BufReader::new(r))),
+      writer: Arc::new(tokio::sync::Mutex::new(w)),
+  }
+
+-- The next line; None at the end of the stream.
+pub read_line : Conn -> Effect (Option String) VpilotError HNil
+read_line c = rust
+  id_effect::from_async(move || async move {
+      use tokio::io::AsyncBufReadExt;
+      let mut line = String::new();
+      let mut r = c.reader.lock().await;
+      match r.read_line(&mut line).await {
+          Ok(0) => Ok(None),
+          Ok(_) => Ok(Some(line.trim_end().to_string())),
+          Err(e) => Err(Io(format!("reading a connection: {e}"))),
+      }
+  })
+
+pub write_line : Conn -> Value -> Effect () VpilotError HNil
+write_line c v = rust
+  id_effect::from_async(move || async move {
+      use tokio::io::AsyncWriteExt;
+      let mut w = c.writer.lock().await;
+      let line = format!("{v}\n");
+      w.write_all(line.as_bytes()).await.map_err(|e| Closed(format!("writing a connection: {e}")))?;
+      w.flush().await.map_err(|e| Closed(format!("writing a connection: {e}")))
+  })
+
+-- A socket at `path`: a stale one removed, its directory made 0700, the
+-- socket itself 0600. Inside `from_async`: binding needs the reactor.
+pub bound : String -> Effect (Arc tokio::net::UnixListener) VpilotError HNil
+bound path = rust
+  id_effect::from_async(move || async move {
+      let p = std::path::Path::new(&path);
+      if let Some(dir) = p.parent() {
+          std::fs::create_dir_all(dir).map_err(|e| Io(format!("creating {}: {e}", dir.display())))?;
+          std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).map_err(|e| Io(format!("chmod {}: {e}", dir.display())))?;
+      }
+      if std::os::unix::net::UnixStream::connect(&path).is_ok() {
+          return Err(Usage(format!("{path}: a daemon is listening there already")));
+      }
+      let _ = std::fs::remove_file(&path);
+      let l = tokio::net::UnixListener::bind(&path).map_err(|e| Io(format!("binding {path}: {e}")))?;
+      std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).map_err(|e| Io(format!("chmod {path}: {e}")))?;
+      Ok(Arc::new(l))
+  })
+
+accepted : Arc tokio::net::UnixListener -> Effect Conn VpilotError HNil
+accepted l = rust
+  id_effect::from_async(move || async move {
+      let (s, _) = l.accept().await.map_err(|e| Io(format!("accepting: {e}")))?;
+      Ok(conn_of(s))
+  })
+
+said : String -> Effect () Never HNil
+said line = suspend $ move \->
+  eprintln! \-> "vpilot: {line}"
+  succeed (())
+
+-- One API request, answered.
+answered : Daemon -> Conn -> Request -> Effect () VpilotError HNil
+answered d c r =
+  | r is Request::Watch id screens = watched d c id screens
+  | _                              =
+    c2 = c.clone ()
+    c3 = c.clone ()
+    ((replied d r).flat_map (move \v -> write_line c2 v)).catch (move \e -> refused c3 e)
+
+refused : Conn -> VpilotError -> Effect () VpilotError HNil
+refused c e =
+  | e is Closed _ = fail e
+  | _             = write_line c $ error_line $ &e.to_string ()
+
+replied : Daemon -> Request -> Effect Value VpilotError HNil
+replied d r =
+  | r is Request::List          = list d
+  | r is Request::Begin s       = start d s
+  | r is Request::Send id text  = send d id text
+  | r is Request::Answer id a   = answer d id a
+  | r is Request::Keys id k     = keys d id k
+  | r is Request::Show id       = screen_of d id
+  | r is Request::Stop id       = stop d id
+  | _                           = fail $ Usage $ "watch is a stream".to_string ()
+
+-- watch: the history, then the live events, until the session ends or the
+-- client leaves; either way the watcher is dropped.
+watched : Daemon -> Conn -> String -> bool -> Effect () VpilotError HNil
+watched d c id screens =
+  c2 = c.clone ()
+  d2 = d.clone ()
+  sid = id.clone ()
+  ((watch d id screens).catch (move \e -> (refused c2 e).flat_map (\_ -> fail (Closed (String::new ()))))).flat_map (move \got -> streamed d2 c sid got)
+
+streamed : Daemon -> Conn -> String -> (u64, Vec Value, id_effect::Stream Value VpilotError HNil) -> Effect () VpilotError HNil
+streamed d c id got =
+  (w, history, live) = got
+  c2 = c.clone ()
+  c3 = c.clone ()
+  past = id_effect::all ((history.into_iter ().map (\v -> write_line (c2.clone ()) v)).collect () : Vec (Effect () VpilotError HNil)) id_effect::Concurrency::Sequential
+  following = (past.flat_map (move \_ -> live.run_for_each (move \v -> write_line (c3.clone ()) v)))
+  following.ensuring $ unwatch d id w
+
+-- One API connection: a request line, answered. A client that leaves early is
+-- not an error.
+served : Daemon -> Conn -> Effect () Never HNil
+served d c =
+  c2 = c.clone ()
+  ((read_line c).flat_map (move \got -> dispatched d c2 got)).catch (\e -> quiet e)
+
+dispatched : Daemon -> Conn -> Option String -> Effect () VpilotError HNil
+dispatched d c got =
+  | got is None      = succeed (())
+  | got is Some line =
+    | parse_request (&line) is Ok r  = answered d c r
+    | parse_request (&line) is Err e = write_line c $ error_line $ &e
+
+quiet : VpilotError -> Effect () Never HNil
+quiet e =
+  | e is Closed _ = succeed (())
+  | _             = said $ e.to_string ()
+
+-- The API socket, served until the daemon ends.
+pub serve_api : Daemon -> Arc tokio::net::UnixListener -> Effect () VpilotError HNil
+serve_api d l =
+  one = move \-> api_once (d.clone ()) (l.clone ())
+  (Effect::repeat one (Schedule::forever ())).map (\_ -> ())
+
+api_once : Daemon -> Arc tokio::net::UnixListener -> Effect () VpilotError HNil
+api_once d l = (accepted l).flat_map (move \c -> (((served d c).fork ()).map (\_ -> ())).widen ())
+
+-- One hook connection: every line it sends, ingested. A bad line is said on
+-- stderr and skipped; it never fails the session it names.
+hooks_of : Daemon -> Conn -> Effect () Never HNil
+hooks_of d c =
+  one = move \-> hook_once (d.clone ()) (c.clone ())
+  ((Effect::repeat one (Schedule::forever ())).map (\_ -> ())).catch (\e -> quiet e)
+
+hook_once : Daemon -> Conn -> Effect () VpilotError HNil
+hook_once d c = (read_line c).flat_map (move \got -> ingest_or_end d got)
+
+ingest_or_end : Daemon -> Option String -> Effect () VpilotError HNil
+ingest_or_end d got =
+  | got is Some line = (ingest d line).catch (\e -> (said ("hook: {e}")).widen ())
+  | _                = fail $ Closed $ String::new ()
+
+-- The hook socket, served until the daemon ends.
+pub serve_hooks : Daemon -> Arc tokio::net::UnixListener -> Effect () VpilotError HNil
+serve_hooks d l =
+  one = move \-> hooks_once (d.clone ()) (l.clone ())
+  (Effect::repeat one (Schedule::forever ())).map (\_ -> ())
+
+hooks_once : Daemon -> Arc tokio::net::UnixListener -> Effect () VpilotError HNil
+hooks_once d l = (accepted l).flat_map (move \c -> (((hooks_of d c).fork ()).map (\_ -> ())).widen ())
+
+-- The client's connection to the API socket.
+connected : String -> Effect Conn VpilotError HNil
+connected socket = rust
+  id_effect::from_async(move || async move {
+      let s = tokio::net::UnixStream::connect(&socket)
+          .await
+          .map_err(|e| Usage(format!("connecting to {socket}: {e} (is `vpilot daemon` running?)")))?;
+      Ok(conn_of(s))
+  })
+
+-- The lines a connection sends, as JSON, until it ends.
+answers : Conn -> id_effect::Stream Value VpilotError HNil
+answers c = id_effect::Stream::unfold_effect c (\c -> next_answer c)
+
+next_answer : Conn -> Effect (Option (Value, Conn)) VpilotError HNil
+next_answer c =
+  c2 = c.clone ()
+  (read_line c).map (move \got -> got.map (move \l -> (as_json (&l), c2)))
+
+as_json : &str -> Value
+as_json line = (((serde_json::from_str line) : Result Value serde_json::Error).ok ()).unwrap_or (Value::String (line.to_string ()))
+
+printed : Value -> Effect () VpilotError HNil
+printed v = suspend $ move \->
+  println! \-> "{v}"
+  succeed (())
+
+-- The client: one request; the one answer, or for `watch` every event
+-- printed as it comes (and nothing returned).
+pub requested : String -> Request -> Effect (Vec Value) VpilotError HNil
+requested socket r =
+  line = crate::api::request_json $ &r
+  watching = matches!(r, Request::Watch(_, _))
+  (connected socket).flat_map (move \c -> asked c line watching)
+
+asked : Conn -> Value -> bool -> Effect (Vec Value) VpilotError HNil
+asked c line watching =
+  c2 = c.clone ()
+  sent = write_line c line
+  | watching = sent.flat_map (move \_ -> ((answers c2).run_for_each (\v -> printed v)).map (\_ -> Vec::new ()))
+  | _        = sent.flat_map (move \_ -> ((answers c2).take 1).run_collect ())

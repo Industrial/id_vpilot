@@ -1,0 +1,185 @@
+-- The program: the daemon, the hook, or a client request.
+--
+--   daemon  one acquire/use/release: bind the API and hook sockets; serve
+--           both until interrupted; stop every session and remove the
+--           sockets however that ended
+--   hook    read the event Claude Code gives on stdin, hand it to the hook
+--           socket, exit 0. Nothing on stdout, ever: a hook's stdout can
+--           become context in the session
+--   client  one request to the API socket; its answer on stdout
+--
+-- Each runs under id_effect_cli's `run_main`: exit 0, or 1 with the error.
+
+import std::io::{Read, Write}
+import std::sync::Arc
+import std::time::Duration
+
+import id_effect::{Effect, HNil, Never, acquire_use_release, effect, fail, succeed, suspend}
+
+import serde_json::Value
+
+import crate::api::Request
+import crate::backend::{BackendTool, host}
+import crate::cli::{Command, DaemonOptions, USAGE, defaults, parse_args}
+import crate::common::VpilotError
+import crate::common::VpilotError::Usage
+import crate::daemon::{ClockTool, Config, Daemon, SystemClock, daemon_of, stop_all}
+import crate::event::envelope
+import crate::fact::{Facts, JsonlFacts, NoFacts}
+import crate::screen::default_policy
+import crate::server::{bound, requested, serve_api, serve_hooks}
+
+-- The daemon for its options; `exe` is this binary, which the hooks run.
+pub daemon_for : DaemonOptions -> String -> Daemon
+daemon_for o exe =
+  config = Config {
+    claude = o.claude.clone (),
+    exe,
+    hook_socket = o.hook_socket.clone (),
+    runtime_dir = o.runtime_dir.clone (),
+    policy = default_policy (),
+  }
+  facts = facts_for $ &o.facts
+  daemon_of config ([BackendTool (Arc::new (host (o.state_dir.clone ()) ("git".to_string ())))].to_vec ()) facts (ClockTool (Arc::new SystemClock))
+
+facts_for : &Option String -> Facts
+facts_for path =
+  | path is Some p = Facts $ Arc::new (JsonlFacts {
+    path = p.clone (),
+  })
+  | _              = Facts $ Arc::new NoFacts
+
+said : String -> Effect () Never HNil
+said line = suspend $ move \->
+  eprintln! \-> "vpilot: {line}"
+  succeed (())
+
+-- The sockets gone, so a later daemon binds cleanly.
+unbound : String -> String -> Effect () Never HNil
+unbound api hooks = suspend $ move \->
+  (std::fs::remove_file $ &api).ok ()
+  (std::fs::remove_file $ &hooks).ok ()
+  succeed (())
+
+-- The daemon: serve both sockets until interrupted.
+pub daemon : DaemonOptions -> Daemon -> Effect () VpilotError HNil
+daemon o d =
+  api = o.socket.clone ()
+  hooks = o.hook_socket.clone ()
+  d2 = d.clone ()
+  d3 = d.clone ()
+  shown = o.socket.clone ()
+  acquired = (bound (api.clone ())).flat_map (move \a -> (bound (hooks.clone ())).map (move \h -> (a, h)))
+  served = move \pair -> serving (d2.clone ()) (shown.clone ()) pair
+  api2 = o.socket.clone ()
+  hooks2 = o.hook_socket.clone ()
+  done = move \_pair _kind -> (stop_all (d3.clone ())).flat_map (move \_ -> unbound api2 hooks2)
+  acquire_use_release acquired served done
+
+serving : Daemon -> String -> (Arc tokio::net::UnixListener, Arc tokio::net::UnixListener) -> Effect () VpilotError HNil
+serving d shown pair = effect!
+  let (api, hooks) = pair;
+  ~said(format!("serving {shown}"));
+  let a = ~serve_api(d.clone(), api).fork();
+  let h = ~serve_hooks(d.clone(), hooks).fork();
+  ~a.join::<HNil>();
+  ~h.join::<HNil>();
+  ()
+
+-- The hook: stdin to the hook socket. Every failure is said on stderr and
+-- the hook still exits 0: a daemon that is down never blocks a session.
+pub hook_line : String -> String -> Result () String
+hook_line socket session =
+  mut text = String::new ()
+  ((std::io::stdin ().read_to_string (&mut text)).map_err (\e -> "reading stdin: {e}"))?
+  mut s = ((std::os::unix::net::UnixStream::connect (&socket)).map_err (\e -> "connecting to {socket}: {e}"))?
+  (s.set_write_timeout (Some (Duration::from_secs 5))).ok ()
+  line = "{envelope (&session) (&text)}\n"
+  (s.write_all (line.as_bytes ())).map_err (\e -> "writing to {socket}: {e}")
+
+hooked : String -> String -> Effect () Never HNil
+hooked socket session = suspend $ move \->
+  | hook_line socket session is Err e =
+    eprintln! \-> "vpilot hook: {e}"
+    succeed (())
+  | _ = succeed (())
+
+-- What `ls` prints: one session per line.
+pub table_of : &Value -> String
+table_of v =
+  rows = ((v["sessions"].as_array ()).cloned ()).unwrap_or_default ()
+  lines = (rows.iter ().map (\r -> "{r["id"].as_str ().unwrap_or ("")}\t{r["state"].as_str ().unwrap_or ("")}\t{r["backend"].as_str ().unwrap_or ("")}\t{r["dir"].as_str ().unwrap_or ("")}")).collect () : Vec String
+  "ID\tSTATE\tBACKEND\tDIR\n{lines.join "\n"}"
+
+-- What a client prints for the daemon's answers, or the refusal.
+pub output_of : bool -> &[Value] -> Result (Option String) String
+output_of table answers =
+  | answers.first () is None = Ok None
+  | answers.first () is Some v =
+    | v["ok"] == false = Err $ (v["error"].as_str ().unwrap_or ("the daemon refused")).to_string ()
+    | table            = Ok $ Some $ table_of v
+    | _                = Ok $ Some $ v.to_string ()
+
+-- An answer, printed; a refusal, the request's failure.
+shown : bool -> Vec Value -> Effect () VpilotError HNil
+shown table answers = suspend $ move \-> printed $ output_of table $ &answers
+
+printed : Result (Option String) String -> Effect () VpilotError HNil
+printed r =
+  | r is Err e          = fail $ Usage e
+  | r is Ok (Some text) =
+    println! \-> "{text}"
+    succeed (())
+  | _                   = succeed (())
+
+-- A client request.
+pub client : String -> Request -> Effect () VpilotError HNil
+client socket r =
+  table = r == Request::List
+  (requested socket r).flat_map (move \answers -> shown table answers)
+
+-- The program for a parsed command line (or the usage error).
+pub program : Result Command String -> Effect () VpilotError HNil
+program parsed =
+  exe = ((std::env::current_exe ().ok ()).map (\p -> p.to_string_lossy ().to_string ())).unwrap_or ("vpilot".to_string ())
+  | parsed is Err why                         = fail $ Usage "{why}\n{USAGE}"
+  | parsed is Ok (Command::Help)              = succeed (())
+  | parsed is Ok (Command::Daemon o)          = daemon (o.clone ()) (daemon_for o exe)
+  | parsed is Ok (Command::Hook socket id)    = (hooked socket id).widen ()
+  | parsed is Ok (Command::Client socket r)   = client socket r
+
+-- On a fiber of the runtime's executor: `run_main` polls its root outside
+-- the executor's context, and the sockets need the reactor. Ctrl-C (and
+-- systemd's stop, which sends SIGINT) interrupts the program: the daemon's
+-- release runs (sessions stopped, sockets removed) and it exits 130, as
+-- id_effect_cli does for every interrupt.
+supervised : Effect () VpilotError HNil -> Effect () VpilotError HNil
+supervised eff = effect!
+  let child = ~eff.fork();
+  ~child.join::<HNil>()
+
+-- The process.
+pub main_code : std::process::ExitCode
+main_code =
+  args   = ((std::env::args ()).skip 1).collect () : Vec String
+  base   = defaults ((std::env::var "XDG_RUNTIME_DIR").ok ()) ((std::env::var "XDG_STATE_HOME").ok ()) ((std::env::var "HOME").ok ())
+  parsed = parse_args (&args) base
+  | parsed == Ok Command::Help =
+    println! \-> "{USAGE}"
+    std::process::ExitCode::SUCCESS
+  | _                          = id_effect_cli::run_main (supervised $ program parsed) HNil (id_effect_cli::RunMainConfig::default ())
+
+test "ls prints a table"
+  v = serde_json::json!({"ok": true, "sessions": [{"id": "v1", "state": "idle", "backend": "host", "dir": "/w"}]})
+  assert_eq! \-> table_of (&v) \-> "ID\tSTATE\tBACKEND\tDIR\nv1\tidle\thost\t/w"
+
+test "a refusal fails the client with the daemon's words"
+  answers = [serde_json::json!({"ok": false, "error": "no session v9"})].to_vec ()
+  e = id_effect::testing::expect_exit_failure $ id_effect::testing::run_test (shown false answers)
+  assert_eq! \-> e.to_string () \-> "no session v9"
+
+test "the daemon's backends and facts come from its options"
+  o = defaults (Some $ "/run/user/1".to_string ()) None (Some $ "/h".to_string ())
+  d = daemon_for o ("/bin/vpilot".to_string ())
+  assert_eq! \-> d.config.hook_socket \-> "/run/user/1/vpilot/hook.sock"
+  assert_eq! \-> d.backends[0].0.name () \-> "host"

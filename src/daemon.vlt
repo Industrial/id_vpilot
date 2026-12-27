@@ -1,0 +1,821 @@
+-- The daemon's sessions: every request the API serves, and every session's
+-- life. A session is one acquire/use/release:
+--
+--   acquire  prepare (workspace, settings) and spawn claude in its terminal
+--   use      pump the terminal: feed the screen model, answer terminal
+--            queries, step the state machine on each recognised screen
+--   release  however the use ended (claude exited, `stop`, the daemon going
+--            down): hang up, reap, publish the end, remove the settings
+--
+-- Hook events come in through `ingest` (the hook socket's lines) and step the
+-- same state machine. Nothing here touches a socket; `server.vlt` does.
+
+import std::collections::BTreeMap
+import std::sync::atomic::{AtomicU64, Ordering}
+import std::sync::{Arc, Mutex}
+import std::time::Duration
+
+import id_effect::{Concurrency, Deferred, Effect, FiberHandle, HNil, Never, Queue, Schedule, Stream, acquire_use_release, all, effect, fail, sleep, succeed, suspend}
+
+import serde_json::{Value, json}
+
+import crate::api::{Event, Start, event_json, ok_with, wanted}
+import crate::backend::{BackendTool, Term}
+import crate::common::VpilotError
+import crate::common::VpilotError::{Closed, Usage}
+import crate::event::{Hook, HookEvent, name_of, parse_entry, replies_of}
+import crate::fact::{Fact, Facts, Stamped}
+import crate::fsm::{Action, Input, State, awaiting, state_name, step}
+import crate::launch::{COLS, Launch, ROWS, hook_command, session_id}
+import crate::screen::{Policy, Screen, prompt_keys, recognise, replies}
+
+-- Wall-clock milliseconds, for facts and events.
+pub class Clock
+  now_ms : &Self -> u64
+
+pub newtype ClockTool = ClockTool (pub Arc (dyn Clock + Send + Sync))
+
+instance Clone ClockTool
+  clone : &Self -> Self
+  clone it = ClockTool $ Arc::clone $ &it.0
+
+@derive Debug Clone Copy Default
+pub data SystemClock
+
+now_ms (it SystemClock) = ((((((std::time::SystemTime::now ()).duration_since std::time::UNIX_EPOCH).map (\d -> d.as_millis ())).ok ()).and_then (\ms -> (u64::try_from ms).ok ()))).unwrap_or 0
+
+@derive Debug Clone Copy Default
+pub data FixedClock
+  pub at u64
+
+now_ms (it FixedClock) = it.at
+
+-- Most events a session keeps for a watcher that joins late.
+pub const HISTORY : usize = 1000
+
+-- Least milliseconds between two screen snapshots in a session's stream.
+pub const SNAPSHOT_MS : u64 = 250
+
+-- How long `stop` waits for claude to exit after `/exit` before hanging up.
+pub const STOP_GRACE_SECS : u64 = 10
+
+-- What a session's fibers and requests share, behind one lock.
+pub data Live
+  pub state          State
+  pub seen           Screen
+  pub history        (Vec (u64, Event))
+  pub watchers       (Vec (u64, Queue (u64, Event)))
+  pub transcript     String
+  pub offset         usize
+  pub claude_session String
+  pub last_text      String
+  pub snapshot_ms    u64
+
+-- One session.
+@derive Clone
+pub data Cell
+  pub launch  Launch
+  pub term    Term
+  pub backend BackendTool
+  pub parser  (Arc (Mutex vt100::Parser))
+  pub live    (Arc (Mutex Live))
+  pub fiber   (Arc (Mutex (Option (FiberHandle () VpilotError))))
+  pub done    (Deferred () Never)
+
+-- The daemon's settings.
+@derive Debug Clone
+pub data Config
+  pub claude      String
+  pub exe         String
+  pub hook_socket String
+  pub runtime_dir String
+  pub policy      Policy
+
+@derive Clone
+pub data Daemon
+  pub config   Config
+  pub backends (Vec BackendTool)
+  pub facts    Facts
+  pub clock    ClockTool
+  pub sessions (Arc (Mutex (BTreeMap String Cell)))
+  pub counter  (Arc AtomicU64)
+
+pub daemon_of : Config -> Vec BackendTool -> Facts -> ClockTool -> Daemon
+daemon_of config backends facts clock = Daemon {
+  config,
+  backends,
+  facts,
+  clock,
+  sessions = Arc::new $ Mutex::new $ BTreeMap::new (),
+  counter = Arc::new $ AtomicU64::new 1,
+}
+
+pub cell_of : &Daemon -> &str -> Result Cell VpilotError
+cell_of d id =
+  found = (d.sessions.lock ().ok ()).and_then (\m -> (m.get id).cloned ())
+  | found is Some c = Ok c
+  | _               = Err $ Usage "no session {id}"
+
+with_live : given <T, F: FnOnce(&mut Live) -> T> &Cell -> F -> Option T
+with_live c f = rust
+  match c.live.lock() {
+      Ok(mut held) => Some(f(&mut held)),
+      Err(_) => None,
+  }
+
+with_parser : given <T, F: FnOnce(&mut vt100::Parser) -> T> &Cell -> F -> Option T
+with_parser c f = rust
+  match c.parser.lock() {
+      Ok(mut held) => Some(f(&mut held)),
+      Err(_) => None,
+  }
+
+-- The event kept in the history; the watchers to tell.
+remembered : &mut Live -> u64 -> Event -> Vec (u64, Queue (u64, Event))
+remembered l at e =
+  l.history.push ((at, e))
+  | l.history.len () > HISTORY = ignore (l.history.remove 0)
+  | _                          = ()
+  l.watchers.clone ()
+
+ignore : given <T> T -> ()
+ignore _x = ()
+
+offered : Queue (u64, Event) -> u64 -> Event -> bool -> Effect () Never HNil
+offered q at e ended =
+  q2 = q.clone ()
+  (q.offer ((at, e))).flat_map (move \_ -> closing q2 ended)
+
+closing : Queue (u64, Event) -> bool -> Effect () Never HNil
+closing q ended =
+  | ended = q.shutdown ()
+  | _     = succeed (())
+
+stepped_in : &mut Live -> Policy -> Input -> (State, State, Vec Action)
+stepped_in l policy input =
+  old = l.state.clone ()
+  (next, acts) = step policy (old.clone ()) input
+  l.state := next.clone ()
+  (old, next, acts)
+
+announced : Daemon -> Cell -> State -> State -> Effect () Never HNil
+announced d c old next =
+  | state_name (&old) != state_name (&next) = publish d c (Event::StateIs (state_name (&next)))
+  | _                                       = succeed (())
+
+moved_to : &mut Live -> usize -> ()
+moved_to l next =
+  l.offset := next
+  ()
+
+processed : &mut vt100::Parser -> &[u8] -> (String, (u16, u16))
+processed p bytes =
+  p.process bytes
+  (p.screen ().contents (), p.screen ().cursor_position ())
+
+-- Whether the recognised screen changed, and whether a snapshot is due.
+noticed_in : &mut Live -> Screen -> String -> u64 -> (bool, bool)
+noticed_in l screen text now =
+  changed = l.seen != screen
+  l.seen := screen
+  snap = text != l.last_text && (changed || now >= l.snapshot_ms + SNAPSHOT_MS)
+  | snap =
+    l.last_text := text
+    l.snapshot_ms := now
+  | _ = ()
+  (changed, snap)
+
+joined : &mut Live -> u64 -> Queue (u64, Event) -> (Vec (u64, Event), bool)
+joined l w q =
+  l.watchers.push ((w, q))
+  (l.history.clone (), matches!(l.state, State::Stopped(_)))
+
+noted_session : &mut Live -> String -> String -> ()
+noted_session l session path =
+  | !session.is_empty () =
+    l.claude_session := session
+  | _ = ()
+  | !path.is_empty () && l.transcript != path =
+    l.transcript := path
+    l.offset := 0
+  | _ = ()
+  ()
+
+registered_in : &Daemon -> Cell -> ()
+registered_in d c =
+  | d.sessions.lock () is Ok held =
+    mut m = held
+    ignore (m.insert (c.launch.id.clone ()) c)
+  | _ = ()
+
+taken : &Cell -> Option (FiberHandle () VpilotError)
+taken c =
+  | c.fiber.lock () is Ok held =
+    mut slot = held
+    slot.take ()
+  | _ = None
+
+kept_handle : &Cell -> FiberHandle () VpilotError -> ()
+kept_handle c h =
+  | c.fiber.lock () is Ok held =
+    mut slot = held
+    ignore (slot.replace h)
+  | _ = ()
+
+removed : &Daemon -> &str -> ()
+removed d id =
+  | d.sessions.lock () is Ok held =
+    mut m = held
+    ignore (m.remove id)
+  | _ = ()
+
+-- A fact about a session, now.
+record : Daemon -> String -> Fact -> Effect () Never HNil
+record d session fact =
+  stamped = Stamped {
+    session,
+    at_ms = d.clock.0.now_ms (),
+    fact,
+  }
+  d.facts.0.publish stamped
+
+-- An event to the session's history and to every watcher. The end of the
+-- session ends every watcher's stream.
+-- Lazy: nothing happens until the effect runs.
+pub publish : Daemon -> Cell -> Event -> Effect () Never HNil
+publish d c e = suspend $ move \-> publish_now d c e
+
+publish_now : Daemon -> Cell -> Event -> Effect () Never HNil
+publish_now d c e =
+  at = d.clock.0.now_ms ()
+  ended = matches!(e, Event::Ended(_))
+  kept = e.clone ()
+  watchers = (with_live (&c) (move \l -> remembered l at kept)).unwrap_or_default ()
+  offers = (watchers.iter ().map (\q -> offered (q.1.clone ()) at (e.clone ()) ended)).collect () : Vec (Effect () Never HNil)
+  (all offers Concurrency::Sequential).map (\_ -> ())
+
+-- One step of the state machine, and its actions.
+-- Lazy: nothing happens until the effect runs.
+pub apply : Daemon -> Cell -> Input -> Effect () VpilotError HNil
+apply d c input = suspend $ move \-> apply_now d c input
+
+apply_now : Daemon -> Cell -> Input -> Effect () VpilotError HNil
+apply_now d c input =
+  policy = d.config.policy
+  stepped = with_live (&c) (move \l -> stepped_in l policy input)
+  | stepped is None                    = succeed (())
+  | stepped is Some (old, next, acts) =
+    d2 = d.clone ()
+    c2 = c.clone ()
+    announce = announced (d.clone ()) (c.clone ()) old next
+    (announce.widen ()).flat_map (move \_ -> acted d2 c2 acts)
+
+acted : Daemon -> Cell -> Vec Action -> Effect () VpilotError HNil
+acted d c acts =
+  steps = (acts.into_iter ().map (\a -> act (d.clone ()) (c.clone ()) a)).collect () : Vec (Effect () VpilotError HNil)
+  (all steps Concurrency::Sequential).map (\_ -> ())
+
+act : Daemon -> Cell -> Action -> Effect () VpilotError HNil
+act d c a =
+  | a is Action::Keys k   = c.term.0.write (k.into_bytes ())
+  | a is Action::ReadTranscript = (transcribed d c).map (\_ -> ())
+  | a is Action::AwaitReply     = awaited_reply d c
+  | a is Action::Record f = (record d (c.launch.id.clone ()) f).widen ()
+
+-- The transcript's new lines: the assistant's text, as Reply events.
+-- Lazy: nothing happens until the effect runs.
+transcribed : Daemon -> Cell -> Effect usize VpilotError HNil
+transcribed d c = suspend $ move \-> transcribed_now d c
+
+transcribed_now : Daemon -> Cell -> Effect usize VpilotError HNil
+transcribed_now d c =
+  at = with_live (&c) (\l -> (l.transcript.clone (), l.offset))
+  | at is Some (path, offset) && !path.is_empty () =
+    c2 = c.clone ()
+    (c.backend.0.transcript path offset).flat_map (move \got -> told d c2 got)
+  | _ = succeed 0
+
+-- Lazy: nothing happens until the effect runs.
+told : Daemon -> Cell -> (Vec String, usize) -> Effect usize VpilotError HNil
+told d c got = suspend $ move \-> told_now d c got
+
+told_now : Daemon -> Cell -> (Vec String, usize) -> Effect usize VpilotError HNil
+told_now d c got =
+  (lines, next) = got
+  with_live (&c) (move \l -> moved_to l next)
+  entries = (lines.iter ().filter_map (\l -> (parse_entry l).ok ())).collect () : Vec crate::event::Entry
+  events = ((replies_of (&entries)).into_iter ().map (\t -> publish (d.clone ()) (c.clone ()) (Event::Reply t))).collect () : Vec (Effect () Never HNil)
+  ((all events Concurrency::Sequential).map (\done -> done.len ())).widen ()
+
+-- The turn's reply, read from the transcript: again every 100 ms, for up to
+-- 3 s, until one is there. No reply in that time (a turn of tool calls only,
+-- an unreadable transcript) is not an error: the Stop hook's event already
+-- carried the last message.
+awaited_reply : Daemon -> Cell -> Effect () VpilotError HNil
+awaited_reply d c =
+  schedule = (Schedule::spaced (Duration::from_millis 100)).intersect (Schedule::recurs 30)
+  attempts = Effect::retry (move \-> replied_yet (d.clone ()) (c.clone ())) schedule
+  attempts.catch (\_ -> succeed (()))
+
+replied_yet : Daemon -> Cell -> Effect () VpilotError HNil
+replied_yet d c =
+  (transcribed d c).flat_map (\n -> some_replies n)
+
+some_replies : usize -> Effect () VpilotError HNil
+some_replies n =
+  | n > 0 = succeed (())
+  | _     = fail $ VpilotError::Io ("no reply in the transcript yet".to_string ())
+
+-- What the terminal drew: the screen model, the replies to its queries, the
+-- recognised screen when it changes, a snapshot now and then.
+-- Lazy: nothing happens until the effect runs.
+output : Daemon -> Cell -> Vec u8 -> Effect () VpilotError HNil
+output d c bytes = suspend $ move \-> output_now d c bytes
+
+output_now : Daemon -> Cell -> Vec u8 -> Effect () VpilotError HNil
+output_now d c bytes =
+  now = d.clock.0.now_ms ()
+  seen = with_parser (&c) (\p -> processed p (&bytes))
+  | seen is None                 = succeed (())
+  | seen is Some (text, cursor) =
+    answer = replies (&bytes) cursor
+    screen = recognise $ &text
+    snap_text = text.clone ()
+    noticed = (with_live (&c) (move \l -> noticed_in l screen text now)).unwrap_or ((false, false))
+    d2 = d.clone ()
+    c2 = c.clone ()
+    effect!
+      if !answer.is_empty() {
+          ~c.term.0.write(answer);
+      }
+      if noticed.0 {
+          ~apply(d.clone(), c.clone(), Input::Seen(screen));
+      }
+      if noticed.1 {
+          ~publish(d2, c2, Event::Screen(snap_text));
+      }
+      ()
+
+-- One read of the terminal; its end as `Closed`.
+pump : Daemon -> Cell -> Effect () VpilotError HNil
+pump d c =
+  c2 = c.clone ()
+  (c.term.0.read ()).flat_map (move \got -> pumped d c2 got)
+
+pumped : Daemon -> Cell -> Option (Vec u8) -> Effect () VpilotError HNil
+pumped d c got =
+  | got is Some bytes = output d c bytes
+  | _                 = fail $ Closed $ "the terminal closed".to_string ()
+
+-- The session's use: the terminal, pumped until claude has gone.
+used : Daemon -> Cell -> Effect () VpilotError HNil
+used d c =
+  repeated = Effect::repeat (move \-> pump (d.clone ()) (c.clone ())) (Schedule::forever ())
+  (repeated.map (\_ -> ())).catch (\e -> ended_ok e)
+
+ended_ok : VpilotError -> Effect () VpilotError HNil
+ended_ok e =
+  | e is Closed _ = succeed (())
+  | _             = fail e
+
+-- However the use ended: hang up, the end published and recorded, the
+-- settings removed, waiters told.
+released : Daemon -> Cell -> Effect () Never HNil
+released d c = effect!
+  let why = ~c.term.0.hang_up();
+  ~apply(d.clone(), c.clone(), Input::Exited(why.clone())).catch(|_| id_effect::succeed(()));
+  let reason = with_live(&c, |l| match &l.state { State::Stopped(r) if !r.is_empty() => r.clone(), _ => why.clone() }).unwrap_or(why);
+  ~publish(d.clone(), c.clone(), Event::Ended(reason.clone()));
+  ~record(d.clone(), c.launch.id.clone(), Fact::SessionEnded(reason));
+  ~c.backend.0.release(c.launch.clone());
+  ~c.done.succeed::<Never, HNil>(());
+  ()
+
+backend_named : &Daemon -> &str -> Result BackendTool VpilotError
+backend_named d name =
+  found = d.backends.iter ().find (\b -> b.0.name () == name)
+  | found is Some b = Ok $ b.clone ()
+  | _               = Err $ Usage "no backend {name}"
+
+-- The launch for a start request.
+pub launch_of : &Daemon -> &Start -> Launch
+launch_of d s =
+  n = d.counter.fetch_add 1 Ordering::SeqCst
+  id = session_id (d.clock.0.now_ms ()) n
+  Launch {
+    id = id.clone (),
+    dir = s.dir.clone (),
+    branch = s.branch.clone (),
+    backend = s.backend.clone (),
+    claude = d.config.claude.clone (),
+    args = s.args.clone (),
+    settings = "{d.config.runtime_dir}/sessions/{id}/settings.json",
+    hook_command = hook_command (&d.config.exe) (&d.config.hook_socket) (&id),
+    rows = ROWS,
+    cols = COLS,
+  }
+
+fresh_live : Live
+fresh_live = Live {
+  state = State::Starting,
+  seen = Screen::Other,
+  history = Vec::new (),
+  watchers = Vec::new (),
+  transcript = String::new (),
+  offset = 0,
+  claude_session = String::new (),
+  last_text = String::new (),
+  snapshot_ms = 0,
+}
+
+-- A spawned session, registered and running on its own fiber.
+began : Daemon -> BackendTool -> Launch -> Term -> Effect Value VpilotError HNil
+began d b l t =
+  c = Cell {
+    launch = l.clone (),
+    term = t,
+    backend = b,
+    parser = Arc::new $ Mutex::new $ vt100::Parser::new l.rows l.cols 0,
+    live = Arc::new $ Mutex::new $ fresh_live (),
+    fiber = Arc::new $ Mutex::new None,
+    done = Deferred::new (),
+  }
+  d2 = d.clone ()
+  c2 = c.clone ()
+  d3 = d.clone ()
+  c3 = c.clone ()
+  session = acquire_use_release (succeed (c.clone ())) (move \cell -> used (d2.clone ()) cell) (move \cell _kind -> released (d3.clone ()) cell)
+  effect!
+    registered_in(&d, c.clone());
+    ~record(d.clone(), l.id.clone(), Fact::SessionStarted(l.dir.clone(), l.backend.clone()));
+    ~publish(d.clone(), c2.clone(), Event::StateIs(state_name(&State::Starting)));
+    let handle = ~session.fork_daemon();
+    kept_handle(&c3, handle);
+    json!({"id": l.id, "dir": l.dir, "backend": l.backend})
+
+-- start: a new session.
+pub start : Daemon -> Start -> Effect Value VpilotError HNil
+start d s =
+  | backend_named (&d) (&s.backend) is Err e = fail e
+  | backend_named (&d) (&s.backend) is Ok b  =
+    l = launch_of (&d) (&s)
+    b2 = b.clone ()
+    b3 = b.clone ()
+    spawned = move \l2 -> spawn_or_release (b2.clone ()) l2
+    ((b.0.prepare l).flat_map spawned).flat_map (move \pair -> began (d.clone ()) (b3.clone ()) pair.0 pair.1)
+
+spawn_or_release : BackendTool -> Launch -> Effect (Launch, Term) VpilotError HNil
+spawn_or_release b l =
+  b2 = b.clone ()
+  l2 = l.clone ()
+  l3 = l.clone ()
+  ((b.0.spawn l).map (move \t -> (l3, t))).catch (move \e -> ((b2.0.release l2).widen ()).flat_map (move \_ -> fail e))
+
+-- The keys, one write each, a moment apart.
+typed : Term -> Vec String -> Effect () VpilotError HNil
+typed t keys =
+  steps = (keys.into_iter ().map (\k -> (t.0.write (k.into_bytes ())).flat_map (\_ -> sleep (Duration::from_millis 120)))).collect () : Vec (Effect () VpilotError HNil)
+  (all steps Concurrency::Sequential).map (\_ -> ())
+
+state_of : &Cell -> State
+state_of c = (with_live c (\l -> l.state.clone ())).unwrap_or (State::Stopped (String::new ()))
+
+-- send: a prompt, typed. Claude Code queues one sent while a turn runs.
+pub send : Daemon -> String -> String -> Effect Value VpilotError HNil
+send d id text =
+  | cell_of (&d) (&id) is Err e = fail e
+  | cell_of (&d) (&id) is Ok c  =
+    s = state_of $ &c
+    | !matches!(s, State::Idle | State::Running) = fail $ Usage "{id} is {state_name (&s)}: a prompt needs the input box"
+    | _                                          = (typed (c.term.clone ()) $ prompt_keys $ &text).map (move \_ -> ok_with (json!({"id": id})))
+
+-- answer: allow or deny the pending permission prompt.
+pub answer : Daemon -> String -> bool -> Effect Value VpilotError HNil
+answer d id allow =
+  | cell_of (&d) (&id) is Err e = fail e
+  | cell_of (&d) (&id) is Ok c  =
+    | !awaiting (&state_of (&c)) = fail $ Usage "{id} has no permission prompt"
+    | _                          = (apply d c (Input::Answered allow)).map (move \_ -> ok_with (json!({"id": id, "allow": allow})))
+
+-- keys: raw keys, for a dialog vpilot does not know.
+pub keys : Daemon -> String -> String -> Effect Value VpilotError HNil
+keys d id k =
+  | cell_of (&d) (&id) is Err e = fail e
+  | cell_of (&d) (&id) is Ok c  = (c.term.0.write (k.into_bytes ())).map (move \_ -> ok_with (json!({"id": id})))
+
+summary_of : &Cell -> Value
+summary_of c =
+  got = with_live c (\l -> (state_name (&l.state), l.claude_session.clone (), l.transcript.clone (), pending_of (&l.state)))
+  (state, claude, transcript, pending) = got.unwrap_or ((state_name (&State::Stopped (String::new ())), String::new (), String::new (), Value::Null))
+  json!({"id": c.launch.id, "dir": c.launch.dir, "backend": c.launch.backend, "state": state, "claude_session": claude, "transcript": transcript, "permission": pending})
+
+pending_of : &State -> Value
+pending_of s =
+  | s is State::AwaitingPermission tool what = json!({"tool": tool, "what": what})
+  | _                                        = Value::Null
+
+-- list: every session, oldest first.
+-- Lazy: nothing happens until the effect runs.
+pub list : Daemon -> Effect Value VpilotError HNil
+list d = suspend $ move \-> list_now d
+
+list_now : Daemon -> Effect Value VpilotError HNil
+list_now d =
+  cells = ((d.sessions.lock ().ok ()).map (\m -> m.values ().cloned ().collect ())).unwrap_or_default () : Vec Cell
+  rows = (cells.iter ().map (\c -> summary_of c)).collect () : Vec Value
+  succeed $ ok_with $ json!({"sessions": rows})
+
+-- screen: the terminal's text now.
+-- Lazy: nothing happens until the effect runs.
+pub screen_of : Daemon -> String -> Effect Value VpilotError HNil
+screen_of d id = suspend $ move \-> screen_of_now d id
+
+screen_of_now : Daemon -> String -> Effect Value VpilotError HNil
+screen_of_now d id =
+  | cell_of (&d) (&id) is Err e = fail e
+  | cell_of (&d) (&id) is Ok c  =
+    text = ((c.parser.lock ().ok ()).map (\p -> p.screen ().contents ())).unwrap_or_default ()
+    succeed $ ok_with $ json!({"id": id, "screen": text})
+
+-- stop: `/exit`, typed; claude given a moment; then hung up. A session
+-- that has stopped already is removed from the list.
+-- Lazy: nothing happens until the effect runs.
+pub stop : Daemon -> String -> Effect Value VpilotError HNil
+stop d id = suspend $ move \-> stop_now d id
+
+stop_now : Daemon -> String -> Effect Value VpilotError HNil
+stop_now d id =
+  | cell_of (&d) (&id) is Err e = fail e
+  | cell_of (&d) (&id) is Ok c  =
+    finished = matches!(state_of (&c), State::Stopped(_))
+    t = c.term.clone ()
+    waited = (c.done.wait ()).timeout (Duration::from_secs STOP_GRACE_SECS)
+    handle = taken $ &c
+    gone = id.clone ()
+    effect!
+      if !finished {
+          ~typed(t, prompt_keys("/exit")).catch(|_| id_effect::succeed(()));
+          let exited = ~waited;
+          if exited.is_none() {
+              if let Some(h) = handle {
+                  ~h.interrupt::<Never, HNil>();
+              }
+          }
+      }
+      removed(&d, &gone);
+      ok_with(json!({"id": id, "stopped": true}))
+
+-- Every session stopped, for the daemon's own release.
+-- Lazy: nothing happens until the effect runs.
+pub stop_all : Daemon -> Effect () Never HNil
+stop_all d = suspend $ move \-> stop_all_now d
+
+stop_all_now : Daemon -> Effect () Never HNil
+stop_all_now d =
+  ids = ((d.sessions.lock ().ok ()).map (\m -> m.keys ().cloned ().collect ())).unwrap_or_default () : Vec String
+  steps = (ids.into_iter ().map (\id -> ((stop (d.clone ()) id).map (\_ -> ())).catch (\_ -> succeed (())))).collect () : Vec (Effect () Never HNil)
+  (all steps Concurrency::Unbounded).map (\_ -> ())
+
+-- watch: the session's events so far, then each new one, as lines, until
+-- the session ends. The watcher's queue drops its oldest events rather than
+-- hold the terminal up for a slow reader.
+-- Lazy: nothing happens until the effect runs.
+pub watch : Daemon -> String -> bool -> Effect (u64, Vec Value, Stream Value VpilotError HNil) VpilotError HNil
+watch d id screens = suspend $ move \-> watch_now d id screens
+
+watch_now : Daemon -> String -> bool -> Effect (u64, Vec Value, Stream Value VpilotError HNil) VpilotError HNil
+watch_now d id screens =
+  | cell_of (&d) (&id) is Err e = fail e
+  | cell_of (&d) (&id) is Ok c  =
+    q = Queue::sliding 4096
+    q2 = q.clone ()
+    w = d.counter.fetch_add 1 Ordering::SeqCst
+    past = (with_live (&c) (move \l -> joined l w q2)).unwrap_or ((Vec::new (), true))
+    (history, over) = past
+    lines = ((history.iter ().filter (\p -> wanted screens (&p.1))).map (\p -> event_json (&id) p.0 (&p.1))).collect () : Vec Value
+    sid = id.clone ()
+    live = ((Stream::from_queue (q.clone ())).filter (move \p -> wanted screens (&p.1))).map (move \p -> event_json (&sid) p.0 (&p.1))
+    closed = (closing (q.clone ()) over).widen ()
+    closed.map (move \_ -> (w, lines, live))
+
+left : &mut Live -> u64 -> ()
+left l w =
+  l.watchers.retain (\p -> p.0 != w)
+  ()
+
+-- A watcher gone: its queue no longer fed.
+-- Lazy: nothing happens until the effect runs.
+pub unwatch : Daemon -> String -> u64 -> Effect () Never HNil
+unwatch d id w = suspend $ move \-> unwatch_now d id w
+
+unwatch_now : Daemon -> String -> u64 -> Effect () Never HNil
+unwatch_now d id w =
+  | cell_of (&d) (&id) is Ok c =
+    with_live (&c) (move \l -> left l w)
+    succeed (())
+  | _ = succeed (())
+
+-- A line from the hook socket: `{"vpilot_session": ID, "event": HOOK}`.
+pub ingest : Daemon -> String -> Effect () VpilotError HNil
+ingest d line =
+  | crate::event::parse_envelope (&line) is Err e = fail $ Usage e
+  | crate::event::parse_envelope (&line) is Ok (id, ev) =
+    | cell_of (&d) (&id) is Err e = fail e
+    | cell_of (&d) (&id) is Ok c  = hooked d c ev
+
+detail_of : &Hook -> String
+detail_of h =
+  | h is Hook::SessionStart path model    = "{model} {path}"
+  | h is Hook::UserPromptSubmit p         = p.clone ()
+  | h is Hook::PreToolUse tool id         = "{tool} {id}"
+  | h is Hook::PostToolUse tool id        = "{tool} {id}"
+  | h is Hook::PermissionRequest tool what = "{tool}: {what}"
+  | h is Hook::Notification m             = m.clone ()
+  | h is Hook::Stop text                  = text.clone ()
+  | h is Hook::SessionEnd why             = why.clone ()
+  | h is Hook::OtherHook _                = String::new ()
+
+-- Lazy: nothing happens until the effect runs.
+hooked : Daemon -> Cell -> HookEvent -> Effect () VpilotError HNil
+hooked d c ev = suspend $ move \-> hooked_now d c ev
+
+hooked_now : Daemon -> Cell -> HookEvent -> Effect () VpilotError HNil
+hooked_now d c ev =
+  session = ev.session_id.clone ()
+  path = ev.transcript_path.clone ()
+  with_live (&c) (move \l -> noted_session l session path)
+  told = publish (d.clone ()) (c.clone ()) (Event::Hooked (name_of (&ev.hook)) (detail_of (&ev.hook)))
+  d2 = d.clone ()
+  (told.widen ()).flat_map (move \_ -> apply d2 c (Input::Hooked ev.hook))
+
+@cfg test
+import crate::backend::{Scripted, scripted, typed_of}
+@cfg test
+import crate::fact::{Recorded, kind_of, recorded_of}
+@cfg test
+import crate::screen::{DOWN, ENTER, ESC, default_policy}
+
+@cfg test
+fixture : &str -> String
+fixture path = (std::fs::read_to_string "{env!("CARGO_MANIFEST_DIR")}/src/fixtures/{path}").expect "fixture"
+
+-- A recorded screen as a terminal draws it: clear, home, the lines.
+@cfg test
+frame : &str -> Option (Vec u8)
+frame name =
+  text = fixture (&"screens/{name}.txt")
+  Some $ "\u{1b}[2J\u{1b}[H{text.replace "\n" "\r\n"}".into_bytes ()
+
+@cfg test
+world : Scripted -> Recorded -> Daemon
+world sc rec =
+  config = Config {
+    claude = "claude".to_string (),
+    exe = "/bin/vpilot".to_string (),
+    hook_socket = "/run/v/hook.sock".to_string (),
+    runtime_dir = "/run/v".to_string (),
+    policy = default_policy (),
+  }
+  daemon_of config ([BackendTool (Arc::new sc)].to_vec ()) (Facts (Arc::new rec)) (ClockTool (Arc::new (FixedClock {
+    at = 5,
+  })))
+
+@cfg test
+hook_line : &str -> &str -> String
+hook_line id name = crate::event::envelope id (&fixture (&"hooks/{name}.json"))
+
+@cfg test
+state_now : &Daemon -> &str -> String
+state_now d id = state_name (&state_of (&(cell_of d id).expect "cell"))
+
+@cfg test
+scenario : Scripted -> Daemon -> Effect (String, Vec String, Vec Value, Value, Value, Value) VpilotError HNil
+scenario sc d =
+  out = sc.term.output.clone ()
+  start_req = Start {
+    dir = "/w".to_string (),
+    branch = None,
+    backend = "scripted".to_string (),
+    args = ["--model".to_string (), "haiku".to_string ()].to_vec (),
+  }
+  sc_lines = Arc::clone $ &sc.lines
+  transcript = fixture "transcripts/ok.jsonl"
+  effect!
+    let tick = || sleep::<VpilotError, HNil>(Duration::from_millis(20));
+    let started = ~start(d.clone(), start_req);
+    let id = started["id"].as_str().unwrap_or_default().to_string();
+    let mut seen: Vec<String> = Vec::new();
+    ~out.offer::<VpilotError, HNil>(frame("trust"));
+    ~tick();
+    ~out.offer::<VpilotError, HNil>(frame("trust-yes-selected"));
+    ~tick();
+    ~out.offer::<VpilotError, HNil>(frame("mcp"));
+    ~tick();
+    ~out.offer::<VpilotError, HNil>(frame("idle"));
+    ~tick();
+    seen.push(state_now(&d, &id));
+    ~ingest(d.clone(), hook_line(&id, "ok-SessionStart"));
+    ~send(d.clone(), id.clone(), "reply with OK".to_string());
+    ~ingest(d.clone(), hook_line(&id, "ok-UserPromptSubmit"));
+    seen.push(state_now(&d, &id));
+    if let Ok(mut l) = sc_lines.lock() { *l = transcript.lines().map(|s| s.to_string()).collect(); }
+    ~ingest(d.clone(), hook_line(&id, "ok-Stop"));
+    seen.push(state_now(&d, &id));
+    ~ingest(d.clone(), hook_line(&id, "permission-PermissionRequest"));
+    seen.push(state_now(&d, &id));
+    let refused = ~answer(d.clone(), id.clone(), false);
+    seen.push(state_now(&d, &id));
+    let (_w, history, _live) = ~watch(d.clone(), id.clone(), false);
+    ~out.offer::<VpilotError, HNil>(None);
+    ~tick();
+    seen.push(state_now(&d, &id));
+    let listed = ~list(d.clone());
+    ~stop(d.clone(), id.clone());
+    let after = ~list(d.clone());
+    (id, seen, history, refused, listed, after)
+
+test "a whole session against a scripted terminal: dialogs, a turn, a permission, the end"
+  sc = scripted ()
+  rec = Recorded::default ()
+  d = world (sc.clone ()) (rec.clone ())
+  exit = id_effect::testing::run_test (scenario (sc.clone ()) d)
+  | exit is id_effect::Exit::Success (id, seen, history, refused, listed, after) =
+    assert_eq! \-> id \-> "v5-1"
+    assert_eq! \-> seen \-> ["idle".to_string (), "running".to_string (), "idle".to_string (), "awaiting-permission".to_string (), "idle".to_string (), "stopped".to_string ()].to_vec ()
+    typed = typed_of $ &sc.term
+    assert_eq! \-> typed.get (std::ops::RangeTo { end = 3 }) \-> Some ([DOWN.to_string (), ENTER.to_string (), ESC.to_string ()].as_slice ())
+    assert! \-> typed.contains (&"reply with OK".to_string ())
+    assert_eq! \-> typed.last () \-> Some (&ESC.to_string ())
+    assert_eq! \-> refused["allow"] \-> false
+    assert! \-> history.iter ().any (\e -> e["event"] == "reply" && e["text"] == "OK")
+    assert! \-> history.iter ().any (\e -> e["event"] == "hook" && e["hook"] == "PermissionRequest")
+    assert_eq! \-> listed["sessions"][0]["state"] \-> "stopped"
+    assert_eq! \-> listed["sessions"][0]["claude_session"] \-> "73383f5f-1079-45e7-a406-f3f4bd566f24"
+    assert_eq! \-> after["sessions"].as_array ().map (\a -> a.len ()) \-> Some 0
+    kinds = ((recorded_of (&rec)).iter ().map (\f -> (kind_of (&f.fact)).to_string ())).collect () : Vec String
+    assert_eq! \-> kinds \-> (["session_started", "turn_started", "turn_ended", "permission_requested", "permission_answered", "session_ended"].map (\k -> k.to_string ())).to_vec ()
+    launched = crate::backend::launched_of $ &sc
+    assert_eq! \-> launched[0].settings \-> "/run/v/sessions/v5-1/settings.json"
+    assert_eq! \-> launched[0].hook_command \-> "'/bin/vpilot' hook --socket '/run/v/hook.sock' --session 'v5-1'"
+  | exit is other = panic! \-> "the session failed: {other | ?}"
+
+test "a session that does not spawn is not listed, and its settings are released"
+  mut sc = scripted ()
+  sc.refuse := true
+  d = world (sc.clone ()) (Recorded::default ())
+  req = Start {
+    dir = "/w".to_string (),
+    branch = None,
+    backend = "scripted".to_string (),
+    args = Vec::new (),
+  }
+  exit = id_effect::testing::run_test (start (d.clone ()) req)
+  assert! \-> matches!(exit, id_effect::Exit::Failure(_))
+  assert! \-> (d.sessions.lock ().map (\m -> m.is_empty ())).unwrap_or false
+
+test "requests for an unknown session or backend say so"
+  d = world (scripted ()) (Recorded::default ())
+  e = id_effect::testing::expect_exit_failure $ id_effect::testing::run_test (send (d.clone ()) ("v9".to_string ()) ("x".to_string ()))
+  assert_eq! \-> e.to_string () \-> "no session v9"
+  req = Start {
+    dir = "/w".to_string (),
+    branch = None,
+    backend = "vm".to_string (),
+    args = Vec::new (),
+  }
+  e2 = id_effect::testing::expect_exit_failure $ id_effect::testing::run_test (start (d.clone ()) req)
+  assert_eq! \-> e2.to_string () \-> "no backend vm"
+  e3 = id_effect::testing::expect_exit_failure $ id_effect::testing::run_test (ingest (d.clone ()) ("[]".to_string ()))
+  assert! \-> matches!(e3, VpilotError::Usage(_))
+
+@cfg test
+live_scenario : Scripted -> Daemon -> Effect (Vec Value) VpilotError HNil
+live_scenario sc d =
+  out = sc.term.output.clone ()
+  start_req = Start {
+    dir = "/w".to_string (),
+    branch = None,
+    backend = "scripted".to_string (),
+    args = Vec::new (),
+  }
+  effect!
+    let started = ~start(d.clone(), start_req);
+    let id = started["id"].as_str().unwrap_or_default().to_string();
+    let (w, _history, live) = ~watch(d.clone(), id.clone(), false);
+    // Built, never run: an unwatch that acted on construction would drop the watcher here.
+    let _unrun = unwatch(d.clone(), id.clone(), w);
+    let got = ~live.take(2).run_collect().fork();
+    ~sleep::<VpilotError, HNil>(Duration::from_millis(20));
+    ~out.offer::<VpilotError, HNil>(frame("idle"));
+    ~sleep::<VpilotError, HNil>(Duration::from_millis(20));
+    ~ingest(d.clone(), hook_line(&id, "ok-Stop"));
+    let lines = ~got.join::<HNil>().map_err(|_| VpilotError::Closed("watch".to_string()));
+    lines
+
+test "a watcher sees events that happen after it joins (and an unwatch not yet run keeps it)"
+  sc = scripted ()
+  d = world (sc.clone ()) (Recorded::default ())
+  exit = id_effect::testing::run_test (live_scenario (sc.clone ()) d)
+  | exit is id_effect::Exit::Success lines =
+    assert_eq! \-> lines.len () \-> 2
+  | exit is other = panic! \-> "no live events: {other | ?}"

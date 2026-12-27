@@ -1,0 +1,179 @@
+-- The command line.
+--
+--   vpilot daemon [--socket P] [--hook-socket P] [--claude PROG] [--state-dir D] [--runtime-dir D] [--facts FILE]
+--   vpilot hook --socket P --session ID          (run by Claude Code's hooks)
+--   vpilot [--socket P] ls
+--   vpilot [--socket P] start DIR [--branch B] [--backend NAME] [-- CLAUDE_ARGS...]
+--   vpilot [--socket P] send ID TEXT...
+--   vpilot [--socket P] answer ID allow|deny
+--   vpilot [--socket P] keys ID KEY...            (enter, esc, up, down, tab, or text)
+--   vpilot [--socket P] screen ID
+--   vpilot [--socket P] watch ID [--screen]
+--   vpilot [--socket P] stop ID
+
+import crate::api::{Request, Start}
+
+pub const USAGE : &str = "usage: vpilot daemon [--socket P] [--hook-socket P] [--claude PROG] [--state-dir D] [--runtime-dir D] [--facts FILE]\n       vpilot [--socket P] ls\n       vpilot [--socket P] start DIR [--branch B] [--backend host] [-- CLAUDE_ARGS...]\n       vpilot [--socket P] send ID TEXT...\n       vpilot [--socket P] answer ID allow|deny\n       vpilot [--socket P] keys ID KEY...   (enter, esc, up, down, tab, or text)\n       vpilot [--socket P] screen ID\n       vpilot [--socket P] watch ID [--screen]\n       vpilot [--socket P] stop ID\n       vpilot hook --socket P --session ID  (what Claude Code's hooks run)\n  daemon  drive claude sessions; serve the API on --socket ($XDG_RUNTIME_DIR/vpilot/api.sock)\n  ls      the sessions and their states\n  start   claude in DIR (or a new worktree of DIR on --branch), typed for and read by the daemon\n  send    a prompt; answer  the pending permission prompt; keys  raw keys\n  screen  the terminal as it is; watch  the session's events as JSON lines; stop  /exit, then hang up"
+
+@derive Debug Clone PartialEq Eq
+pub data DaemonOptions
+  pub socket      String
+  pub hook_socket String
+  pub claude      String
+  pub state_dir   String
+  pub runtime_dir String
+  pub facts       (Option String)
+
+@derive Debug Clone PartialEq Eq
+pub data Command
+  = Help
+  | Daemon DaemonOptions
+  | Hook String String
+  | Client String Request
+
+-- The defaults, from $XDG_RUNTIME_DIR, $XDG_STATE_HOME and $HOME.
+pub defaults : Option String -> Option String -> Option String -> DaemonOptions
+defaults runtime state home =
+  run = (runtime.map (\r -> "{r}/vpilot")).unwrap_or ("/tmp/vpilot".to_string ())
+  home_dir = home.unwrap_or ("/tmp".to_string ())
+  st = (state.map (\s -> "{s}/vpilot")).unwrap_or "{home_dir}/.local/state/vpilot"
+  DaemonOptions {
+    socket = "{run}/api.sock",
+    hook_socket = "{run}/hook.sock",
+    claude = "claude".to_string (),
+    state_dir = st,
+    runtime_dir = run,
+    facts = None,
+  }
+
+value : Option (&String) -> &str -> Result String String
+value v flag =
+  | v is Some s = Ok $ s.clone ()
+  | v is None   = Err "{flag} needs a value"
+
+-- A key by name, or the text itself.
+pub key_of : &str -> String
+key_of k =
+  | k == "enter" = "\r".to_string ()
+  | k == "esc"   = "\u{1b}".to_string ()
+  | k == "up"    = "\u{1b}[A".to_string ()
+  | k == "down"  = "\u{1b}[B".to_string ()
+  | k == "tab"   = "\t".to_string ()
+  | _            = k.to_string ()
+
+-- The parsed command line (argv without the program name).
+pub parse_args : &[String] -> DaemonOptions -> Result Command String
+parse_args args base =
+  mut o = base
+  mut words = Vec::new ()
+  mut passthrough = Vec::new ()
+  mut branch = None
+  mut backend = "host".to_string ()
+  mut screens = false
+  mut session = String::new ()
+  mut rest = false
+  mut it = args.iter ()
+  loop
+    Some a = it.next () else break
+    | rest                          = passthrough.push (a.clone ())
+    | a.as_str () is "--"           = rest := true
+    | a.as_str () is "-h"           =
+      return Ok Command::Help
+    | a.as_str () is "--help"       =
+      return Ok Command::Help
+    | a.as_str () is "--socket"     = o.socket := (value (it.next ()) "--socket")?
+    | a.as_str () is "--hook-socket" = o.hook_socket := (value (it.next ()) "--hook-socket")?
+    | a.as_str () is "--claude"     = o.claude := (value (it.next ()) "--claude")?
+    | a.as_str () is "--state-dir"  = o.state_dir := (value (it.next ()) "--state-dir")?
+    | a.as_str () is "--facts"      = o.facts := Some (value (it.next ()) "--facts")?
+    | a.as_str () is "--runtime-dir" = o.runtime_dir := (value (it.next ()) "--runtime-dir")?
+    | a.as_str () is "--branch"     = branch := Some (value (it.next ()) "--branch")?
+    | a.as_str () is "--backend"    = backend := (value (it.next ()) "--backend")?
+    | a.as_str () is "--session"    = session := (value (it.next ()) "--session")?
+    | a.as_str () is "--screen"     = screens := true
+    | a.starts_with "--"            =
+      return Err "unknown option: {a}"
+    | _                             = words.push (a.clone ())
+  verb = (words.first ().cloned ()).unwrap_or_default ()
+  need = \n what -> ((words.get n).cloned ()).ok_or "{verb} needs {what}"
+  socket = o.socket.clone ()
+  client = \r -> Ok $ Command::Client (socket.clone ()) r
+  | verb == "daemon" = Ok $ Command::Daemon o
+  | verb == "hook" && session.is_empty () = Err $ "hook needs --session".to_string ()
+  | verb == "hook"   = Ok $ Command::Hook (o.socket.clone ()) session
+  | verb == "ls"     = client Request::List
+  | verb == "start"  = client $ Request::Begin (Start {
+    dir = (need 1 "a directory")?,
+    branch,
+    backend,
+    args = passthrough,
+  })
+  | verb == "send"   =
+    id = (need 1 "a session")?
+    text = ((words.iter ().skip 2).cloned ().collect ()) : Vec String
+    | text.is_empty () = Err $ "send needs text".to_string ()
+    | _                = client $ Request::Send id (text.join " ")
+  | verb == "answer" =
+    id = (need 1 "a session")?
+    word = (need 2 "allow or deny")?
+    | word == "allow" || word == "yes" = client $ Request::Answer id true
+    | word == "deny" || word == "no"   = client $ Request::Answer id false
+    | _                                = Err "answer: {word} is not allow or deny"
+  | verb == "keys"   =
+    id = (need 1 "a session")?
+    ks = ((words.iter ().skip 2).map (\k -> key_of k)).collect () : Vec String
+    client $ Request::Keys id (ks.concat ())
+  | verb == "screen" = client $ Request::Show ((need 1 "a session")?)
+  | verb == "watch"  = client $ Request::Watch ((need 1 "a session")?) screens
+  | verb == "stop"   = client $ Request::Stop ((need 1 "a session")?)
+  | verb.is_empty () = Err $ "no command".to_string ()
+  | _                = Err "unknown command: {verb}"
+
+@cfg test
+strs : &[&str] -> Vec String
+strs xs = (xs.iter ().map (\x -> x.to_string ())).collect ()
+
+@cfg test
+opts : DaemonOptions
+opts = defaults (Some $ "/run/user/1".to_string ()) None (Some $ "/home/u".to_string ())
+
+test "the defaults live under the runtime and state directories"
+  o = opts ()
+  assert_eq! \-> o.socket \-> "/run/user/1/vpilot/api.sock"
+  assert_eq! \-> o.hook_socket \-> "/run/user/1/vpilot/hook.sock"
+  assert_eq! \-> o.state_dir \-> "/home/u/.local/state/vpilot"
+
+test "start passes everything after -- to claude"
+  got = parse_args (&strs (&["start", "/w", "--branch", "b", "--", "--model", "haiku"])) (opts ())
+  expected = Command::Client ("/run/user/1/vpilot/api.sock".to_string ()) (Request::Begin (Start {
+    dir = "/w".to_string (),
+    branch = Some $ "b".to_string (),
+    backend = "host".to_string (),
+    args = strs (&["--model", "haiku"]),
+  }))
+  assert_eq! \-> got \-> Ok expected
+
+test "client verbs"
+  s = "/s".to_string ()
+  assert_eq! \-> parse_args (&strs (&["--socket", "/s", "send", "v1", "reply", "with", "OK"])) (opts ()) \-> Ok (Command::Client (s.clone ()) (Request::Send ("v1".to_string ()) ("reply with OK".to_string ())))
+  assert_eq! \-> parse_args (&strs (&["--socket", "/s", "answer", "v1", "deny"])) (opts ()) \-> Ok (Command::Client (s.clone ()) (Request::Answer ("v1".to_string ()) false))
+  assert_eq! \-> parse_args (&strs (&["--socket", "/s", "keys", "v1", "down", "enter"])) (opts ()) \-> Ok (Command::Client (s.clone ()) (Request::Keys ("v1".to_string ()) ("\u{1b}[B\r".to_string ())))
+  assert_eq! \-> parse_args (&strs (&["--socket", "/s", "watch", "v1", "--screen"])) (opts ()) \-> Ok (Command::Client (s.clone ()) (Request::Watch ("v1".to_string ()) true))
+  assert_eq! \-> parse_args (&strs (&["--socket", "/s", "ls"])) (opts ()) \-> Ok (Command::Client (s.clone ()) Request::List)
+
+test "the hook and the daemon"
+  assert_eq! \-> parse_args (&strs (&["hook", "--socket", "/h", "--session", "v1"])) (opts ()) \-> Ok (Command::Hook ("/h".to_string ()) ("v1".to_string ()))
+  assert! \-> (parse_args (&strs (&["hook", "--socket", "/h"])) (opts ())).is_err ()
+  | parse_args (&strs (&["daemon", "--claude", "/bin/claude", "--facts", "/f.jsonl"])) (opts ()) is Ok (Command::Daemon o) =
+    assert_eq! \-> o.claude \-> "/bin/claude"
+    assert_eq! \-> o.facts \-> Some ("/f.jsonl".to_string ())
+  | _ = panic! \-> "not a daemon"
+
+test "usage errors"
+  assert! \-> (parse_args (&strs (&["fly"])) (opts ())).is_err ()
+  assert! \-> (parse_args (&strs (&["send", "v1"])) (opts ())).is_err ()
+  assert! \-> (parse_args (&strs (&["answer", "v1", "maybe"])) (opts ())).is_err ()
+  assert! \-> (parse_args (&strs (&["start"])) (opts ())).is_err ()
+  assert! \-> (parse_args (&strs (&["--bogus"])) (opts ())).is_err ()
+  assert! \-> (parse_args (&Vec::new ()) (opts ())).is_err ()
+  assert_eq! \-> parse_args (&strs (&["--help"])) (opts ()) \-> Ok Command::Help
