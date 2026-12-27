@@ -295,6 +295,8 @@ pub data Scripted
   pub relay    (Option (Arc (Mutex (Vec String))))
   -- The launch id each transcript read went through.
   pub reads    (Arc (Mutex (Vec String)))
+  -- What it is called (`vm` stands in for the VM backend).
+  pub named    String
 
 pub scripted : Scripted
 scripted = Scripted {
@@ -308,12 +310,13 @@ scripted = Scripted {
   refuse = false,
   relay = None,
   reads = Arc::new $ Mutex::new $ Vec::new (),
+  named = "scripted".to_string (),
 }
 
 pub launched_of : &Scripted -> Vec Launch
 launched_of s = (s.launched.lock ().map (\v -> v.iter ().cloned ().collect ())).unwrap_or_default ()
 
-name (it Scripted) = "scripted".to_string ()
+name (it Scripted) = it.named.clone ()
 
 prepare (it Scripted) l =
   | it.launched.lock () is Ok held =
@@ -373,6 +376,7 @@ test "the host writes a private settings file with only the hooks"
     hook_command = "vpilot hook".to_string (),
     rows = 40,
     cols = 120,
+    restore = None,
   }
   (fs::create_dir_all $ &dir).expect "scratch"
   out = (prepared (host ((dir.to_string_lossy ()).to_string ()) ("git".to_string ())) l).expect "prepared"
