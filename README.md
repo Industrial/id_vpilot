@@ -68,8 +68,10 @@ branch `B` (made from HEAD if it does not exist), under
 
 `start --slot N --branch B [--base REF] [--repo URL] [--export] [HOST_REPO]` runs
 the session in [vagent](https://github.com/Industrial/id_vagent)'s microVM `N`,
-on a new branch `B` of the guest's clone (`--export HOST_REPO`: vagent pushes
-it from that host repository when the session ends). See *The VM backend*.
+on a new branch `B` of the guest's clone. `HOST_REPO` goes to vagent as
+`--host-repo`, and without `--repo` the guest clones its `origin` remote (an
+ssh URL in its https form); `--export`: vagent pushes the branch from that host
+repository when the session ends. See *The VM backend*.
 
 States: `starting` → `dialog:trust` / `dialog:mcp` → `idle` ⇄ `running` →
 `awaiting-permission` → (`running` on allow, `idle` on deny) … → `stopped`.
@@ -85,7 +87,9 @@ line back, or, for `watch`, one line per event until the session ends.
 | `{"op":"list"}` | `{"ok":true,"sessions":[{"id","dir","backend","branch","slot","state","claude_session","transcript","permission"}]}` |
 | `{"op":"start","dir":D,"branch":B?,"backend":"host"?,"args":[…]?}` | `{"id","dir","backend"}` |
 | `{"op":"start","slot":N,"branch":B,"backend":"vm"?,"base":REF?,"repo":URL?,"export":false?,"dir":HOST_REPO?,"args":[…]?}` | `{"id","dir","backend"}` (`vm` is the default when `slot` is given; `export` needs `dir`) |
-| `{"op":"send","id":I,"text":T}` | `{"ok":true,"id"}` (refused unless `idle` or `running`) |
+| `{"op":"send","id":I,"text":T}` | `{"ok":true,"id"}` when `idle`; `{"ok":true,"id","queued":N}` while a turn runs or waits for a permission: held, and typed when the input box is back (a `Pending` in the graph); refused otherwise |
+| `{"op":"input","id":I,"text":T,"attachments":[PATH…]?}` | as `send`, each path added as an `@PATH` mention (Claude Code attaches files and images that way) |
+| `{"op":"interrupt","id":I}` | `{"ok":true,"id"}`: Esc; the turn ends as `interrupted` (refused with no turn running) |
 | `{"op":"answer","id":I,"allow":true\|false}` | `{"ok":true,"id","allow"}`: a permission prompt, or the MCP dialog (allow Enter, deny Esc); refused with neither up |
 | `{"op":"keys","id":I,"keys":K}` | `{"ok":true,"id"}`: `K` is written as it is (the CLI turns the names below into bytes) |
 | `{"op":"screen","id":I}` | `{"ok":true,"id","screen":TEXT}` |
@@ -103,6 +107,7 @@ A refusal is `{"ok":false,"error":E}`. Events (`watch`) all carry
 | `error` | `message`: the API error that ended a turn (the state goes back to `idle`) |
 | `screen` | `text`: the terminal's text (with `"screen":true` only; at most every 250 ms) |
 | `end` | `reason` |
+| `partial` | `text`: the assistant text the screen shows while a turn runs (see the graph section) |
 
 `vpilot keys ID KEY...` takes key names: `enter`, `esc`, `up`, `down`, `tab`,
 `space`, `backspace`; any other word is typed as text. A backslash escape
@@ -126,7 +131,7 @@ microVM.
 ```sh
 vagent run --slot N --branch B [--base REF] [--repo URL] --tty \
   --command "cd /work/repo && exec claude ARGS --settings '{\"hooks\":…}'" \
-  --info $XDG_RUNTIME_DIR/vpilot/sessions/ID/info.json [--export --host-repo DIR]
+  --info $XDG_RUNTIME_DIR/vpilot/sessions/ID/info.json [--host-repo DIR] [--export]
 ```
 
 With `--tty` vagent's stdio is the guest's terminal, so the session is the
@@ -152,7 +157,11 @@ and the host's gateway); vpilot passes no credential.
 `--facts FILE` appends session facts as JSON lines: `session_started`
 (`dir`, `backend`, `repo`, `branch`, `slot`), `turn_started`, `turn_ended`,
 `turn_failed` (`error`), `tool_call`, `permission_requested`,
-`permission_answered`, `session_ended`, each with `session` and `at_ms`. The
+`permission_answered`, `session_ended`, `turn_interrupted`, and from the
+transcript `said` (`role`, `text`), `thought`, `tool_used` (`input`),
+`tool_output` (`status`, `output`, `exit`), `spawned`, `todos`, `usage`,
+`committed`, `pushed`, `opened`; and `queued` / `dequeued`; each with `session` and
+`at_ms` (a transcript fact's is its line's own time). The
 sink is a capability (`FactSink` in `src/fact.vlt`); the graph below is
 another, and both can be on.
 
@@ -193,8 +202,66 @@ valid interval, so `AsOf::valid_at(t)` answers "what was true at t"):
 | `Branch` | `name` (str), `part_of` → Repository |
 | `Session` | `id` (str: vpilot's session id, as in `vpilot ls`), `dir`, `backend` (str); `runs_on` → Host (open while the session lives; property `via`: the backend); `runs_in` → Slot (VM sessions, open while it lives); `on_branch` → Branch; `working_on` → Turn (open while the turn runs); `waits_for` → PermissionRequest (open until answered; property `answered`: bool); `ended` (str: the reason; `daemon_stopped` for a session a killed daemon left) |
 | `Turn` | `part_of` → Session, `prompt`, `reply` or `error` (str), `outcome` (`ended`, `failed`, `interrupted`) |
-| `ToolCall` | `part_of` → Turn (or Session), `tool`, `tool_use_id` (str) |
+| `ToolCall` | `part_of` → Turn (or Session), `tool`, `tool_use_id` (str); from the transcript: `input` or `input_ref` (its JSON), `output` or `output_ref`, `status` (`ok`, `error`, `interrupted`), `exit` (int, Bash); `read` / `edited` → File, `ran` → Command, `fetched` → URL, `spawned` → Subagent |
 | `PermissionRequest` | `session` → Session, `part_of` → Turn (or Session), `tool`, `what` (str), `allowed` (bool) |
+
+From the transcript (0.5): the daemon reads each session's Claude Code
+transcript (the path the SessionStart hook names; a VM session's from the
+guest's share) as it grows, at every tool call's end, at Stop and at the
+end, and writes the whole conversation in:
+
+| Kind | Statements |
+|---|---|
+| `Message` | `part_of` → Turn, `role` (`user`, `assistant`), `text` or `text_ref`, `at` |
+| `Thinking` | `part_of` → Turn, `duration_ms` (since the line before it), `text` or `text_ref` (often absent: Claude Code keeps a signature only), `at` |
+| `ToolResult` | `result_of` → ToolCall, `status`, `text` or `text_ref`, `at` |
+| `Subagent` | `part_of` → Turn, `description`, `agent_type`, `text` or `text_ref` (its prompt), `agent_id`; `spawned` from its Task/Agent ToolCall |
+| `Todo` | `part_of` → Session, `items` (the TodoWrite list, JSON), `done`, `total` (int; the latest list: each one replaces the last) |
+| `Usage` | `part_of` → Turn, `model`, `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens`, `cost_micros` (an estimate at list prices, in millionths of a dollar; absent for a model vpilot has no price for). One per turn, each model call counted once |
+| `File` | `path`, `part_of` → Repository (the longest repository path it is under) |
+| `Command` | `text` or `text_ref` (a Bash command; the same text is the same Command) |
+| `URL` | `url` |
+| `Commit` | `sha`, `subject`; `Session` `committed` / `pushed` → Commit (read off `git commit` / `git push` output) |
+| `PullRequest` | `url`, `number`; `Session` `opened` → PullRequest (read off `gh pr create` output) |
+| `Pending` | `part_of` → Session, `text` or `text_ref`, `status` (`sent`); `Session` `queued` → Pending, open until it is sent |
+
+`at` is milliseconds since the epoch, the transcript line's own time (and
+the statements' valid time). `File`, `Command`, `URL`, `Commit` and
+`PullRequest` are the host's: every session that touches one links to the
+same entity. A message the transcript writes after the Stop hook still
+lands in its turn.
+
+Text over 1024 bytes is not in the graph: it is kept beside it,
+content-addressed, in `blobs/` next to the graph's directory
+(`~/.local/state/vpilot/blobs/HEX`, 0600 files in a 0700 directory), and the
+statement is `PRED_ref` with the SHA-256 as hex. The same bearer fetches one:
+
+```
+GET http://127.0.0.1:7817/blobs/HEX      Authorization: Bearer TOKEN
+→ 200 text/plain (the text) | 404 | 401
+```
+
+Partial text is not a statement: while a turn runs, `watch` sends
+`{"event":"partial","session":ID,"text":T}`, the assistant text the
+terminal shows (the last `● ` block above the input box that is not a tool's
+row), at most every 100 ms while it changes. It is the screen's, so lines
+are wrapped where the terminal wrapped them and markdown is as drawn; the
+`reply` event (and the Message) after it is the exact text. In a live haiku
+session the first partial of a 200-word reply came 1.7 s before the Stop
+hook, growing every 100 to 200 ms.
+
+A turn's conversation, in order (`vpilot graph messages ID` prints it):
+
+```rust
+Query::find([v("at"), v("role"), v("text")])
+  .when(kind(v("m"), "Message"))
+  .when(edge(v("m"), "part_of", v("t")))
+  .when(edge(v("t"), "part_of", v("s")))
+  .when(edge(v("s"), "id", "v1798381120541-1"))
+  .when(edge(v("m"), "at", v("at")))
+  .when(edge(v("m"), "role", v("role")))
+  .when(edge(v("m"), "text", v("text")))  // and a second query for text_ref
+```
 
 Sessions now:
 

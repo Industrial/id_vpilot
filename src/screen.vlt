@@ -215,6 +215,14 @@ tool_row rest =
   name = ((rest.split '(').next ()).unwrap_or ""
   rest.contains '(' && !name.is_empty () && name.chars ().all (\c -> c.is_ascii_alphanumeric () || c == '_' || c == '-' || c == ':')
 
+-- Whether line `i` starts the assistant's text: a `● ` line that is not a
+-- tool call's row nor a tool's progress (`Reading 1 file…`, a `⎿` under it).
+reply_at : &[&str] -> usize -> bool
+reply_at lines i =
+  under = ((lines.get (i + 1)).copied ()).unwrap_or ""
+  | (lines[i].strip_prefix "● ") is Some r = !tool_row r && !r.trim_end ().ends_with '…' && !under.trim_start ().starts_with "⎿"
+  | _                                       = false
+
 -- The assistant's text as the screen shows it while a turn runs: the last
 -- `● ` block above the input box that is not a tool call's row, its
 -- continuation lines (indented two spaces) unindented. Best effort: the
@@ -225,7 +233,7 @@ partial_of text =
   -- The input box's top rule: the last rule with a `❯` line under it.
   rule = ((0 .. lines.len ()).rfind (\i -> lines[*i].starts_with "────" && ((lines.get (*i + 1)).is_some_and (\l -> l.starts_with "❯")))).unwrap_or (lines.len ())
   above = (lines.get (std::ops::RangeTo { end = rule })).unwrap_or (&[])
-  start = ((0 .. above.len ()).rfind (\i -> (above[*i].strip_prefix "● ").is_some_and (\r -> !tool_row r)))?
+  start = ((0 .. above.len ()).rfind (\i -> reply_at above (*i)))?
   first = ((above[start].strip_prefix "● ").unwrap_or "").to_string ()
   rest = ((above.iter ().skip (start + 1)).take_while (\l -> l.is_empty () || l.starts_with "  ")).map (\l -> (l.strip_prefix "  ").unwrap_or l)
   mut all = [first].to_vec ()
@@ -238,3 +246,4 @@ test "the reply being written is read off the screen, not the tool rows or the i
   shown = "❯ count the lines\n\n● Read(notes.txt)\n  ⎿  Read 4 lines\n\n● There are three lines:\n  alpha, beta\n  and gamma\n\n✻ Thinking…\n\n────────────\n❯ \n────────────\n"
   assert_eq! \-> partial_of shown \-> Some ("There are three lines:\nalpha, beta\nand gamma".to_string ())
   assert_eq! \-> partial_of "❯ hi\n\n● Bash(ls)\n\n────\n❯ \n" \-> None
+  assert_eq! \-> partial_of "❯ hi\n\n● Reading 1 file…\n\n● Counting lines\n  ⎿  $ wc -l notes.txt\n\n────\n❯ \n" \-> None
