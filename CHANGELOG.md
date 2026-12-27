@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.0 (2026-12-27)
 
 - `vpilot daemon`: starts the real interactive `claude` in PTYs it owns, gets
   past the workspace-trust and MCP-approval dialogs, types prompts and
