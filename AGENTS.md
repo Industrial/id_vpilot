@@ -19,7 +19,11 @@ transcript. The other subcommands are clients of its Unix-socket API.
 | `src/fsm.vlt` | Pure: the session state machine (inputs → state, actions) |
 | `src/launch.vlt` | Pure: the claude command line, the clean environment, vpilot's hooks-only settings |
 | `src/api.vlt` | Pure: the API's request, response and event lines |
-| `src/fact.vlt` | Facts and the `FactSink` capability (none, JSONL, recorded) |
+| `src/fact.vlt` | Facts and the `FactSink` capability (none, JSONL, fan-out, recorded) |
+| `src/graph.vlt` | Pure: the graph's schema, and each fact as a plan of statements over keys |
+| `src/store.vlt` | Feature `graph`: the id_effect_graph file store, the `GraphFacts` sink, the Graph RPC service for Atlas (bearer token) |
+| `src/store_off.vlt` | The same API without the graph: the crates.io build |
+| `bin/crates-io` | A cargo command on the crates.io manifest (the graph's git dependencies stripped) |
 | `src/backend.vlt` | The `Backend` and `Terminal` capabilities: host (PTY) and scripted |
 | `src/vm.vlt` | The VM backend: `vagent run --tty` in the PTY, hooks relayed through a file on the guest's share, the share read without following links |
 | `src/daemon.vlt` | Sessions as acquire/use/release; every request; tests against the scripted backend |
@@ -45,11 +49,17 @@ devenv test                 # both: the CI gate
 
 - Source is Voltaic (`.vlt`) on id_effect. Do not add hand-written Rust beyond
   the `include!`s; `rust` blocks inside `.vlt` are for the async I/O edges
-  (tokio sockets, the PTY) only. No hand-rolled threads, loops or retries: use
+  (tokio sockets, the PTY, the graph and its server) only. No hand-rolled
+  threads, loops or retries: use
   id_effect's effects, resources, schedules and streams.
 - Voltaic and id_effect are pinned exactly (`=x.y.z`). Bump them deliberately
   and run the full gate.
 - `Cargo.lock` is committed and is what Nix builds from.
+- The graph's dependencies are git-only (id_effect_graph's remote surface is not
+  on crates.io): they sit between `# >>> graph` and `# <<< graph` in Cargo.toml,
+  with the `[patch.crates-io]` that puts every id_effect crate on the same rev.
+  crates.io gets the manifest without that block (`bin/crates-io cargo publish`);
+  `check` runs clippy, the tests and `cargo package` on both.
 - Behaviour changes need a test in the `.vlt` file they touch. Tests run
   against recorded fixtures and the scripted backend: nothing in the test
   suite may start claude or call a model.

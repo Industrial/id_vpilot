@@ -13,6 +13,8 @@
 pub data Screen
   = Trust bool
   | Mcp
+  | McpCleared
+  | Imports bool
   | Permission
   | Ready
   | Other
@@ -25,10 +27,18 @@ pub data Screen
 pub recognise : &str -> Screen
 recognise text =
   | text.contains "Yes, I trust this folder"                                         = Screen::Trust $ selected text "Yes, I trust this folder"
+  | mcp_cleared text                                                                  = Screen::McpCleared
   | text.contains "MCP servers found in this project" || text.contains "Esc to reject all" = Screen::Mcp
+  | text.contains "Allow external CLAUDE.md file imports?"                            = Screen::Imports $ selected text "No, disable external imports"
   | text.contains "Do you want to proceed?" && text.contains "Esc to cancel"         = Screen::Permission
   | input_box text                                                                    = Screen::Ready
   | _                                                                                 = Screen::Other
+
+-- The multi-select MCP dialog (Claude Code 2.1.330 in a project with
+-- `.mcp.json`) after Esc: every server unchecked, the cursor on "Enable
+-- selected". It stays up until that is confirmed (Enter: none enabled).
+mcp_cleared : &str -> bool
+mcp_cleared text = text.contains "MCP servers found in this project" && !text.contains "[✔]" && selected text "Enable selected"
 
 -- Whether the line holding `option` has the selection cursor.
 selected : &str -> &str -> bool
@@ -55,6 +65,7 @@ default_policy = Policy {
 }
 
 pub const DOWN : &str = "\u{1b}[B"
+pub const UP : &str = "\u{1b}[A"
 pub const ENTER : &str = "\r"
 pub const ESC : &str = "\u{1b}"
 
@@ -65,6 +76,9 @@ dialog_keys p s =
   | s is Screen::Trust true && p.trust  = Some $ ENTER.to_string ()
   | s is Screen::Mcp && !p.mcp          = Some $ ESC.to_string ()
   | s is Screen::Mcp && p.mcp           = Some $ ENTER.to_string ()
+  | s is Screen::McpCleared && !p.mcp   = Some $ ENTER.to_string ()
+  | s is Screen::Imports true           = Some $ ENTER.to_string ()
+  | s is Screen::Imports false          = Some $ UP.to_string ()
   | _                                   = None
 
 -- The keys that answer the MCP-approval dialog: Enter takes the selected
@@ -133,6 +147,9 @@ screen name =
   recognise $ &text
 
 test "every recorded dialog is recognised"
+  assert_eq! \-> screen "imports" \-> Screen::Imports true
+  assert_eq! \-> screen "mcp-select" \-> Screen::Mcp
+  assert_eq! \-> screen "mcp-cleared" \-> Screen::McpCleared
   assert_eq! \-> screen "trust" \-> Screen::Trust false
   assert_eq! \-> screen "trust-yes-selected" \-> Screen::Trust true
   assert_eq! \-> screen "mcp" \-> Screen::Mcp
@@ -179,6 +196,14 @@ test "an API error under the input box is found, and counted"
   assert_eq! \-> api_errors (&text) \-> (1, "API Error: 401 Invalid bearer token".to_string ())
   idle = (std::fs::read_to_string "{env!("CARGO_MANIFEST_DIR")}/src/fixtures/screens/idle.txt").expect "fixture"
   assert_eq! \-> api_errors (&idle) \-> (0, String::new ())
+
+test "the multi-select MCP dialog: Esc clears it, Enter on Enable selected confirms none"
+  assert_eq! \-> dialog_keys (default_policy ()) Screen::Mcp \-> Some (ESC.to_string ())
+  assert_eq! \-> dialog_keys (default_policy ()) Screen::McpCleared \-> Some (ENTER.to_string ())
+
+test "external CLAUDE.md imports are declined: Enter on No, else up to it"
+  assert_eq! \-> dialog_keys (default_policy ()) (Screen::Imports true) \-> Some (ENTER.to_string ())
+  assert_eq! \-> dialog_keys (default_policy ()) (Screen::Imports false) \-> Some (UP.to_string ())
 
 test "the MCP dialog: Enter takes the servers, Esc rejects them"
   assert_eq! \-> mcp_keys true \-> ENTER

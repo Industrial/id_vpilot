@@ -26,13 +26,16 @@ import crate::common::VpilotError
 import crate::common::VpilotError::Usage
 import crate::daemon::{ClockTool, Config, Daemon, SystemClock, daemon_of, stop_all}
 import crate::event::envelope
-import crate::fact::{Facts, JsonlFacts, NoFacts}
+import crate::fact::{Facts, Fanout, JsonlFacts, NoFacts}
+import crate::cli::graph_token_of
+import crate::store::{Opened, graph_query, opened, served, sink_of}
 import crate::screen::default_policy
 import crate::server::{bound, requested, serve_api, serve_hooks}
 
--- The daemon for its options; `exe` is this binary, which the hooks run.
-pub daemon_for : DaemonOptions -> String -> Daemon
-daemon_for o exe =
+-- The daemon for its options; `exe` is this binary, which the hooks run;
+-- `graph` the graph's sink, when there is one.
+pub daemon_for : DaemonOptions -> String -> Option Facts -> Daemon
+daemon_for o exe graph =
   config = Config {
     claude = o.claude.clone (),
     exe,
@@ -40,16 +43,21 @@ daemon_for o exe =
     runtime_dir = o.runtime_dir.clone (),
     policy = default_policy (),
   }
-  facts = facts_for $ &o.facts
+  facts = facts_for (&o.facts) graph
   backends = [BackendTool (Arc::new (host (o.state_dir.clone ()) ("git".to_string ()))), BackendTool (Arc::new (vm (o.vagent.clone ())))].to_vec ()
   daemon_of config backends facts (ClockTool (Arc::new SystemClock))
 
-facts_for : &Option String -> Facts
-facts_for path =
-  | path is Some p = Facts $ Arc::new (JsonlFacts {
+facts_for : &Option String -> Option Facts -> Facts
+facts_for path graph =
+  jsonl = path.as_ref ().map (\p -> Facts $ Arc::new (JsonlFacts {
     path = p.clone (),
+  }))
+  | jsonl.is_some () && graph.is_some () = Facts $ Arc::new (Fanout {
+    sinks = (jsonl.into_iter ().chain graph).collect (),
   })
-  | _              = Facts $ Arc::new NoFacts
+  | jsonl is Some j = j
+  | graph is Some g = g
+  | _               = Facts $ Arc::new NoFacts
 
 said : String -> Effect () Never HNil
 said line = suspend $ move \->
@@ -57,36 +65,51 @@ said line = suspend $ move \->
   succeed (())
 
 -- The sockets gone, so a later daemon binds cleanly.
-unbound : String -> String -> Effect () Never HNil
-unbound api hooks = suspend $ move \->
+unbound : String -> String -> Option String -> Effect () Never HNil
+unbound api hooks token = suspend $ move \->
   (std::fs::remove_file $ &api).ok ()
   (std::fs::remove_file $ &hooks).ok ()
+  | token is Some t = (std::fs::remove_file $ &t).ok ()
+  | _               = None
   succeed (())
 
--- The daemon: serve both sockets until interrupted.
-pub daemon : DaemonOptions -> Daemon -> Effect () VpilotError HNil
-daemon o d =
+-- The daemon: serve both sockets (and the graph) until interrupted.
+pub daemon : DaemonOptions -> Daemon -> Option Opened -> Effect () VpilotError HNil
+daemon o d g =
   api = o.socket.clone ()
   hooks = o.hook_socket.clone ()
   d2 = d.clone ()
   d3 = d.clone ()
   shown = o.socket.clone ()
   acquired = (bound (api.clone ())).flat_map (move \a -> (bound (hooks.clone ())).map (move \h -> (a, h)))
-  served = move \pair -> serving (d2.clone ()) (shown.clone ()) pair
+  token = (g.as_ref ()).map (\_ -> graph_token_of (&o))
+  served_by = move \pair -> serving (d2.clone ()) (shown.clone ()) (g.clone ()) pair
   api2 = o.socket.clone ()
   hooks2 = o.hook_socket.clone ()
-  done = move \_pair _kind -> (stop_all (d3.clone ())).flat_map (move \_ -> unbound api2 hooks2)
-  acquire_use_release acquired served done
+  done = move \_pair _kind -> (stop_all (d3.clone ())).flat_map (move \_ -> unbound api2 hooks2 token)
+  acquire_use_release acquired served_by done
 
-serving : Daemon -> String -> (Arc tokio::net::UnixListener, Arc tokio::net::UnixListener) -> Effect () VpilotError HNil
-serving d shown pair = effect!
+serving : Daemon -> String -> Option Opened -> (Arc tokio::net::UnixListener, Arc tokio::net::UnixListener) -> Effect () VpilotError HNil
+serving d shown g pair = effect!
   let (api, hooks) = pair;
   ~said(format!("serving {shown}"));
   let a = ~serve_api(d.clone(), api).fork();
   let h = ~serve_hooks(d.clone(), hooks).fork();
+  let s = ~graph_served(g).fork();
   ~a.join::<HNil>();
   ~h.join::<HNil>();
+  ~s.join::<HNil>();
   ()
+
+graph_served : Option Opened -> Effect () VpilotError HNil
+graph_served g =
+  | g is Some o = served o
+  | _           = succeed (())
+
+-- The daemon with its graph (opened first: a graph that cannot open, or a
+-- taken port, fails the start).
+daemon_with_graph : DaemonOptions -> String -> Effect () VpilotError HNil
+daemon_with_graph o exe = (opened (o.clone ())).flat_map (move \g -> daemon (o.clone ()) (daemon_for (o.clone ()) (exe.clone ()) ((g.as_ref ()).map (\x -> sink_of x))) g)
 
 -- The hook: stdin to the hook socket. Every failure is said on stderr and
 -- the hook still exits 0: a daemon that is down never blocks a session.
@@ -146,9 +169,10 @@ program parsed =
   exe = ((std::env::current_exe ().ok ()).map (\p -> p.to_string_lossy ().to_string ())).unwrap_or ("vpilot".to_string ())
   | parsed is Err why                         = fail $ Usage "{why}\n{USAGE}"
   | parsed is Ok (Command::Help)              = succeed (())
-  | parsed is Ok (Command::Daemon o)          = daemon (o.clone ()) (daemon_for o exe)
+  | parsed is Ok (Command::Daemon o)          = daemon_with_graph (o.clone ()) exe
   | parsed is Ok (Command::Hook socket id)    = (hooked socket id).widen ()
   | parsed is Ok (Command::Client socket r)   = client socket r
+  | parsed is Ok (Command::GraphQuery at token what) = graph_query at token what
 
 -- On a fiber of the runtime's executor: `run_main` polls its root outside
 -- the executor's context, and the sockets need the reactor. Ctrl-C (and
@@ -182,6 +206,6 @@ test "a refusal fails the client with the daemon's words"
 
 test "the daemon's backends and facts come from its options"
   o = defaults (Some $ "/run/user/1".to_string ()) None (Some $ "/h".to_string ())
-  d = daemon_for o ("/bin/vpilot".to_string ())
+  d = daemon_for o ("/bin/vpilot".to_string ()) None
   assert_eq! \-> d.config.hook_socket \-> "/run/user/1/vpilot/hook.sock"
   assert_eq! \-> d.backends[0].0.name () \-> "host"

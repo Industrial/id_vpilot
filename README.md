@@ -35,7 +35,8 @@ behaviour (a child session does not save its transcript). Your own settings,
 hooks, MCP servers and login apply as they always do.
 
 At start-up vpilot accepts the workspace-trust dialog (you named the
-directory) and rejects a project's new MCP servers (it enables none). Any
+directory), rejects a project's new MCP servers (it enables none) and declines
+external CLAUDE.md imports (it adds no context). Any
 other dialog waits for you: `vpilot screen` shows it, `vpilot keys` answers it.
 Should the MCP dialog stay up (state `dialog:mcp`), `vpilot answer ID allow`
 takes the servers (Enter) and `vpilot reject-mcp ID` (or `answer ID deny`)
@@ -148,18 +149,73 @@ guest, not proof.
 The guest's model access is the slot's business (vagent's per-session bearer
 and the host's gateway); vpilot passes no credential.
 
-`--facts FILE` appends session facts as JSON lines: `session_started`,
-`turn_started`, `turn_ended`, `turn_failed` (`error`), `tool_call`, `permission_requested`,
+`--facts FILE` appends session facts as JSON lines: `session_started`
+(`dir`, `backend`, `repo`, `branch`, `slot`), `turn_started`, `turn_ended`,
+`turn_failed` (`error`), `tool_call`, `permission_requested`,
 `permission_answered`, `session_ended`, each with `session` and `at_ms`. The
-sink is a capability (`FactSink` in `src/fact.vlt`); a graph store is the next
-implementation.
+sink is a capability (`FactSink` in `src/fact.vlt`); the graph below is
+another, and both can be on.
+
+## The graph (for Atlas)
+
+The daemon keeps every session's facts as a temporal statement graph
+([id_effect_graph](https://github.com/Industrial/id_effect/tree/main/crates/id_effect_graph)),
+in `--graph DIR` (default `$XDG_STATE_HOME/vpilot/graph`, i.e.
+`~/.local/state/vpilot/graph/`, 0700; `--graph off`: none), and serves it to
+one reader.
+
+| | |
+|---|---|
+| endpoint | `ws://127.0.0.1:7817/rpc/ws` (`--graph-listen ADDR`; `off`: not served). Loopback by default; the Graph RPC service, version 1 (`transact`, `query`, `watch`), over one WebSocket |
+| auth | `Authorization: Bearer TOKEN` on the upgrade request; anything else gets HTTP 401 |
+| token | a new one at every daemon start: 32 random bytes as 64 hex characters, in `$XDG_RUNTIME_DIR/vpilot/graph.token` (`--graph-token FILE`), mode 0600 in the 0700 runtime directory; removed when the daemon stops. Read it again after a restart |
+| principal | the token's bearer is `atlas.HOST` (HOST: the host name). It reads this host's space `vpilot.HOST/sessions` and every schema space, and writes only its own spaces (`atlas.HOST/*`); it declares no schema |
+| writer | the daemon writes as `vpilot.HOST` into `vpilot.HOST/sessions`. Graph names allow letters, digits, `.`, `_` and `-`, so `.` stands where `@` would |
+
+A client (Rust):
+
+```rust
+let mut req = "ws://127.0.0.1:7817/rpc/ws".into_client_request()?;
+req.headers_mut().insert("authorization", format!("Bearer {token}").parse()?);
+let graph = GraphClient::new(WsClient::connect_with(req, &WsClientConfig::default()).await?);
+// graph.query(q), graph.watch(q, after_cursor): resume with the last Change's cursor
+```
+
+The schema (declared by the daemon at start; every statement is valid from
+its fact's `at_ms`; an edge that stops holding is retracted, which closes its
+valid interval, so `AsOf::valid_at(t)` answers "what was true at t"):
+
+| Kind | Statements |
+|---|---|
+| `Host` | `name` (str) |
+| `Slot` | `number` (int), `part_of` → Host |
+| `Repository` | `path` (str: the directory a session was started from, or the guest's clone URL), `part_of` → Host |
+| `Branch` | `name` (str), `part_of` → Repository |
+| `Session` | `id` (str: vpilot's session id, as in `vpilot ls`), `dir`, `backend` (str); `runs_on` → Host (open while the session lives; property `via`: the backend); `runs_in` → Slot (VM sessions, open while it lives); `on_branch` → Branch; `working_on` → Turn (open while the turn runs); `waits_for` → PermissionRequest (open until answered; property `answered`: bool); `ended` (str: the reason; `daemon_stopped` for a session a killed daemon left) |
+| `Turn` | `part_of` → Session, `prompt`, `reply` or `error` (str), `outcome` (`ended`, `failed`, `interrupted`) |
+| `ToolCall` | `part_of` → Turn (or Session), `tool`, `tool_use_id` (str) |
+| `PermissionRequest` | `session` → Session, `part_of` → Turn (or Session), `tool`, `what` (str), `allowed` (bool) |
+
+Sessions now:
+
+```rust
+Query::find([v("id"), v("dir")])
+  .when(kind(v("s"), "Session"))
+  .when(edge(v("s"), "id", v("id")))
+  .when(edge(v("s"), "runs_on", v("_host")))
+  .when(edge(v("s"), "dir", v("dir")))
+```
+
+The graph needs id_effect_graph from git (its remote surface is not on
+crates.io yet): the flake's package has it; the crates.io crate is built
+without it (`bin/crates-io`), and there `--graph` does nothing.
 
 ## NixOS
 
 ```nix
 {
   inputs.id_vpilot = {
-    url = "github:Industrial/id_vpilot/v0.3.0";
+    url = "github:Industrial/id_vpilot/v0.4.0";
     inputs.nixpkgs.follows = "nixpkgs";
   };
   # in a host's configuration:
@@ -169,13 +225,15 @@ implementation.
     autoStart = true;                          # with every user session
     claude = "${pkgs.claude-code}/bin/claude"; # default: "claude" on the service's PATH
     # facts = "%h/.local/state/vpilot/facts.jsonl";
+    # graph = "%h/.local/state/vpilot/graph";   # the default; graphListen = "127.0.0.1:7817"
   };
 }
 ```
 
 That is a systemd *user* service, `vpilot.service`; without `autoStart`,
 `systemctl --user start vpilot`. Options: `package`, `claude`, `vagent`, `socket`,
-`hookSocket`, `facts`, `path`, `autoStart`. Also `packages.<system>.default`
+`hookSocket`, `facts`, `graph` (null: no graph), `graphListen` (null: not served),
+`graphToken`, `path`, `autoStart`. Also `packages.<system>.default`
 and `overlays.default` (`pkgs.id_vpilot`).
 
 ## Cargo
@@ -183,6 +241,10 @@ and `overlays.default` (`pkgs.id_vpilot`).
 ```sh
 cargo install id_vpilot
 ```
+
+The crates.io crate has no graph (its id_effect_graph dependency is git-only for
+now); `cargo install --git https://github.com/Industrial/id_vpilot --tag v0.4.0`
+or the flake has it.
 
 ## Development
 

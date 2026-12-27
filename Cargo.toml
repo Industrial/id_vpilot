@@ -37,6 +37,38 @@ vt100 = "0.16"
 libc = "0.2"
 serde_json = "1"
 
+# >>> graph: stripped from the crates.io manifest by bin/crates-io (everything up to `<<< graph`)
+# The graph (feature `graph`, on by default here): the daemon's facts as a temporal statement
+# graph, served to Atlas over WebSocket. id_effect_graph's remote surface is not on crates.io
+# yet, so it comes from git at one rev, and [patch.crates-io] below puts the id_effect crates
+# above on the same rev (one id_effect per build). crates.io gets vpilot without the graph:
+# `bin/crates-io cargo package` builds the crate from a copy of this manifest with this block
+# and the two below removed.
+id_effect_graph = { git = "https://github.com/Industrial/id_effect", rev = "69ed6993aac902f680fa10801408478bf3c19f82", features = ["rpc"], optional = true }
+id_effect_rpc = { git = "https://github.com/Industrial/id_effect", rev = "69ed6993aac902f680fa10801408478bf3c19f82", features = ["ws"], optional = true }
+id_effect_authz = { git = "https://github.com/Industrial/id_effect", rev = "69ed6993aac902f680fa10801408478bf3c19f82", features = ["axum"], optional = true }
+id_effect_axum = { git = "https://github.com/Industrial/id_effect", rev = "69ed6993aac902f680fa10801408478bf3c19f82", optional = true }
+id_effect_tokio = { git = "https://github.com/Industrial/id_effect", rev = "69ed6993aac902f680fa10801408478bf3c19f82", optional = true }
+axum = { version = "0.8.9", optional = true }
+tokio-tungstenite = { version = "=0.29.0", default-features = false, features = ["handshake"], optional = true }
+
+[features]
+default = ["graph"]
+graph = ["dep:id_effect_graph", "dep:id_effect_rpc", "dep:id_effect_authz", "dep:id_effect_axum", "dep:id_effect_tokio", "dep:axum", "dep:tokio-tungstenite"]
+
+[patch.crates-io]
+id_effect = { git = "https://github.com/Industrial/id_effect", rev = "69ed6993aac902f680fa10801408478bf3c19f82" }
+id_effect_cli = { git = "https://github.com/Industrial/id_effect", rev = "69ed6993aac902f680fa10801408478bf3c19f82" }
+# <<< graph
+
+[dev-dependencies]
+# The graph's remote test: a server and a client on loopback, on a real runtime.
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time"] }
+
+[lints.rust]
+# `graph` is no feature of the crates.io manifest.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("graph"))'] }
+
 # Voltaic as a library: build.rs compiles src/*.vlt to Rust. The published
 # crates ship their generated Rust, so no voltaic binary or bootstrap is needed.
 # Pinned exactly (0.2.0 had silent miscompiles). Bump deliberately and re-run the tests.

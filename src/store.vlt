@@ -1,0 +1,743 @@
+-- The daemon's graph (feature `graph`; `src/store_off.vlt` is the build
+-- without it): an id_effect_graph file store in `--graph DIR`, the facts of
+-- every session transacted into this host's own space, and the Graph RPC
+-- service on `--graph-listen` for Atlas.
+--
+--   writer   vpilot.HOST           (the graph's own writer; names allow
+--                                   letters, digits, `.`, `_`, `-`: no `@`)
+--   space    vpilot.HOST/sessions  (shared with every caller)
+--   reader   atlas.HOST            (the bearer of the token file: reads this
+--                                   host's spaces, writes only its own)
+--   endpoint ws://ADDR/rpc/ws      (`Authorization: Bearer TOKEN`)
+--
+-- The token is new at every start: 32 random bytes, hex, in the token file
+-- (0600, in the runtime directory, which is 0700). Any other caller gets 401.
+--
+-- What each fact says is `src/graph.vlt`'s plan; this module turns a plan
+-- into a transaction and keeps the ids of what it made under the plan's keys.
+-- A transaction that fails is said on stderr and dropped: the session goes on.
+-- At start the keys of the host, slots, repositories and branches already in
+-- the graph are found again, and edges a previous daemon left open (it was
+-- killed) are closed.
+
+import std::collections::{BTreeSet, HashMap}
+import std::sync::Arc
+
+import id_effect::{Effect, HNil, Never, succeed, suspend}
+import id_effect_graph::{Graph, Ref}
+
+import crate::cli::{DaemonOptions, graph_dir, graph_listen_of, graph_token_of}
+import crate::common::VpilotError
+import crate::common::VpilotError::{Io, Usage}
+import crate::fact::{FactSink, Facts, Stamped, kind_of}
+import crate::graph::{KINDS, Obj, Op, after, plan_of, predicates}
+
+-- The space the daemon writes.
+pub const SPACE : &str = "sessions"
+
+-- The graph's writer on `host`.
+pub writer_of : &str -> String
+writer_of host = "vpilot.{host}"
+
+-- The principal the token file's bearer is.
+pub reader_of : &str -> String
+reader_of host = "atlas.{host}"
+
+-- This host's name, kept to the graph's name alphabet.
+pub host_name : String
+host_name =
+  raw = ((std::fs::read_to_string "/proc/sys/kernel/hostname").ok ()).unwrap_or ("localhost".to_string ())
+  kept = ((raw.trim ().chars ()).filter (\c -> c.is_ascii_alphanumeric () || *c == '-' || *c == '.')).collect () : String
+  | kept.is_empty () = "localhost".to_string ()
+  | _                = kept
+
+-- The daemon's graph as a fact sink: the graph, the host, and the ids made
+-- under each key of the plan (one transaction at a time: the plan depends on
+-- the keys the last one left).
+@derive Clone
+pub data GraphFacts
+  pub graph Graph
+  pub host  String
+  pub keys  (Arc (tokio::sync::Mutex (HashMap String Ref)))
+
+instance FactSink GraphFacts
+  publish : &Self -> Stamped -> Effect () Never HNil
+  publish it fact = transacted (it.clone ()) fact
+
+-- The schema vpilot writes, less what the graph has already.
+schema_draft : &id_effect_graph::Schema -> id_effect_graph::TxDraft
+schema_draft have = rust
+  use id_effect_graph::{PredDecl, TxDraft, ValueType};
+  let mut d = TxDraft::schema();
+  for k in KINDS {
+      if !have.has_kind(k) {
+          d.declare_kind(k);
+      }
+  }
+  for p in predicates() {
+      let known = id_effect_graph::Pred::new(&p.name).ok().and_then(|n| have.predicate(&n).cloned());
+      if known.is_some() {
+          continue;
+      }
+      let mut decl = PredDecl::new(p.name.as_str());
+      if let Some(e) = p.domain.strip_prefix("edge:") {
+          decl = decl.subject_edge(e);
+      } else if !p.domain.is_empty() {
+          decl = decl.subject_kind(p.domain.as_str());
+      }
+      decl = match p.range.as_str() {
+          "str" => decl.value(ValueType::Str),
+          "int" => decl.value(ValueType::Int),
+          "bool" => decl.value(ValueType::Bool),
+          r => match r.strip_prefix("kind:") {
+              Some(k) => decl.object_kind(k),
+              None => decl,
+          },
+      };
+      if p.one {
+          decl = decl.one();
+      }
+      d.declare_predicate(decl);
+  }
+  d
+
+-- A plan as a transaction valid from `at_ms`, and the placeholders it makes
+-- under each key. A step naming a key nobody made is left out.
+pub draft_of : &HashMap String Ref -> &[Op] -> u64 -> (id_effect_graph::TxDraft, Vec (String, id_effect_graph::Temp))
+draft_of known ops at_ms = rust
+  use id_effect_graph::{DraftObject, Node, Temp, Timestamp, TxDraft, Value};
+  let mut d = TxDraft::new(SPACE).source("vpilot").valid_from(Timestamp(at_ms as i64));
+  let mut temps: HashMap<String, Temp> = HashMap::new();
+  let mut made: Vec<(String, Temp)> = Vec::new();
+  let node = |temps: &HashMap<String, Temp>, k: &str| -> Option<Node> {
+      temps.get(k).map(|t| Node::from(*t)).or_else(|| known.get(k).map(Node::from))
+  };
+  for op in ops {
+      match op {
+          Op::Make(k, kind) => {
+              let t = d.entity(kind.as_str());
+              temps.insert(k.clone(), t);
+              made.push((k.clone(), t));
+          }
+          Op::Say(st, subject, pred, obj) => {
+              let Some(s) = node(&temps, subject) else { continue };
+              let o: DraftObject = match obj {
+                  Obj::To(k) => match node(&temps, k) {
+                      Some(n) => n.into(),
+                      None => continue,
+                  },
+                  Obj::Text(t) => Value::Str(t.clone()).into(),
+                  Obj::Number(n) => Value::Int(*n).into(),
+                  Obj::Flag(b) => Value::Bool(*b).into(),
+              };
+              let t = d.assert(s, pred.as_str(), o);
+              if !st.is_empty() {
+                  temps.insert(st.clone(), t);
+                  made.push((st.clone(), t));
+              }
+          }
+          Op::End(k) => {
+              if let Some(r) = known.get(k) {
+                  d.retract(r.id().clone());
+              }
+          }
+          Op::Forget(_) => {}
+      }
+  }
+  (d, made)
+
+-- One fact into the graph: its plan, transacted; the keys updated.
+transacted : GraphFacts -> Stamped -> Effect () Never HNil
+transacted g fact = rust
+  let keys = g.keys.clone();
+  let graph = g.graph.clone();
+  let host = g.host.clone();
+  id_effect::from_async(move || async move { Ok::<_, Never>(keys.lock_owned().await) }).flat_map(move |mut held| {
+      let known: BTreeSet<String> = held.keys().cloned().collect();
+      let ops = plan_of(&known, &host, &fact);
+      if ops.is_empty() {
+          return succeed(());
+      }
+      let left = after(&known, &ops);
+      let (draft, made) = draft_of(&held, &ops, fact.at_ms);
+      let kind = kind_of(&fact.fact).to_string();
+      graph
+          .transact(draft)
+          .map(move |receipt| {
+              for (k, t) in made {
+                  if let Ok(r) = receipt.resolve(t) {
+                      held.insert(k, r);
+                  }
+              }
+              held.retain(|k, _| left.contains(k));
+          })
+          .catch(move |e| {
+              eprintln!("vpilot: graph: {kind}: {e}");
+              succeed(())
+          })
+  })
+
+-- The schema in force, declared where it is missing.
+declared : Graph -> Effect () VpilotError HNil
+declared graph = suspend $ move \->
+  d = schema_draft $ &graph.schema ()
+  | d.is_empty () = succeed (())
+  | _             = ((graph.transact d).map (\_ -> ())).map_err (\e -> Io "declaring the graph's schema: {e}")
+
+-- What the graph already holds of this host: the keys of its host, slots,
+-- repositories and branches, and the edges a killed daemon left open (closed
+-- now, the sessions ended as `daemon_stopped`).
+recovered : Graph -> String -> Effect GraphFacts VpilotError HNil
+recovered graph host = rust
+  use id_effect_graph::{Datum, Query, Timestamp, TxDraft, Value, edge, edge_as, kind, v};
+  let q_host = Query::find([v("h")]).when(kind(v("h"), "Host")).when(edge(v("h"), "name", Value::Str(host.clone())));
+  let q_slot = Query::find([v("x"), v("n")]).when(kind(v("x"), "Slot")).when(edge(v("x"), "number", v("n")));
+  let q_repo = Query::find([v("x"), v("p")]).when(kind(v("x"), "Repository")).when(edge(v("x"), "path", v("p")));
+  let q_branch = Query::find([v("x"), v("p"), v("b")])
+      .when(kind(v("x"), "Branch"))
+      .when(edge(v("x"), "name", v("b")))
+      .when(edge(v("x"), "part_of", v("r")))
+      .when(edge(v("r"), "path", v("p")));
+  let q_open = Query::find([v("st"), v("pred"), v("s")]).when(kind(v("s"), "Session")).when(edge_as(v("st"), v("s"), v("pred"), v("_o")));
+  let g = graph.clone();
+  graph
+      .query(q_host)
+      .zip(graph.query(q_slot))
+      .zip(graph.query(q_repo))
+      .zip(graph.query(q_branch))
+      .zip(graph.query(q_open))
+      .map_err(|e| Io(format!("reading the graph: {e}")))
+      .flat_map(move |((((hosts, slots), repos), branches), open)| {
+          let text = |d: &Datum| match d {
+              Datum::Value(Value::Str(s)) => Some(s.clone()),
+              Datum::Value(Value::Int(n)) => Some(n.to_string()),
+              Datum::Pred(p) => Some(p.as_str().to_string()),
+              _ => None,
+          };
+          let reference = |d: &Datum| match d {
+              Datum::Ref(r) => Some(r.clone()),
+              _ => None,
+          };
+          let mut keys: HashMap<String, Ref> = HashMap::new();
+          for r in &hosts.rows {
+              if let Some(h) = reference(&r.0[0]) {
+                  keys.insert("host".to_string(), h);
+              }
+          }
+          for r in &slots.rows {
+              if let (Some(x), Some(n)) = (reference(&r.0[0]), text(&r.0[1])) {
+                  keys.insert(format!("slot:{n}"), x);
+              }
+          }
+          for r in &repos.rows {
+              if let (Some(x), Some(p)) = (reference(&r.0[0]), text(&r.0[1])) {
+                  keys.insert(format!("repo:{p}"), x);
+              }
+          }
+          for r in &branches.rows {
+              if let (Some(x), Some(p), Some(b)) = (reference(&r.0[0]), text(&r.0[1]), text(&r.0[2])) {
+                  keys.insert(format!("branch:{p}#{b}"), x);
+              }
+          }
+          let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
+          let mut stale = TxDraft::new(SPACE).source("vpilot").valid_from(Timestamp(now));
+          for r in &open.rows {
+              let pred = text(&r.0[1]).unwrap_or_default();
+              if !matches!(pred.as_str(), "runs_on" | "runs_in" | "working_on" | "waits_for") {
+                  continue;
+              }
+              if let Some(st) = reference(&r.0[0]) {
+                  stale.retract(st.id().clone());
+              }
+              if pred == "runs_on" {
+                  if let Some(s) = reference(&r.0[2]) {
+                      stale.assert(s, "ended", "daemon_stopped");
+                  }
+              }
+          }
+          let found = GraphFacts {
+              graph: g.clone(),
+              host,
+              keys: Arc::new(tokio::sync::Mutex::new(keys)),
+          };
+          let closed: Effect<(), VpilotError, HNil> = if stale.is_empty() {
+              succeed(())
+          } else {
+              g.transact(stale).map(|_| ()).map_err(|e| Io(format!("closing what a previous daemon left open: {e}")))
+          };
+          closed.map(move |_| found)
+      })
+
+-- The daemon's graph in `dir`: opened (made 0700), its schema declared, what
+-- it holds of this host found again.
+pub graph_facts : String -> String -> Effect GraphFacts VpilotError HNil
+graph_facts dir host = rust
+  use std::os::unix::fs::PermissionsExt;
+  id_effect::suspend(move || {
+      if let Err(e) = std::fs::create_dir_all(&dir).and_then(|_| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))) {
+          return id_effect::fail(Io(format!("making {dir}: {e}")));
+      }
+      let writer = match id_effect_graph::WriterId::new(writer_of(&host)) {
+          Ok(w) => w,
+          Err(e) => return id_effect::fail(Usage(format!("the graph's writer for host {host}: {e}"))),
+      };
+      let shown = dir.clone();
+      id_effect_graph::Graph::file(&dir, id_effect_graph::GraphConfig::new(writer))
+          .map_err(move |e| Io(format!("opening the graph in {shown}: {e}")))
+          .flat_map(move |graph| declared(graph.clone()).flat_map(move |_| recovered(graph, host)))
+  })
+
+-- A new bearer token: 32 bytes from the kernel, as hex.
+fresh_token : Result String String
+fresh_token = rust
+  use std::io::Read;
+  let mut bytes = [0u8; 32];
+  std::fs::File::open("/dev/urandom")
+      .and_then(|mut f| f.read_exact(&mut bytes))
+      .map_err(|e| format!("reading /dev/urandom: {e}"))?;
+  Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+
+-- The token at `path`, 0600, replacing any earlier one.
+written_token : &str -> &str -> Result () String
+written_token path token = rust
+  use std::io::Write;
+  use std::os::unix::fs::OpenOptionsExt;
+  if let Some(dir) = std::path::Path::new(path).parent() {
+      std::fs::create_dir_all(dir).map_err(|e| format!("making {}: {e}", dir.display()))?;
+  }
+  let _ = std::fs::remove_file(path);
+  let mut f = std::fs::OpenOptions::new()
+      .write(true)
+      .create_new(true)
+      .mode(0o600)
+      .open(path)
+      .map_err(|e| format!("writing {path}: {e}"))?;
+  f.write_all(token.as_bytes()).map_err(|e| format!("writing {path}: {e}"))
+
+-- The graph, and where it is served: the listener (bound at start, so a
+-- taken port fails the daemon there) and the token its reader brings.
+@derive Clone
+pub data Opened
+  pub facts    GraphFacts
+  pub listener (Option (Arc (std::sync::Mutex (Option tokio::net::TcpListener))))
+  pub token    String
+
+-- Bound to `addr`, the token written to `path`; nothing for no address.
+listening : Option String -> String -> Effect (Option (Arc (std::sync::Mutex (Option tokio::net::TcpListener))), String) VpilotError HNil
+listening addr path = rust
+  let Some(addr) = addr else {
+      return succeed((None, String::new()));
+  };
+  id_effect::from_async(move || async move {
+      let token = fresh_token().map_err(Io)?;
+      let l = tokio::net::TcpListener::bind(&addr).await.map_err(|e| Io(format!("binding the graph's {addr}: {e}")))?;
+      written_token(&path, &token).map_err(Io)?;
+      eprintln!("vpilot: graph served on ws://{addr}/rpc/ws to the bearer of {path}");
+      Ok((Some(Arc::new(std::sync::Mutex::new(Some(l)))), token))
+  })
+
+-- The daemon's graph for its options; none with `--graph off`.
+pub opened : DaemonOptions -> Effect (Option Opened) VpilotError HNil
+opened o =
+  | graph_dir (&o) is None     = succeed None
+  | graph_dir (&o) is Some dir =
+    listen = graph_listen_of $ &o
+    token_file = graph_token_of $ &o
+    (graph_facts dir host_name).flat_map (move \g -> (listening listen token_file).map (move \lt -> Some $ Opened {
+      facts = g,
+      listener = lt.0,
+      token = lt.1,
+    }))
+
+-- The graph as the daemon's fact sink.
+pub sink_of : &Opened -> Facts
+sink_of o = Facts $ Arc::new $ o.facts.clone ()
+
+-- The Graph service on axum: GET /rpc/ws, every request with the token's
+-- bearer as `atlas.HOST` or refused with 401; the daemon's space shared.
+pub graph_app : Graph -> String -> String -> Result axum::Router VpilotError
+graph_app graph host token = rust
+  use axum::extract::{Request, State};
+  use axum::middleware::{Next, from_fn_with_state};
+  use axum::response::{IntoResponse, Response};
+  use id_effect_authz::{BasicPrincipal, CurrentPrincipal};
+  use id_effect_axum::RequestCaps;
+  use id_effect_graph::remote::{GraphApiService, GraphServer, OwnSpaces};
+  use id_effect_graph::{SpaceId, WriterId};
+  use id_effect_rpc::RpcServer;
+  use id_effect_rpc::transport::ws::RpcWsConfig;
+
+  // Same length and every byte compared: no early exit on the first mismatch.
+  fn same(a: &[u8], b: &[u8]) -> bool {
+      a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+  }
+
+  async fn authenticate(State(auth): State<Arc<(String, String)>>, mut request: Request, next: Next) -> Response {
+      let given = request
+          .headers()
+          .get("authorization")
+          .and_then(|h| h.to_str().ok())
+          .and_then(|h| h.strip_prefix("Bearer "))
+          .map(str::to_owned);
+      match given {
+          Some(t) if !auth.0.is_empty() && same(t.as_bytes(), auth.0.as_bytes()) => {
+              let principal = CurrentPrincipal::new(BasicPrincipal::new(auth.1.as_str()));
+              let mut caps = request.extensions_mut().remove::<RequestCaps>().unwrap_or_default();
+              caps.insert(principal.clone());
+              request.extensions_mut().insert(caps);
+              request.extensions_mut().insert(principal);
+              next.run(request).await
+          }
+          _ => axum::http::StatusCode::UNAUTHORIZED.into_response(),
+      }
+  }
+
+  let writer = WriterId::new(writer_of(&host)).map_err(|e| Usage(format!("the graph's writer: {e}")))?;
+  let mine = SpaceId::new(writer, SPACE).map_err(|e| Usage(format!("the graph's space: {e}")))?;
+  let server = GraphServer::new(graph, OwnSpaces::new().share(mine));
+  let auth = Arc::new((token, reader_of(&host)));
+  Ok(RpcServer::new(GraphApiService::group(server))
+      .with_websocket(RpcWsConfig::default())
+      .router()
+      .with_state(id_effect::DynEnv::new())
+      .into_axum()
+      .layer(from_fn_with_state(auth, authenticate)))
+
+-- The Graph service, until the daemon ends; nothing without a listener.
+pub served : Opened -> Effect () VpilotError HNil
+served o = rust
+  let taken = o.listener.as_ref().and_then(|slot| slot.lock().ok().and_then(|mut l| l.take()));
+  let Some(listener) = taken else {
+      return succeed(());
+  };
+  let app = match graph_app(o.facts.graph.clone(), o.facts.host.clone(), o.token.clone()) {
+      Ok(app) => app,
+      Err(e) => return id_effect::fail(e),
+  };
+  id_effect::from_async(move || async move {
+      axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>())
+          .await
+          .map_err(|e| Io(format!("serving the graph: {e}")))
+  })
+
+@cfg test
+import crate::fact::Fact
+
+@cfg test
+stamped : &str -> u64 -> Fact -> Stamped
+stamped session at_ms fact = Stamped {
+  session = session.to_string (),
+  at_ms,
+  fact,
+}
+
+-- A session's life, as the daemon records it.
+@cfg test
+a_session : &str -> u64 -> Vec Stamped
+a_session id t = [
+  stamped id t (Fact::SessionStarted ("/w".to_string ()) ("host".to_string ()) (Some ("/src/thing".to_string ())) (Some ("b1".to_string ())) None),
+  stamped id (t + 10) (Fact::TurnStarted ("reply with OK".to_string ())),
+  stamped id (t + 20) (Fact::ToolCall ("Bash".to_string ()) ("t1".to_string ())),
+  stamped id (t + 30) (Fact::PermissionRequested ("Bash".to_string ()) ("touch a".to_string ())),
+  stamped id (t + 40) (Fact::PermissionAnswered true),
+  stamped id (t + 50) (Fact::TurnEnded ("OK".to_string ())),
+  stamped id (t + 60) (Fact::SessionEnded ("prompt_input_exit".to_string ())),
+].to_vec ()
+
+-- Every fact published, in order.
+@cfg test
+published : GraphFacts -> Vec Stamped -> Effect () Never HNil
+published g facts = rust
+  let mut eff: Effect<(), Never, HNil> = succeed(());
+  for f in facts {
+      let g = g.clone();
+      eff = eff.flat_map(move |_| g.publish(f));
+  }
+  eff
+
+-- The rows of `q`, as text, sorted.
+@cfg test
+rows_of : Graph -> id_effect_graph::Query -> Effect (Vec String) VpilotError HNil
+rows_of graph q = rust
+  graph.query(q).map_err(|e| Io(e.to_string())).map(|rows| {
+      let mut out: Vec<String> = rows.rows.iter().map(|r| r.0.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(" ")).collect();
+      out.sort();
+      out
+  })
+
+@cfg test
+in_memory : Effect GraphFacts VpilotError HNil
+in_memory = rust
+  let writer = id_effect_graph::WriterId::new(writer_of("drakkar")).expect("writer");
+  Graph::memory(id_effect_graph::GraphConfig::new(writer))
+      .map_err(|e| Io(e.to_string()))
+      .flat_map(|graph| declared(graph.clone()).flat_map(move |_| recovered(graph, "drakkar".to_string())))
+
+-- What the graph says after one whole session, now and while it ran.
+@cfg test
+lived : Effect (Vec (Vec String)) VpilotError HNil
+lived = rust
+  use id_effect_graph::{AsOf, Query, Timestamp, edge, edge_as, kind, v};
+  in_memory().flat_map(|g| {
+      let graph = g.graph.clone();
+      published(g, a_session("v1", 1000)).widen().flat_map(move |_| {
+          let turns = Query::find([v("p"), v("r"), v("o")])
+              .when(kind(v("t"), "Turn"))
+              .when(edge(v("t"), "part_of", v("s")))
+              .when(edge(v("s"), "id", "v1"))
+              .when(edge(v("t"), "prompt", v("p")))
+              .when(edge(v("t"), "reply", v("r")))
+              .when(edge(v("t"), "outcome", v("o")));
+          let running = Query::find([v("id"), v("h")])
+              .when(edge(v("s"), "id", v("id")))
+              .when(edge(v("s"), "runs_on", v("x")))
+              .when(edge(v("x"), "name", v("h")));
+          let waiting = Query::find([v("w")]).when(edge(v("s"), "waits_for", v("r"))).when(edge(v("r"), "what", v("w")));
+          let answered = Query::find([v("a"), v("allowed")])
+              .when(edge_as(v("st"), v("s"), "waits_for", v("r")))
+              .when(edge(v("st"), "answered", v("a")))
+              .when(edge(v("r"), "allowed", v("allowed")));
+          let tools = Query::find([v("tool"), v("id")])
+              .when(kind(v("c"), "ToolCall"))
+              .when(edge(v("c"), "tool", v("tool")))
+              .when(edge(v("c"), "tool_use_id", v("id")))
+              .when(edge(v("c"), "part_of", v("t")))
+              .when(kind(v("t"), "Turn"));
+          let branch = Query::find([v("b"), v("p")])
+              .when(edge(v("s"), "on_branch", v("x")))
+              .when(edge(v("x"), "name", v("b")))
+              .when(edge(v("x"), "part_of", v("r")))
+              .when(edge(v("r"), "path", v("p")));
+          let ended = Query::find([v("why")]).when(edge(v("s"), "ended", v("why")));
+          let asked_by = Query::find([v("id")]).when(kind(v("r"), "PermissionRequest")).when(edge(v("r"), "session", v("s"))).when(edge(v("s"), "id", v("id")));
+          let at = |ms: i64| AsOf::valid_at(Timestamp(ms));
+          let queries = vec![
+              turns,
+              running.clone(),
+              running.as_of(at(1005)),
+              waiting.clone(),
+              waiting.as_of(at(1035)),
+              answered.as_of(at(1035)),
+              tools,
+              branch,
+              ended,
+              asked_by,
+          ];
+          let mut eff: Effect<Vec<Vec<String>>, VpilotError, HNil> = succeed(Vec::new());
+          for q in queries {
+              let graph = graph.clone();
+              eff = eff.flat_map(move |mut acc| rows_of(graph, q).map(move |r| {
+                  acc.push(r);
+                  acc
+              }));
+          }
+          eff
+      })
+  })
+
+test "a session's facts become its statements: turns, tools, the permission it waited for, open while they held"
+  got = id_effect::testing::run_test lived
+  | got is id_effect::Exit::Success r =
+    assert_eq! \-> r[0] \-> ["\"reply with OK\" \"OK\" \"ended\"".to_string ()].to_vec ()
+    assert! \-> r[1].is_empty ()
+    assert_eq! \-> r[2] \-> ["\"v1\" \"drakkar\"".to_string ()].to_vec ()
+    assert! \-> r[3].is_empty ()
+    assert_eq! \-> r[4] \-> ["\"touch a\"".to_string ()].to_vec ()
+    assert! \-> r[5].is_empty ()
+    assert_eq! \-> r[6] \-> ["\"Bash\" \"t1\"".to_string ()].to_vec ()
+    assert_eq! \-> r[7] \-> ["\"b1\" \"/src/thing\"".to_string ()].to_vec ()
+    assert_eq! \-> r[8] \-> ["\"prompt_input_exit\"".to_string ()].to_vec ()
+    assert_eq! \-> r[9] \-> ["\"v1\"".to_string ()].to_vec ()
+  | got is other = panic! \-> "the session in the graph: {other | ?}"
+
+-- A killed daemon's graph, opened again: the host found, the session it
+-- left running ended, its open edges closed.
+@cfg test
+reopened : String -> Effect (Vec String, Vec String, bool) VpilotError HNil
+reopened dir = rust
+  use id_effect_graph::{Query, edge, v};
+  let d2 = dir.clone();
+  graph_facts(dir, "drakkar".to_string()).flat_map(move |g| {
+      let first = a_session("v1", 1000).into_iter().take(3).collect::<Vec<_>>();
+      published(g, first).widen().flat_map(move |_| {
+          graph_facts(d2, "drakkar".to_string()).flat_map(|again| {
+              let had_host = again.keys.try_lock().map(|k| k.contains_key("host")).unwrap_or(false);
+              let graph = again.graph.clone();
+              let running = Query::find([v("id")]).when(edge(v("s"), "id", v("id"))).when(edge(v("s"), "runs_on", v("_h")));
+              let working = Query::find([v("why")]).when(edge(v("s"), "ended", v("why")));
+              let g2 = graph.clone();
+              rows_of(graph, running).flat_map(move |r| rows_of(g2, working).map(move |w| (r, w, had_host)))
+          })
+      })
+  })
+
+test "a graph a killed daemon left is found again, and what it left open is closed"
+  dir = (std::env::temp_dir ()).join "vpilot-graph-{std::process::id ()}"
+  (std::fs::remove_dir_all $ &dir).ok ()
+  got = id_effect::testing::run_test (reopened (dir.to_string_lossy ().to_string ()))
+  (std::fs::remove_dir_all $ &dir).ok ()
+  | got is id_effect::Exit::Success (running, ended, had_host) =
+    assert! \-> running.is_empty ()
+    assert_eq! \-> ended \-> ["\"daemon_stopped\"".to_string ()].to_vec ()
+    assert! \-> had_host
+  | got is other = panic! \-> "the reopened graph: {other | ?}"
+
+-- The Graph service on loopback: the token's bearer queries the daemon's
+-- sessions, watches them, and resumes after its last cursor; a wrong token
+-- is refused before any call.
+@cfg test
+over_loopback : (Vec String, Vec String, Vec String, bool)
+over_loopback = rust
+  use id_effect::Exit;
+  use id_effect_graph::remote::GraphClient;
+  use id_effect_graph::{Query, edge, v};
+  use id_effect_rpc::client::ws::{WsClient, WsClientConfig};
+  use id_effect_tokio::TokioRuntime;
+  use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+
+  async fn run<A: Send + 'static, E: std::fmt::Debug + Send + 'static>(eff: Effect<A, E>) -> A {
+      match TokioRuntime::current().expect("tokio").run(eff).await {
+          Exit::Success(a) => a,
+          Exit::Failure(cause) => panic!("failed: {cause:?}"),
+      }
+  }
+  async fn connect(addr: std::net::SocketAddr, token: &str) -> Result<GraphClient<WsClient>, String> {
+      let mut request = format!("ws://{addr}/rpc/ws").into_client_request().map_err(|e| e.to_string())?;
+      request.headers_mut().insert("authorization", format!("Bearer {token}").parse().map_err(|_| "header".to_string())?);
+      let ws = WsClient::connect_with(request, &WsClientConfig::default()).await.map_err(|e| format!("{e:?}"))?;
+      Ok(GraphClient::new(ws))
+  }
+  fn ids(rows: &[id_effect_graph::Row]) -> Vec<String> {
+      let mut out: Vec<String> = rows.iter().map(|r| r.0[0].to_string()).collect();
+      out.sort();
+      out
+  }
+  let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("runtime");
+  rt.block_on(async {
+      let g = run(in_memory()).await;
+      let app = graph_app(g.graph.clone(), "drakkar".to_string(), "t0ken".to_string()).expect("app");
+      let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+      let addr = listener.local_addr().expect("addr");
+      tokio::spawn(async move {
+          let _ = axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).await;
+      });
+      let refused = connect(addr, "wrong").await.is_err();
+      let atlas = connect(addr, "t0ken").await.expect("connect");
+      let sessions = || Query::find([v("id")]).when(edge(v("_s"), "id", v("id")));
+
+      run(g.publish(a_session("v1", 1000).remove(0))).await;
+      let now = ids(&run(atlas.query(sessions())).await.rows);
+
+      // The current answer, then the next session as a delta.
+      let watch = atlas.watch(sessions(), None).flat_map(|s| s.take(2).run_collect());
+      let g2 = g.clone();
+      let later = id_effect::sleep(std::time::Duration::from_millis(100)).flat_map(move |()| g2.publish(a_session("v2", 2000).remove(0)));
+      let (changes, _) = run(id_effect::zip_par(watch, later.widen())).await;
+      let seen: Vec<String> = changes.iter().flat_map(|c| ids(&c.added)).collect();
+      let last = changes.last().map(|c| c.cursor);
+
+      // Away, a third session starts; back, resumed after the last cursor.
+      drop(atlas);
+      run(g.publish(a_session("v3", 3000).remove(0))).await;
+      let back = connect(addr, "t0ken").await.expect("reconnect");
+      let resumed = run(back.watch(sessions(), last).flat_map(|s| s.take(1).run_collect())).await;
+      let after: Vec<String> = resumed.iter().flat_map(|c| ids(&c.added)).collect();
+      (now, seen, after, refused)
+  })
+
+test "Atlas, with the token, queries and watches the sessions over WebSocket, and resumes; without it, nothing"
+  (now, seen, after, refused) = over_loopback ()
+  assert! \-> refused
+  assert_eq! \-> now \-> ["\"v1\"".to_string ()].to_vec ()
+  assert_eq! \-> seen \-> ["\"v1\"".to_string (), "\"v2\"".to_string ()].to_vec ()
+  assert_eq! \-> after \-> ["\"v3\"".to_string ()].to_vec ()
+
+-- `vpilot graph sessions`, `vpilot graph turns ID`: the daemon's graph as
+-- its reader sees it, over the Graph service, one JSON object per line.
+pub graph_query : String -> String -> Vec String -> Effect () VpilotError HNil
+graph_query at token_file what = rust
+  use id_effect_graph::remote::GraphClient;
+  use id_effect_graph::{Datum, Query, Row, Value, edge, kind, v};
+  use id_effect_rpc::client::ws::{WsClient, WsClientConfig};
+  use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+
+  fn text(d: &Datum) -> serde_json::Value {
+      match d {
+          Datum::Value(Value::Str(s)) => serde_json::Value::from(s.clone()),
+          Datum::Value(Value::Int(n)) => serde_json::Value::from(*n),
+          Datum::Value(Value::Bool(b)) => serde_json::Value::from(*b),
+          other => serde_json::Value::from(other.to_string()),
+      }
+  }
+  fn keyed(rows: &[Row]) -> HashMap<String, Vec<serde_json::Value>> {
+      rows.iter().map(|r| (r.0[0].to_string(), r.0[1..].iter().map(text).collect())).collect()
+  }
+  let queries: Vec<Query> = match what.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+      ["sessions"] => vec![
+          Query::find([v("s"), v("id"), v("dir"), v("backend")])
+              .when(kind(v("s"), "Session"))
+              .when(edge(v("s"), "id", v("id")))
+              .when(edge(v("s"), "dir", v("dir")))
+              .when(edge(v("s"), "backend", v("backend"))),
+          Query::find([v("s"), v("h")]).when(edge(v("s"), "runs_on", v("x"))).when(edge(v("x"), "name", v("h"))),
+          Query::find([v("s"), v("why")]).when(edge(v("s"), "ended", v("why"))),
+      ],
+      ["turns", id] => {
+          let mine = |q: Query| q.when(kind(v("t"), "Turn")).when(edge(v("t"), "part_of", v("s"))).when(edge(v("s"), "id", id.to_string()));
+          vec![
+              mine(Query::find([v("t"), v("prompt")]).when(edge(v("t"), "prompt", v("prompt")))),
+              mine(Query::find([v("t"), v("outcome")]).when(edge(v("t"), "outcome", v("outcome")))),
+              mine(Query::find([v("t"), v("said")]).when(edge(v("t"), "reply", v("said")))),
+              mine(Query::find([v("t"), v("said")]).when(edge(v("t"), "error", v("said")))),
+          ]
+      }
+      _ => return id_effect::fail(Usage("graph needs `sessions` or `turns ID`".to_string())),
+  };
+  let sessions = what.first().map(String::as_str) == Some("sessions");
+  id_effect::from_async(move || async move {
+      let token = std::fs::read_to_string(&token_file).map_err(|e| Io(format!("reading {token_file}: {e}")))?;
+      let mut request = format!("ws://{at}/rpc/ws").into_client_request().map_err(|e| Usage(format!("{at}: {e}")))?;
+      let header = format!("Bearer {}", token.trim()).parse().map_err(|_| Io(format!("{token_file}: not a token")))?;
+      request.headers_mut().insert("authorization", header);
+      let ws = WsClient::connect_with(request, &WsClientConfig::default()).await.map_err(|e| Io(format!("connecting to ws://{at}/rpc/ws: {e:?}")))?;
+      Ok(GraphClient::new(ws))
+  })
+  .flat_map(move |client| {
+      let mut eff: Effect<Vec<id_effect_graph::Rows>, VpilotError, HNil> = succeed(Vec::new());
+      for q in queries {
+          let c = client.clone();
+          eff = eff.flat_map(move |mut acc| {
+              c.query(q).map_err(|e| Io(format!("the graph refused the query: {e:?}"))).map(move |rows| {
+                  acc.push(rows);
+                  acc
+              })
+          });
+      }
+      eff.map(move |all| {
+          let first = keyed(&all[0].rows);
+          let rest: Vec<HashMap<String, Vec<serde_json::Value>>> = all[1..].iter().map(|r| keyed(&r.rows)).collect();
+          let mut lines: Vec<serde_json::Value> = first
+              .iter()
+              .map(|(k, cols)| {
+                  if sessions {
+                      serde_json::json!({
+                          "id": cols[0], "dir": cols[1], "backend": cols[2],
+                          "runs_on": rest[0].get(k).map(|c| c[0].clone()),
+                          "ended": rest[1].get(k).map(|c| c[0].clone()),
+                      })
+                  } else {
+                      serde_json::json!({
+                          "prompt": cols[0],
+                          "outcome": rest[0].get(k).map(|c| c[0].clone()),
+                          "reply": rest[1].get(k).map(|c| c[0].clone()),
+                          "error": rest[2].get(k).map(|c| c[0].clone()),
+                      })
+                  }
+              })
+              .collect();
+          lines.sort_by_key(|l| l.to_string());
+          for l in lines {
+              println!("{l}");
+          }
+      })
+  })

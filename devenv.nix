@@ -21,7 +21,11 @@
       cargo fmt --check
       cargo clippy --locked --all-targets -- -D warnings
       cargo test --locked
-      cargo package --locked --allow-dirty --quiet
+      # crates.io gets the crate without the graph (its git dependencies):
+      # the same gate on that manifest, then the package.
+      bin/crates-io cargo clippy --all-targets -- -D warnings
+      bin/crates-io cargo test
+      bin/crates-io cargo package --allow-dirty --quiet
     '';
     check-nix.exec = ''
       set -euo pipefail

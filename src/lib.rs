@@ -37,17 +37,28 @@ macro_rules! voltaic {
             include!(concat!(env!("OUT_DIR"), "/", stringify!($name), ".rs"));
         }
     };
+    ($name:ident, $file:literal) => {
+        pub mod $name {
+            include!(concat!(env!("OUT_DIR"), "/", $file, ".rs"));
+        }
+    };
 }
 
 voltaic!(common);
 voltaic!(screen);
 voltaic!(event);
 voltaic!(fact);
+voltaic!(graph);
 voltaic!(fsm);
 voltaic!(launch);
 voltaic!(api);
 voltaic!(backend);
 voltaic!(vm);
+// The graph: id_effect_graph with feature `graph`, nothing without.
+#[cfg(feature = "graph")]
+voltaic!(store);
+#[cfg(not(feature = "graph"))]
+voltaic!(store, "store_off");
 voltaic!(daemon);
 voltaic!(server);
 voltaic!(cli);

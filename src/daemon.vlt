@@ -25,7 +25,7 @@ import crate::common::VpilotError
 import crate::common::VpilotError::{Closed, Usage}
 import crate::event::{Hook, HookEvent, name_of, parse_entry, replies_of}
 import crate::fact::{Fact, Facts, Stamped}
-import crate::fsm::{Action, Input, State, awaiting, state_name, step}
+import crate::fsm::{Action, Input, State, awaiting, starting, state_name, step}
 import crate::launch::{COLS, Launch, ROWS, hook_command, session_id}
 import crate::screen::{Policy, Screen, api_errors, prompt_keys, recognise, replies}
 
@@ -284,11 +284,36 @@ acted d c acts =
 
 act : Daemon -> Cell -> Action -> Effect () VpilotError HNil
 act d c a =
+  | a is Action::Keys k && starting (&state_of (&c)) = (c.term.0.write (k.clone ().into_bytes ())).flat_map (move \_ -> nudged c k)
   | a is Action::Keys k   = c.term.0.write (k.into_bytes ())
   | a is Action::ReadTranscript = (transcribed d c).map (\_ -> ())
   | a is Action::AwaitReply     = awaited_reply d c
   | a is Action::Report m        = (publish d c (Event::Failed m)).widen ()
   | a is Action::Record f = (record d (c.launch.id.clone ()) f).widen ()
+
+-- A start-up dialog's keys again, a second apart, while the screen still shows
+-- the dialog they answered (keys typed while it was still drawing are lost):
+-- at most eight times, on a fiber of its own (the pump goes on reading).
+nudged : Cell -> String -> Effect () VpilotError HNil
+nudged c k =
+  at = (with_live (&c) (\l -> l.seen)).unwrap_or Screen::Other
+  schedule = (Schedule::spaced (Duration::from_millis 1000)).intersect (Schedule::recurs 8)
+  c2 = c.clone ()
+  attempts = ((Effect::retry (move \-> nudge_once (c2.clone ()) at (k.clone ())) schedule).catch (\_ -> succeed (()))) : Effect () VpilotError HNil
+  effect!
+    let _fiber = ~attempts.fork_daemon();
+    ()
+
+nudge_once : Cell -> Screen -> String -> Effect () VpilotError HNil
+nudge_once c at k =
+  c2 = c.clone ()
+  (sleep (Duration::from_millis 1000)).flat_map (move \_ -> still_up c2 at k)
+
+still_up : Cell -> Screen -> String -> Effect () VpilotError HNil
+still_up c at k = suspend $ move \->
+  now = (with_live (&c) (\l -> l.seen)).unwrap_or Screen::Other
+  | now == at && starting (&state_of (&c)) = (c.term.0.write (k.into_bytes ())).flat_map (\_ -> fail $ VpilotError::Io ("the dialog is still up".to_string ()))
+  | _                                      = succeed (())
 
 -- The transcript's new lines: the assistant's text, as Reply events.
 -- Lazy: nothing happens until the effect runs.
@@ -483,8 +508,8 @@ fresh_live = Live {
 }
 
 -- A spawned session, registered and running on its own fiber.
-began : Daemon -> BackendTool -> Launch -> Term -> Effect Value VpilotError HNil
-began d b l t =
+began : Daemon -> BackendTool -> Option String -> Launch -> Term -> Effect Value VpilotError HNil
+began d b repo l t =
   c = Cell {
     launch = l.clone (),
     term = t,
@@ -501,7 +526,7 @@ began d b l t =
   session = acquire_use_release (succeed (c.clone ())) (move \cell -> used (d2.clone ()) cell) (move \cell _kind -> released (d3.clone ()) cell)
   effect!
     registered_in(&d, c.clone());
-    ~record(d.clone(), l.id.clone(), Fact::SessionStarted(l.dir.clone(), l.backend.clone()));
+    ~record(d.clone(), l.id.clone(), Fact::SessionStarted(l.dir.clone(), l.backend.clone(), repo, l.branch.clone(), l.vm.as_ref().map(|g| g.slot)));
     ~publish(d.clone(), c2.clone(), Event::StateIs(state_name(&State::Starting)));
     let handle = ~session.fork_daemon();
     kept_handle(&c3, handle);
@@ -513,10 +538,19 @@ start d s =
   | backend_named (&d) (&s.backend) is Err e = fail e
   | backend_named (&d) (&s.backend) is Ok b  =
     l = launch_of (&d) (&s)
+    repo = repo_of (&s)
     b2 = b.clone ()
     b3 = b.clone ()
     spawned = move \l2 -> spawn_or_release (b2.clone ()) l2
-    ((b.0.prepare l).flat_map spawned).flat_map (move \pair -> began (d.clone ()) (b3.clone ()) pair.0 pair.1)
+    ((b.0.prepare l).flat_map spawned).flat_map (move \pair -> began (d.clone ()) (b3.clone ()) (repo.clone ()) pair.0 pair.1)
+
+-- The repository a session was started from: its directory, or the guest's
+-- clone URL.
+repo_of : &Start -> Option String
+repo_of s =
+  | !s.dir.is_empty () = Some $ s.dir.clone ()
+  | s.vm.as_ref () is Some g = g.repo.clone ()
+  | _                  = None
 
 spawn_or_release : BackendTool -> Launch -> Effect (Launch, Term) VpilotError HNil
 spawn_or_release b l =

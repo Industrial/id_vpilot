@@ -24,7 +24,24 @@ self: {
       "--vagent"
       cfg.vagent
     ]
-    ++ lib.optionals (cfg.facts != null) ["--facts" cfg.facts];
+    ++ lib.optionals (cfg.facts != null) ["--facts" cfg.facts]
+    ++ [
+      "--graph"
+      (
+        if cfg.graph == null
+        then "off"
+        else cfg.graph
+      )
+    ]
+    ++ [
+      "--graph-listen"
+      (
+        if cfg.graphListen == null
+        then "off"
+        else cfg.graphListen
+      )
+    ]
+    ++ ["--graph-token" cfg.graphToken];
 in {
   options.services.id_vpilot = {
     enable = lib.mkEnableOption "vpilot, a daemon that drives interactive Claude Code sessions for its user";
@@ -66,6 +83,24 @@ in {
       default = null;
       example = "%h/.local/state/vpilot/facts.jsonl";
       description = "A JSONL file the daemon appends session facts to (sessions, turns, tool calls, permission requests). Null: no facts.";
+    };
+
+    graph = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = "%h/.local/state/vpilot/graph";
+      description = "The directory of the daemon's graph (id_effect_graph, file journal): every session's facts as statements in the space `vpilot.HOST/sessions`. Null: no graph.";
+    };
+
+    graphListen = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = "127.0.0.1:7817";
+      description = "Where the graph is served (the Graph RPC service over WebSocket, `ws://ADDR/rpc/ws`) to the bearer of `graphToken`. Null: not served.";
+    };
+
+    graphToken = lib.mkOption {
+      type = lib.types.str;
+      default = "%t/vpilot/graph.token";
+      description = "The file the daemon writes the graph's bearer token to at every start (0600). Its bearer is the principal `atlas.HOST`: it reads this host's sessions and writes only its own spaces.";
     };
 
     path = lib.mkOption {

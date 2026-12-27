@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# A command on the crate as crates.io gets it: the same sources, the manifest
+# without the git dependencies of feature `graph` (the lines from `# >>> graph`
+# to `# <<< graph`), so without the graph. It runs in a scratch copy; the
+# target directory is this checkout's (or $CARGO_TARGET_DIR), so
+# `bin/crates-io cargo package` leaves the .crate in target/package/.
+#
+#   bin/crates-io cargo test
+#   bin/crates-io cargo package
+#   bin/crates-io cargo publish [--dry-run]
+set -euo pipefail
+root=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
+work=$(mktemp -d "${TMPDIR:-/tmp}/id_vpilot-crates-io.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+cp -r "$root/src" "$root/build.rs" "$root/Cargo.lock" "$root/README.md" "$root/LICENSE" "$root/CHANGELOG.md" "$work/"
+sed '/^# >>> graph/,/^# <<< graph/d' "$root/Cargo.toml" >"$work/Cargo.toml"
+if grep -q 'git = ' "$work/Cargo.toml"; then
+  echo "bin/crates-io: a git dependency outside the graph block" >&2
+  exit 1
+fi
+cd "$work"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$root/target}"
+"$@"
