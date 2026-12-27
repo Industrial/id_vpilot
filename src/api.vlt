@@ -59,6 +59,9 @@ pub data Branch
   pub how  String
   pub turn String
   pub text String
+  -- A VM session's branch: the slot and branch it runs on (0, "": chosen).
+  pub slot   u32
+  pub branch String
 
 field : &Value -> &str -> Result String String
 field v key =
@@ -297,10 +300,12 @@ branch_of v op =
     how = op.to_string (),
     turn,
     text,
+    slot = (((v.get "slot").and_then (\x -> x.as_u64 ())).and_then (\n -> (u32::try_from n).ok ())).unwrap_or 0,
+    branch = (((v.get "branch").and_then (\x -> x.as_str ())).unwrap_or "").to_string (),
   }
 
 branch_json : &Branch -> Value
-branch_json b = json!({"op": b.how, "id": b.from, "turn": b.turn, "text": b.text})
+branch_json b = json!({"op": b.how, "id": b.from, "turn": b.turn, "text": b.text, "slot": b.slot, "branch": b.branch})
 
 answer_json : &String -> &Choice -> Value
 answer_json id c =
@@ -342,6 +347,8 @@ test "branch requests: fork, resume, retry and edit, both ways"
     how = (how : &str).to_string (),
     turn = (turn : &str).to_string (),
     text = (text : &str).to_string (),
+    slot = 0,
+    branch = String::new (),
   })
   mut it = [b "fork" "" "", b "fork" "u1" "", b "resume" "" "", b "retry" "u2" "", b "edit" "u2" "say CHERRY", Request::Turns ("v1".to_string ())].into_iter ()
   loop

@@ -37,6 +37,10 @@ pub data Launch
   pub hook_command String
   pub rows         u16
   pub cols         u16
+  -- A branch of a VM session: the Claude Code session id it resumes in the
+  -- guest, and the host file of its transcript, put in place before claude
+  -- starts.
+  pub restore      (Option (String, String))
 
 pub const ROWS : u16 = 40
 pub const COLS : u16 = 120
@@ -123,6 +127,7 @@ sample = Launch {
   hook_command = "vpilot hook".to_string (),
   rows = ROWS,
   cols = COLS,
+  restore = None,
 }
 
 test "the command line is the operator's plus one --settings"

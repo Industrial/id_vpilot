@@ -104,7 +104,7 @@ line back, or, for `watch`, one line per event until the session ends.
 | `{"op":"watch","id":I,"screen":false?}` | a stream of events (the history first) |
 | `{"op":"stop","id":I}` | `{"ok":true,"id","stopped":true}` |
 | `{"op":"turns","id":I}` | `{"ok":true,"id","turns":[{"turn","prompt"}]}`: a session's turns (running or ended), oldest first, `turn` the prompt's transcript uuid (0.7) |
-| `{"op":"fork","id":I,"turn":T?}` | `{"ok":true,"id","from","how","at","redoes"}`: a new session (`id`) with session `I`'s conversation, all of it or up to and including turn `T` (0.7); see *Branches* |
+| `{"op":"fork","id":I,"turn":T?,"slot":N?,"branch":B?}` | `{"ok":true,"id","from","how","at","redoes"}`: a new session (`id`) with session `I`'s conversation, all of it or up to and including turn `T` (0.7); a VM session's in slot `N` on branch `B` (0.7.1; both chosen when absent); see *Branches* |
 | `{"op":"retry","id":I,"turn":T}`, `{"op":"edit","id":I,"turn":T,"text":X}` | as `fork`, up to the turn before `T`; `T`'s prompt (retry) or `X` (edit) is queued and typed once the new session is idle |
 | `{"op":"resume","id":I}` | as `fork`, but the same Claude Code session goes on (`claude --resume`, no fork); refused while `I` still runs |
 
@@ -277,8 +277,24 @@ ended session's origin (directory, backend, arguments, Claude Code session
 and transcript) in `STATE_DIR/origins/ID.json` (0600). The copy is a new
 session file beside the transcript (0600), removed once the branch has its
 own session. Claude Code's `--resume-session-at` would cut the
-conversation itself, but it is read in `--print` mode only. A VM session
-cannot be branched yet: its transcript is in the guest.
+conversation itself, but it is read in `--print` mode only.
+
+A VM session's branch (0.7.1) runs in a VM too: in the slot given as `slot`,
+else the source's when it is free, else the lowest slot none of the daemon's
+running sessions holds; on a new branch (`branch`, else
+`SOURCE-BRANCH-HOW-MS`) of the same repository (the source's clone URL and
+HOST_REPO) **from the same base as the source**, not from the source's own
+branch: the guest clones from the remote, and the source's work lives in its
+own guest until it is exported (to `agent/<session>` in HOST_REPO, which the
+new guest does not see). So a branch has the conversation but the base's
+tree; push the source's branch and start from it to carry its work. The cut
+transcript (or the whole one, for a fork of all of it or a resume) is written
+to `RUNTIME_DIR/branches/UUID.jsonl` (0600), handed to vagent as
+`--input vpilot-branch.jsonl=…`, and copied in the guest to
+`/work/home/.claude/projects/-work-repo/UUID.jsonl` before `claude --resume
+UUID` starts. A branch is never exported. An ended VM session's transcript is
+kept by the daemon at its end in `STATE_DIR/origins/ID.jsonl` (0600; the
+slot's share is the next session's), and its branches read that.
 `vpilot graph sessions` prints each session's `forked_from` (a session id),
 `forked_at` (a turn) and `resumed_from`; `vpilot graph turns ID` each turn's
 `turn`, `edits` and `retries`.

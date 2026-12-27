@@ -99,15 +99,10 @@ resumed_args args extra =
 -- session file beside it (0600, a fresh uuid as its name): the uuid.
 pub copied : &str -> &[String] -> Result String String
 copied path lines = rust
-  use std::io::{Read, Write};
+  use std::io::Write;
   use std::os::unix::fs::OpenOptionsExt;
   let dir = std::path::Path::new(path).parent().ok_or_else(|| format!("{path}: no directory"))?;
-  let mut b = [0u8; 16];
-  std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut b)).map_err(|e| format!("reading /dev/urandom: {e}"))?;
-  b[6] = (b[6] & 0x0f) | 0x40;
-  b[8] = (b[8] & 0x3f) | 0x80;
-  let h: String = b.iter().map(|x| format!("{x:02x}")).collect();
-  let uuid = format!("{}-{}-{}-{}-{}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32]);
+  let uuid = fresh_uuid()?;
   let file = dir.join(format!("{uuid}.jsonl"));
   let mut f = std::fs::OpenOptions::new()
       .write(true)
@@ -119,6 +114,37 @@ copied path lines = rust
   text.push('\n');
   f.write_all(text.as_bytes()).map_err(|e| format!("writing {}: {e}", file.display()))?;
   Ok(uuid)
+
+-- A new random (version 4) uuid.
+pub fresh_uuid : Result String String
+fresh_uuid = rust
+  use std::io::Read;
+  let mut b = [0u8; 16];
+  std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut b)).map_err(|e| format!("reading /dev/urandom: {e}"))?;
+  b[6] = (b[6] & 0x0f) | 0x40;
+  b[8] = (b[8] & 0x3f) | 0x80;
+  let h: String = b.iter().map(|x| format!("{x:02x}")).collect();
+  Ok(format!("{}-{}-{}-{}-{}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32]))
+
+-- `lines` as the file at `path` (0600, replacing it; its directory made
+-- 0700 when it is not there).
+pub written_lines : &str -> &[String] -> Result () String
+written_lines path lines = rust
+  use std::io::Write;
+  use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+  if let Some(dir) = std::path::Path::new(path).parent() {
+      std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir).map_err(|e| format!("making {}: {e}", dir.display()))?;
+  }
+  let mut f = std::fs::OpenOptions::new()
+      .write(true)
+      .create(true)
+      .truncate(true)
+      .mode(0o600)
+      .open(path)
+      .map_err(|e| format!("writing {path}: {e}"))?;
+  let mut text = lines.join("\n");
+  text.push('\n');
+  f.write_all(text.as_bytes()).map_err(|e| format!("writing {path}: {e}"))
 
 -- The copy a fork was started from, removed (it has its own session now).
 pub uncopied : &str -> ()

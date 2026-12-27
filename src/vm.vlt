@@ -67,7 +67,22 @@ guest_command l =
   words.extend (l.args.iter ().map (\a -> shell_quote a))
   words.push ("--settings".to_string ())
   words.push (shell_quote (&settings_line (&l.hook_command)))
-  "cd /work/repo && {words.join " "}"
+  "{restored_in l}cd /work/repo && {words.join " "}"
+
+-- Where a branch's transcript goes in the guest: Claude Code's project
+-- directory for /work/repo.
+pub const GUEST_PROJECT : &str = "/work/home/.claude/projects/-work-repo"
+
+-- The input a branch's transcript comes in as (/work/.session/NAME).
+pub const BRANCH_INPUT : &str = "vpilot-branch.jsonl"
+
+-- A branch's transcript, put where claude --resume finds it (its session id
+-- is a uuid: letters, digits and dashes only).
+restored_in : &Launch -> String
+restored_in l =
+  | l.restore.clone () is Some (uuid, _) && !uuid.is_empty () && uuid.chars ().all (\c -> c.is_ascii_hexdigit () || c == '-') =
+    "mkdir -p {GUEST_PROJECT} && cp /work/.session/{BRANCH_INPUT} {GUEST_PROJECT}/{uuid}.jsonl && "
+  | _ = String::new ()
 
 -- A file next to the session's settings (its private directory).
 pub beside_settings : &Launch -> &str -> String
@@ -94,6 +109,10 @@ vagent_argv vagent l g =
   | g.repo.clone () is Some r =
     argv.push ("--repo".to_string ())
     argv.push r
+  | _ = ()
+  | l.restore.clone () is Some (_, file) =
+    argv.push ("--input".to_string ())
+    argv.push ("{BRANCH_INPUT}={file}")
   | _ = ()
   argv.push ("--tty".to_string ())
   argv.push ("--command".to_string ())
@@ -374,6 +393,7 @@ sample dir = Launch {
   hook_command = "vpilot hook".to_string (),
   rows = 40,
   cols = 120,
+  restore = None,
 }
 
 @cfg test
@@ -539,3 +559,14 @@ test "remote URLs in https form"
   assert_eq! \-> https_of "ssh://git@github.com:22/o/r" \-> Some ("https://github.com/o/r".to_string ())
   assert_eq! \-> https_of "/srv/git/r" \-> None
   assert_eq! \-> https_of "file:///srv/r" \-> None
+
+test "a branch's transcript goes in as an input and into Claude Code's project directory first"
+  mut l = sample ("/tmp/x".to_string ())
+  l.restore := Some (("0b1c-2d".to_string (), "/run/v/branches/0b1c-2d.jsonl".to_string ()))
+  g = (l.vm.clone ()).expect "guest"
+  argv = vagent_argv "vagent" (&l) (&g)
+  at = ((argv.iter ()).position (\a -> a == "--input")).expect "--input"
+  assert_eq! \-> argv[at + 1] \-> "vpilot-branch.jsonl=/run/v/branches/0b1c-2d.jsonl"
+  assert! \-> (guest_command (&l)).starts_with "mkdir -p /work/home/.claude/projects/-work-repo && cp /work/.session/vpilot-branch.jsonl /work/home/.claude/projects/-work-repo/0b1c-2d.jsonl && cd /work/repo && exec claude"
+  l.restore := Some (("a;rm".to_string (), "/f".to_string ()))
+  assert! \-> (guest_command (&l)).starts_with "cd /work/repo"
