@@ -44,7 +44,8 @@ pub const TRANSCRIPT_LINE_MAX : usize = 16777216
 pub const INFO_MAX : u64 = 65536
 
 -- What a hook runs in the guest: POSIX sh, coreutils and jq. It makes the
--- session's transcript readable by the share's group (the guest's Claude Code
+-- session's transcript readable by the share's group (and its subagents'
+-- transcripts beside it) (the guest's Claude Code
 -- writes it 0600; the host daemon reads it as a member of that group, and
 -- every hook does it again, so a transcript made later is covered too), then
 -- appends the event as one line (under flock where the guest has it, else one
@@ -54,7 +55,7 @@ relay_command = relay_in "/work"
 
 -- The relay for a share mounted at `work` (the guest's is /work).
 pub relay_in : &str -> String
-relay_in work = "mkdir -p {work}/.vpilot 2>/dev/null; e=$(cat); t=$(printf \"%s\n\" \"$e\" | jq -r .transcript_path 2>/dev/null); case \"$t\" in {work}/home/.claude/*) chmod g+r -- \"$t\" 2>/dev/null;; esac; \u{7b} command -v flock >/dev/null 2>&1 && flock 9; printf \"%s\n\" \"$e\" | jq -c . >> {work}/.vpilot/hooks.jsonl; \u{7d} 9>>{work}/.vpilot/hooks.lock >/dev/null 2>&1; exit 0"
+relay_in work = "mkdir -p {work}/.vpilot 2>/dev/null; e=$(cat); t=$(printf \"%s\n\" \"$e\" | jq -r .transcript_path 2>/dev/null); case \"$t\" in {work}/home/.claude/*) chmod g+r -- \"$t\" \"$\u{7b}t%.jsonl\u{7d}\"/subagents/*.jsonl 2>/dev/null;; esac; \u{7b} command -v flock >/dev/null 2>&1 && flock 9; printf \"%s\n\" \"$e\" | jq -c . >> {work}/.vpilot/hooks.jsonl; \u{7d} 9>>{work}/.vpilot/hooks.lock >/dev/null 2>&1; exit 0"
 
 -- What vagent runs in the guest: claude in the session's clone, with the
 -- operator's arguments and vpilot's settings. The settings go on the command
@@ -409,6 +410,10 @@ test "the relay, run, makes the transcript group-readable and appends the event"
   (fs::create_dir_all ((t.parent ()).expect "dir")).expect "dirs"
   (fs::write (&t) "x\n").expect "transcript"
   (fs::set_permissions (&t) (std::os::unix::fs::PermissionsExt::from_mode 0o600)).expect "0600"
+  sub = d.join "home/.claude/projects/p/s/subagents/agent-a.jsonl"
+  (fs::create_dir_all ((sub.parent ()).expect "dir")).expect "dirs"
+  (fs::write (&sub) "y\n").expect "subagent"
+  (fs::set_permissions (&sub) (std::os::unix::fs::PermissionsExt::from_mode 0o600)).expect "0600"
   has_jq = (((std::process::Command::new "jq").arg "--version").output ()).is_ok_and (\o -> o.status.success ())
   | has_jq =
     event = serde_json::json!({"hook_event_name": "Stop", "transcript_path": t.to_string_lossy ()}).to_string ()
@@ -417,6 +422,8 @@ test "the relay, run, makes the transcript group-readable and appends the event"
     (child.wait ()).expect "wait"
     mode = std::os::unix::fs::PermissionsExt::mode (&((fs::metadata (&t)).expect "meta").permissions ())
     assert_eq! \-> mode & 0o777 \-> 0o640
+    sub_mode = std::os::unix::fs::PermissionsExt::mode (&((fs::metadata (&sub)).expect "meta").permissions ())
+    assert_eq! \-> sub_mode & 0o777 \-> 0o640
     line = (fs::read_to_string (d.join ".vpilot/hooks.jsonl")).expect "relayed"
     assert! \-> line.contains "\"hook_event_name\":\"Stop\""
   | _ = ()

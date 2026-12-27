@@ -145,8 +145,8 @@ event as one line to `/work/.vpilot/hooks.jsonl` (POSIX sh, jq, `flock` when
 there; nothing on stdout; exit 0), and the daemon reads that file on the
 slot's share (`work` in vagent's `--info`) every 100 ms. Transcript paths in
 hook events are guest paths; only `/work/home/.claude/…` maps, to the share.
-The guest's Claude Code writes its transcript 0600; the relay makes it
-group-readable (`chmod g+r`, at every hook) so the daemon, a member of the
+The guest's Claude Code writes its transcript 0600; the relay makes it (and
+its subagents' transcripts beside it) group-readable (`chmod g+r`, at every hook) so the daemon, a member of the
 share's group, can read it. A transcript the daemon cannot read is said
 once per session on stderr.
 The share is the guest's, so it is untrusted: files are opened from the share's
@@ -220,7 +220,7 @@ end, and writes the whole conversation in:
 | `Message` | `part_of` → Turn, `role` (`user`, `assistant`), `text` or `text_ref`, `at` |
 | `Thinking` | `part_of` → Turn, `duration_ms` (since the line before it), `text` or `text_ref` (often absent: Claude Code keeps a signature only), `at` |
 | `ToolResult` | `result_of` → ToolCall, `status`, `text` or `text_ref`, `at` |
-| `Subagent` | `part_of` → Turn, `description`, `agent_type`, `text` or `text_ref` (its prompt), `agent_id`; `spawned` from its Task/Agent ToolCall |
+| `Subagent` | `part_of` → Turn, `description`, `agent_type`, `text` or `text_ref` (its prompt), `agent_id`; `spawned` from its Task/Agent ToolCall. Its own transcript (0.6) is read like the session's: its `Message`, `Thinking`, `ToolCall` (with their `ToolResult`s, `File`s, `Command`s, …) and `Usage` are `part_of` the Subagent, not the Turn (a subagent inside a subagent is `part_of` its parent Subagent) |
 | `Todo` | `part_of` → Session, `items` (the TodoWrite list, JSON), `done`, `total` (int; the latest list: each one replaces the last) |
 | `Usage` | `part_of` → Turn, `model`, `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens`, `cost_micros` (an estimate at list prices, in millionths of a dollar; absent for a model vpilot has no price for). One per turn, each model call counted once |
 | `File` | `path`, `part_of` → Repository (the longest repository path it is under) |
@@ -235,6 +235,14 @@ the statements' valid time). `File`, `Command`, `URL`, `Commit` and
 `PullRequest` are the host's: every session that touches one links to the
 same entity. A message the transcript writes after the Stop hook still
 lands in its turn.
+
+A subagent's transcript is `<session>/subagents/agent-<agentId>.jsonl`, found
+from the first hook its tool calls fire (their input names the agent) or
+from its Task/Agent result, matched to its call by its opening prompt, and
+read at every tool call's end like the session's; its tool calls make no
+hook `ToolCall` (the transcript says them, inside the Subagent), and a
+background subagent working on does not make an idle session `running`.
+Its facts carry `agent` (the call's tool_use_id) in `--facts`.
 
 Text over 1024 bytes is not in the graph: it is kept beside it,
 content-addressed, in `blobs/` next to the graph's directory

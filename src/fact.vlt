@@ -68,6 +68,9 @@ pub data Fact
 pub data Stamped
   pub session String
   pub at_ms   u64
+  -- "" for the main conversation; else the Task/Agent call (its tool_use_id)
+  -- whose subagent's transcript said it.
+  pub agent   String
   pub fact    Fact
 
 pub kind_of : &Fact -> &str
@@ -130,7 +133,10 @@ fact_json s =
     o.insert ("session".to_string ()) (serde_json::Value::from (s.session.clone ()))
     o.insert ("at_ms".to_string ()) (serde_json::Value::from s.at_ms)
     o.insert ("kind".to_string ()) (serde_json::Value::from (kind_of (&s.fact)))
-    ()
+    | !s.agent.is_empty () =
+      o.insert ("agent".to_string ()) (serde_json::Value::from (s.agent.clone ()))
+      ()
+    | _ = ()
   | _ = ()
   v
 
@@ -198,6 +204,7 @@ test "a fact is one JSON object with its session, time and kind"
   s = Stamped {
     session = "v1".to_string (),
     at_ms = 7,
+    agent = String::new (),
     fact = Fact::ToolCall ("Bash".to_string ()) ("t1".to_string ()),
   }
   v = fact_json $ &s
@@ -216,6 +223,7 @@ test "the JSONL sink appends one line per fact"
   one = Stamped {
     session = "v1".to_string (),
     at_ms = 1,
+    agent = String::new (),
     fact = Fact::TurnStarted ("hi".to_string ()),
   }
   id_effect::testing::run_test (sink.publish (one.clone ()))

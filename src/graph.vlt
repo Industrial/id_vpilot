@@ -205,6 +205,23 @@ text t = Obj::Text (t.to_string ())
 pub plan_of : &BTreeSet String -> &str -> &Stamped -> Vec Op
 plan_of known host s =
   me = "s:{s.session}"
+  ak = "{me}/agent:{s.agent}"
+  | s.agent.is_empty () || !known.contains (&ak) = plan_in known host s
+  | matches!(s.fact, Fact::ModeSet(_) | Fact::ModelSet(_, _)) = Vec::new ()
+  | _ =
+    up = "{me}/up"
+    mut inside = known.clone ()
+    inside.insert (up.clone ())
+    mut ops = [Op::Alias (up.clone ()) ak].to_vec ()
+    ops.extend (plan_in (&inside) host s)
+    ops.push (Op::Forget up)
+    ops
+
+-- What a fact says, its owner the transcript's turn (or, inside a
+-- subagent, the Subagent: `s:ID/up`).
+plan_in : &BTreeSet String -> &str -> &Stamped -> Vec Op
+plan_in known host s =
+  me = "s:{s.session}"
   f = &s.fact
   | f is Fact::SessionStarted dir backend repo branch slot = [started known host (&me) (&s.session) dir backend, placed known (&me) repo branch (*slot)].concat ()
   | !known.contains (&me)                    = Vec::new ()
@@ -405,6 +422,8 @@ at_ms ms = Obj::Number (ms as i64)
 said_owner : &BTreeSet String -> &str -> String
 said_owner known me =
   tt = "{me}/tt"
+  up = "{me}/up"
+  | known.contains (&up) = up
   | known.contains (&tt) = tt
   | _                    = owner known me
 
@@ -421,7 +440,7 @@ retargeted known me =
 message : &BTreeSet String -> &str -> &str -> &str -> u64 -> Vec Op
 message known me role said ms =
   mut ops = Vec::new ()
-  | role == "user" = ops.extend (retargeted known me)
+  | role == "user" && !known.contains (&"{me}/up") = ops.extend (retargeted known me)
   | _              = ()
   up = said_owner (&after known (&ops)) me
   key = "{me}/item"
@@ -622,6 +641,7 @@ at : u64 -> Fact -> Stamped
 at ms fact = Stamped {
   session = "v1".to_string (),
   at_ms = ms,
+  agent = String::new (),
   fact,
 }
 
@@ -655,6 +675,7 @@ test "a session starting on a branch in a slot makes the host, the slot, the rep
   again = plan_of (&known) "drakkar" (&Stamped {
     session = "v2".to_string (),
     at_ms = 2,
+    agent = String::new (),
     fact = Fact::SessionStarted ("/work".to_string ()) ("vm".to_string ()) (Some ("/src/thing".to_string ())) (Some ("b1".to_string ())) (Some 2),
   })
   assert! \-> !again.contains (&make "host" "Host")
@@ -785,3 +806,28 @@ test "the session's mode, model and effort: one open value each; an answer's alw
   assert! \-> plans[5].contains (&say "s:v1/perm" "allowed" (Obj::Flag false))
   assert! \-> plans[5].contains (&say "s:v1/perm" "reason" (text "use b"))
   assert! \-> plans[7].contains (&say "s:v1/perm" "always" (Obj::Flag true))
+
+@cfg test
+in_agent : Fact -> Stamped
+in_agent fact = Stamped {
+  session = "v1".to_string (),
+  at_ms = 4,
+  agent = "t1".to_string (),
+  fact,
+}
+
+test "a subagent's transcript: its messages and tool calls are part of the Subagent"
+  facts = [
+    at 1 (Fact::SessionStarted ("/w".to_string ()) ("host".to_string ()) None None None),
+    at 2 (Fact::TurnStarted ("look".to_string ())),
+    at 3 (Fact::ToolUsed ("t1".to_string ()) ("Task".to_string ()) (serde_json::json!({"description": "look", "prompt": "look around"}).to_string ())),
+  ].to_vec ()
+  (_, known) = replay facts
+  said = plan_of (&known) "drakkar" (&in_agent (Fact::Said ("user".to_string ()) ("look around".to_string ())))
+  assert_eq! \-> said[0] \-> Op::Alias ("s:v1/up".to_string ()) ("s:v1/agent:t1".to_string ())
+  assert! \-> said.contains (&say "s:v1/item" "part_of" (to "s:v1/up"))
+  assert! \-> !said.iter ().any (\o -> matches!(o, Op::Alias(k, _) if k == "s:v1/tt"))
+  assert_eq! \-> said.last () \-> Some (&Op::Forget ("s:v1/up".to_string ()))
+  call = plan_of (&known) "drakkar" (&in_agent (Fact::ToolUsed ("t2".to_string ()) ("Read".to_string ()) (serde_json::json!({"file_path": "/w/a"}).to_string ())))
+  assert! \-> call.contains (&say "s:v1/tool:t2" "part_of" (to "s:v1/up"))
+  assert! \-> (plan_of (&known) "drakkar" (&in_agent (Fact::ModelSet ("m".to_string ()) ("e".to_string ())))).is_empty ()

@@ -28,7 +28,7 @@ import crate::fact::{Fact, Facts, Stamped}
 import crate::fsm::{Action, Input, State, awaiting, starting, state_name, step}
 import crate::launch::{COLS, Launch, ROWS, hook_command, session_id}
 import crate::screen::{Choice, Policy, Screen, api_errors, choice_keys, mcp_keys, partial_of, permission_options, prompt_keys, recognise, replies}
-import crate::transcript::{Tally, facts_of}
+import crate::transcript::{Tally, agent_path, facts_of, opening_of, task_of}
 
 -- Wall-clock milliseconds, for facts and events.
 pub class Clock
@@ -82,6 +82,16 @@ pub data Live
   pub queue          (Vec (u64, String))
   pub queued         u64
   pub unreadable     bool
+  pub agents         (Vec Agent)
+
+-- A subagent of the session: its id, how far its transcript is read, its
+-- tally, and the Task/Agent call it answers ("" until known).
+@derive Debug Clone
+pub data Agent
+  pub id     String
+  pub offset usize
+  pub tally  Tally
+  pub task   String
 
 -- One session.
 @derive Clone
@@ -264,10 +274,15 @@ record d session fact =
 
 -- A fact about a session, at `at_ms`.
 record_at : Daemon -> String -> u64 -> Fact -> Effect () Never HNil
-record_at d session at_ms fact =
+record_at d session at_ms fact = record_in d session (String::new ()) at_ms fact
+
+-- A fact a subagent's transcript said (`agent`: its Task/Agent call).
+record_in : Daemon -> String -> String -> u64 -> Fact -> Effect () Never HNil
+record_in d session agent at_ms fact =
   stamped = Stamped {
     session,
     at_ms,
+    agent,
     fact,
   }
   d.facts.0.publish stamped
@@ -384,9 +399,96 @@ transcribed_now d c =
   | at is Some (path, offset) && !path.is_empty () =
     c2 = c.clone ()
     c3 = c.clone ()
+    c4 = c.clone ()
+    d2 = d.clone ()
     read = (c.backend.0.transcript (c.launch.clone ()) path offset).catch (move \e -> unread c3 e)
-    read.flat_map (move \got -> told d c2 got)
+    (read.flat_map (move \got -> told d c2 got)).flat_map (move \n -> (agents_read d2 c4).map (move \_ -> n))
   | _ = succeed 0
+
+-- A subagent of the session, noted: from a hook its tool call fired (the
+-- call it answers found later), or from a Spawned fact (the call known).
+noted_agent : &mut Live -> String -> String -> ()
+noted_agent l id task =
+  at = (l.agents.iter ()).position (\a -> a.id == id)
+  | at is Some i && !task.is_empty () = l.agents[i].task := task
+  | at is Some _                      = ()
+  | _                                 = l.agents.push (fresh_agent id task)
+  ()
+
+fresh_agent : String -> String -> Agent
+fresh_agent id task =
+  mut tally = Tally::default ()
+  tally.sidechain := true
+  Agent {
+    id,
+    offset = 0,
+    tally,
+    task,
+  }
+
+-- The subagents a transcript's Spawned facts name.
+noted_spawns : &mut Live -> Vec (String, String) -> ()
+noted_spawns l spawns =
+  spawns.into_iter ().for_each (\s -> noted_agent l s.1 s.0)
+  ()
+
+spawn_of : &Fact -> Option (String, String)
+spawn_of f =
+  | f is Fact::Spawned task id = Some ((task.clone (), id.clone ()))
+  | _                          = None
+
+-- Every subagent's transcript's new lines, in turn.
+agents_read : Daemon -> Cell -> Effect () VpilotError HNil
+agents_read d c =
+  ids = ((with_live (&c) (\l -> (l.agents.iter ().map (\a -> a.id.clone ())).collect ())).unwrap_or_default ()) : Vec String
+  steps = (ids.into_iter ().map (\id -> agent_read (d.clone ()) (c.clone ()) id)).collect () : Vec (Effect () VpilotError HNil)
+  (all steps Concurrency::Sequential).map (\_ -> ())
+
+-- Lazy: nothing happens until the effect runs.
+agent_read : Daemon -> Cell -> String -> Effect () VpilotError HNil
+agent_read d c id = suspend $ move \-> agent_read_now d c id
+
+-- One subagent's transcript from where it was left; one not there yet (or
+-- not readable) gives nothing now.
+agent_read_now : Daemon -> Cell -> String -> Effect () VpilotError HNil
+agent_read_now d c id =
+  at = with_live (&c) (\l -> (l.transcript.clone (), ((l.agents.iter ()).find (\a -> a.id == id)).map (\a -> a.offset)))
+  | at is Some (main, Some offset) && !main.is_empty () =
+    path = agent_path (&main) (&id)
+    c2 = c.clone ()
+    read = (c.backend.0.transcript (c.launch.clone ()) path offset).catch (move \_ -> succeed ((Vec::new (), offset)))
+    read.flat_map (move \got -> agent_told d c2 id got)
+  | _ = succeed (())
+
+agent_told : Daemon -> Cell -> String -> (Vec String, usize) -> Effect () VpilotError HNil
+agent_told d c id got =
+  (lines, next) = got
+  (task, said) = (with_live (&c) (move \l -> agent_tallied l (&id) (&lines) next)).unwrap_or_default ()
+  now = d.clock.0.now_ms ()
+  session = c.launch.id.clone ()
+  facts = (said.into_iter ().map (\p -> record_in (d.clone ()) (session.clone ()) (task.clone ()) (stamp_of p.0 now) p.1)).collect () : Vec (Effect () Never HNil)
+  ((all facts Concurrency::Sequential).map (\_ -> ())).widen ()
+
+-- A subagent's new lines through its tally, once the call it answers is
+-- known (by its opening prompt, else not yet: read again from the start
+-- next time).
+agent_tallied : &mut Live -> &str -> &[String] -> usize -> (String, Vec (u64, Fact))
+agent_tallied l id lines next =
+  taken = ((((l.agents.iter ()).filter (\a -> a.id != id)).map (\a -> a.task.clone ())).collect ()) : Vec String
+  at = (l.agents.iter ()).position (\a -> a.id == id)
+  | at is None = (String::new (), Vec::new ())
+  | _ =
+    i = at.unwrap_or 0
+    known = l.agents[i].task.clone ()
+    opening = (opening_of lines).unwrap_or_default ()
+    task = ((([known, (task_of (&l.tally) (&opening) (&taken)).unwrap_or_default ()].into_iter ()).find (\t -> !t.is_empty ()))).unwrap_or_default ()
+    | task.is_empty () = (task, Vec::new ())
+    | _ =
+      (t, said) = facts_of (l.agents[i].tally.clone ()) lines
+      l.agents[i].tally := t
+      l.agents[i].offset := next
+      l.agents[i].task := task.clone ()
+      (task, said)
 
 -- A transcript that cannot be read: said on stderr once per session, and
 -- read again next time (nothing new from it now).
@@ -417,6 +519,8 @@ told_now d c got =
   events = ((replies_of (&entries)).into_iter ().map (\t -> publish (d.clone ()) (c.clone ()) (Event::Reply t))).collect () : Vec (Effect () Never HNil)
   replies = events.len ()
   said = (with_live (&c) (\l -> tallied l (&lines))).unwrap_or_default ()
+  spawns = ((said.iter ()).filter_map (\p -> spawn_of (&p.1))).collect () : Vec (String, String)
+  with_live (&c) (move \l -> noted_spawns l spawns)
   now = d.clock.0.now_ms ()
   id = c.launch.id.clone ()
   facts = (said.into_iter ().map (\p -> record_at (d.clone ()) (id.clone ()) (stamp_of p.0 now) p.1)).collect () : Vec (Effect () Never HNil)
@@ -604,6 +708,7 @@ fresh_live = Live {
   queue = Vec::new (),
   queued = 0,
   unreadable = false,
+  agents = Vec::new (),
 }
 
 -- A spawned session, registered and running on its own fiber.
@@ -883,10 +988,19 @@ hooked_now : Daemon -> Cell -> HookEvent -> Effect () VpilotError HNil
 hooked_now d c ev =
   session = ev.session_id.clone ()
   path = ev.transcript_path.clone ()
-  with_live (&c) (move \l -> noted_session l session path)
+  agent = ev.agent_id.clone ()
+  inside = !agent.is_empty ()
+  | inside = with_live (&c) (move \l -> noted_agent l agent (String::new ()))
+  | _      = with_live (&c) (move \l -> noted_session l session path)
   told = publish (d.clone ()) (c.clone ()) (Event::Hooked (name_of (&ev.hook)) (detail_of (&ev.hook)))
   d2 = d.clone ()
-  (told.widen ()).flat_map (move \_ -> apply d2 c (Input::Hooked ev.hook))
+  input = hook_input inside ev.hook
+  (told.widen ()).flat_map (move \_ -> apply d2 c input)
+
+hook_input : bool -> Hook -> Input
+hook_input inside h =
+  | inside = Input::HookedIn h
+  | _      = Input::Hooked h
 
 @cfg test
 import crate::backend::{Scripted, scripted, typed_of}
@@ -1221,3 +1335,62 @@ test "an answer's keys: read off the permission prompt; the MCP dialog takes no 
   assert_eq! \-> keys_for (&mcp) "" (&Choice::Always) \-> Ok ([crate::screen::ENTER.to_string ()].to_vec ())
   assert! \-> (keys_for (&mcp) "" (&Choice::Because ("x".to_string ()))).is_err ()
   assert_eq! \-> answer_reply "v1" (&Choice::Because ("x".to_string ())) \-> json!({"id": "v1", "allow": false, "reason": "x"})
+
+-- A subagent's tool calls fire the session's hooks: its transcript is read,
+-- and what it says is the subagent's.
+@cfg test
+agent_scenario : Scripted -> Daemon -> Effect (Vec String) VpilotError HNil
+agent_scenario sc d =
+  out = sc.term.output.clone ()
+  start_req = Start {
+    dir = "/w".to_string (),
+    branch = None,
+    vm = None,
+    backend = "scripted".to_string (),
+    args = Vec::new (),
+  }
+  main = "/home/op/.claude/projects/-home-op-work/b5cdeb76-4d9e-4846-afd7-a25c76684d86.jsonl"
+  main_lines = [
+    serde_json::json!({"type": "user", "timestamp": "2026-01-01T00:00:00Z", "message": {"content": "send a helper"}}).to_string (),
+    serde_json::json!({"type": "assistant", "timestamp": "2026-01-01T00:00:01Z", "message": {"content": [{"type": "tool_use", "id": "toolu_ag", "name": "Agent", "input": {"description": "look", "prompt": "look around"}}]}}).to_string (),
+  ].to_vec ()
+  agent_lines = [
+    serde_json::json!({"type": "user", "isSidechain": true, "agentId": "ag1", "timestamp": "2026-01-01T00:00:02Z", "message": {"content": "look around"}}).to_string (),
+    serde_json::json!({"type": "assistant", "isSidechain": true, "agentId": "ag1", "timestamp": "2026-01-01T00:00:03Z", "message": {"content": [{"type": "tool_use", "id": "toolu_in", "name": "Read", "input": {"file_path": "/w/a"}}]}}).to_string (),
+    serde_json::json!({"type": "assistant", "isSidechain": true, "agentId": "ag1", "timestamp": "2026-01-01T00:00:04Z", "message": {"content": [{"type": "text", "text": "found it"}]}}).to_string (),
+  ].to_vec ()
+  pre = serde_json::json!({"session_id": "b5cdeb76-4d9e-4846-afd7-a25c76684d86", "transcript_path": main, "hook_event_name": "PreToolUse", "tool_name": "Read", "tool_use_id": "toolu_in", "agent_id": "ag1", "agent_type": "general-purpose"}).to_string ()
+  post = pre.replace "PreToolUse" "PostToolUse"
+  (sc.lines.lock ().expect "lines").extend main_lines
+  (sc.files.lock ().expect "files").push ((agent_path main "ag1", agent_lines))
+  effect!
+    let tick = || sleep::<VpilotError, HNil>(Duration::from_millis(20));
+    let started = ~start(d.clone(), start_req);
+    let id = started["id"].as_str().unwrap_or_default().to_string();
+    let mut seen: Vec<String> = Vec::new();
+    ~out.offer::<VpilotError, HNil>(frame("idle"));
+    ~tick();
+    ~ingest(d.clone(), hook_line(&id, "ok-SessionStart"));
+    ~ingest(d.clone(), crate::event::envelope(&id, &pre));
+    seen.push(state_now(&d, &id));
+    ~ingest(d.clone(), crate::event::envelope(&id, &post));
+    ~tick();
+    seen.push(state_now(&d, &id));
+    ~out.offer::<VpilotError, HNil>(None);
+    ~tick();
+    seen
+
+test "a subagent's transcript is read when its tool calls end; its facts name its call"
+  sc = scripted ()
+  rec = Recorded::default ()
+  d = world (sc.clone ()) (rec.clone ())
+  exit = id_effect::testing::run_test (agent_scenario (sc.clone ()) d)
+  | exit is id_effect::Exit::Success seen =
+    assert_eq! \-> seen \-> ["idle".to_string (), "idle".to_string ()].to_vec ()
+    facts = recorded_of $ &rec
+    inner = ((facts.iter ().filter (\f -> f.agent == "toolu_ag")).map (\f -> f.fact.clone ())).collect () : Vec Fact
+    assert! \-> inner.contains (&Fact::Said ("assistant".to_string ()) ("found it".to_string ()))
+    assert! \-> inner.iter ().any (\f -> matches!(f, Fact::ToolUsed(id, _, _) if id == "toolu_in"))
+    assert! \-> !facts.iter ().any (\f -> matches!(&f.fact, Fact::ToolCall(_, id) if id == "toolu_in"))
+    assert! \-> facts.iter ().any (\f -> f.agent.is_empty () && matches!(&f.fact, Fact::ToolUsed(id, _, _) if id == "toolu_ag"))
+  | exit is other = panic! \-> "the subagent: {other | ?}"

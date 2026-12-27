@@ -18,7 +18,8 @@
 --   an assistant line's model, effort ModelSet, when either changes
 --
 -- Any other line (attachments, snapshots, api-request lines, a subagent's
--- sidechain) says nothing. Fixture: `src/fixtures/transcripts/read-bash.jsonl`,
+-- sidechain) says nothing; a subagent's own transcript is read through a
+-- tally of its own that takes sidechain lines (`agent_path`, `task_of`). Fixture: `src/fixtures/transcripts/read-bash.jsonl`,
 -- a real Claude Code 2.1.330 session (haiku, one Read and one Bash call),
 -- paths anonymised.
 
@@ -42,6 +43,10 @@ pub data Tally
   -- when it changes).
   pub mode    String
   pub shown   (String, String)
+  -- Task/Agent calls: tool_use_id and prompt (how a subagent's transcript
+  -- is matched to its call). A subagent's own tally reads sidechain lines.
+  pub tasks     (Vec (String, String))
+  pub sidechain bool
 
 str_at : &Value -> &str -> String
 str_at v key = (((v.get key).and_then (\x -> x.as_str ())).unwrap_or "").to_string ()
@@ -194,6 +199,8 @@ tool_use t part at =
   id = str_at part "id"
   tool = str_at part "name"
   t.tools.insert (id.clone ()) ((tool.clone (), str_at (&input) "command"))
+  | tool == "Task" || tool == "Agent" = t.tasks.push ((id.clone (), str_at (&input) "prompt"))
+  | _                                 = ()
   mut out = [(at, Fact::ToolUsed id (tool.clone ()) (input.to_string ()))].to_vec ()
   | tool == "TodoWrite" = out.push ((at, todos_of (&input)))
   | _                   = ()
@@ -320,7 +327,7 @@ stepped tally v =
 said_by : Tally -> &Value -> String -> u64 -> u64 -> (Tally, Vec (u64, Fact))
 said_by tally v kind at since =
   mut t = tally
-  meta = flag_at v "isMeta" || flag_at v "isSidechain"
+  meta = flag_at v "isMeta" || (flag_at v "isSidechain" && !t.sidechain)
   content = (((v.get "message").and_then (\m -> m.get "content")).cloned ()).unwrap_or Value::Null
   | kind == "user" && !meta      = user_line t v (&content) at
   | kind == "assistant" && !meta = assistant_line t v (&content) at since
@@ -420,3 +427,50 @@ test "the permission mode and the model, each when it changes"
     serde_json::json!({"type": "assistant", "effort": "low", "message": {"model": "claude-opus-5-5", "content": []}}).to_string (),
   ].to_vec ()
   assert_eq! \-> facts_in lines \-> [Fact::ModeSet ("default".to_string ()), Fact::ModelSet ("claude-opus-5-5".to_string ()) ("high".to_string ()), Fact::ModeSet ("plan".to_string ()), Fact::Said ("user".to_string ()) ("go on".to_string ()), Fact::ModelSet ("claude-opus-5-5".to_string ()) ("low".to_string ())].to_vec ()
+
+-- A subagent's transcript, beside the session's: `<session>.jsonl` →
+-- `<session>/subagents/agent-<id>.jsonl`.
+pub agent_path : &str -> &str -> String
+agent_path main id =
+  base = (main.strip_suffix ".jsonl").unwrap_or main
+  "{base}/subagents/agent-{id}.jsonl"
+
+-- The prompt a subagent's transcript opens with: its first user line's text.
+pub opening_of : &[String] -> Option String
+opening_of lines = (lines.iter ()).find_map (\l -> prompt_line l)
+
+prompt_line : &str -> Option String
+prompt_line line =
+  v = (((serde_json::from_str line) : Result Value serde_json::Error).ok ())?
+  content = (((v.get "message").and_then (\m -> m.get "content")).cloned ()).unwrap_or Value::Null
+  text = ((((parts_of (&content)).iter ()).filter (\p -> str_at p "type" == "text")).map (\p -> str_at p "text")).collect () : Vec String
+  | str_at (&v) "type" == "user" && !text.is_empty () = Some $ text.join "\n"
+  | _                                                 = None
+
+-- The Task/Agent call a subagent's opening prompt answers: the first one
+-- with that prompt not in `taken`.
+pub task_of : &Tally -> &str -> &[String] -> Option String
+task_of t prompt taken = ((t.tasks.iter ()).find (\p -> p.1.trim () == prompt.trim () && !taken.contains (&p.0))).map (\p -> p.0.clone ())
+
+test "a subagent's transcript: where it is, and which call it answers"
+  assert_eq! \-> agent_path "/h/.claude/projects/-w/abc.jsonl" "a1" \-> "/h/.claude/projects/-w/abc/subagents/agent-a1.jsonl"
+  lines = [
+    serde_json::json!({"type": "assistant", "timestamp": "2026-01-01T00:00:00Z", "message": {"id": "m1", "model": "claude-opus-5-5", "content": [
+      {"type": "tool_use", "id": "a", "name": "Agent", "input": {"description": "one", "prompt": "look around"}},
+      {"type": "tool_use", "id": "b", "name": "Agent", "input": {"description": "two", "prompt": "look around"}}]}}).to_string (),
+  ].to_vec ()
+  (t, _) = facts_of (Tally::default ()) (&lines)
+  opening = [
+    serde_json::json!({"type": "user", "isSidechain": true, "timestamp": "2026-01-01T00:00:01Z", "message": {"content": "look around"}}).to_string (),
+    serde_json::json!({"type": "assistant", "isSidechain": true, "timestamp": "2026-01-01T00:00:02Z", "message": {"content": [{"type": "text", "text": "found it"}]}}).to_string (),
+  ].to_vec ()
+  assert_eq! \-> opening_of (&opening) \-> Some ("look around".to_string ())
+  assert_eq! \-> task_of (&t) "look around" (&Vec::new ()) \-> Some ("a".to_string ())
+  assert_eq! \-> task_of (&t) "look around" (&["a".to_string ()]) \-> Some ("b".to_string ())
+  assert_eq! \-> task_of (&t) "something else" (&Vec::new ()) \-> None
+  -- The main tally skips sidechain lines; a subagent's reads them.
+  assert! \-> (facts_in (opening.clone ())).is_empty ()
+  mut inside = Tally::default ()
+  inside.sidechain := true
+  (_, said) = facts_of inside (&opening)
+  assert! \-> said.iter ().any (\p -> p.1 == Fact::Said ("assistant".to_string ()) ("found it".to_string ()))

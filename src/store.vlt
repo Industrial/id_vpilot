@@ -523,6 +523,7 @@ stamped : &str -> u64 -> Fact -> Stamped
 stamped session at_ms fact = Stamped {
   session = session.to_string (),
   at_ms,
+  agent = String::new (),
   fact,
 }
 

@@ -29,6 +29,8 @@ pub data State
 pub data Input
   = Seen Screen
   | Hooked Hook
+  -- A hook a subagent's tool call fired (its input names the agent).
+  | HookedIn Hook
   -- The operator answers the prompt: the choice, and the keys that make it
   -- (`screen::choice_keys`, or `mcp_keys` for the MCP dialog).
   | Answered Choice (Vec String)
@@ -91,6 +93,16 @@ hooked s h =
   | h is Hook::SessionEnd reason           = (State::Stopped reason, [Action::ReadTranscript].to_vec ())
   | _                                      = (s, Vec::new ())
 
+-- A subagent's hook: its tool calls are read from its own transcript (no
+-- ToolCall from the hook, no state change: a background agent runs on
+-- while the session is idle); a tool call's end reads the transcripts; a
+-- permission prompt it asks is the operator's like any other.
+hooked_in : State -> Hook -> (State, Vec Action)
+hooked_in s h =
+  | h is Hook::PostToolUse _ _       = (s, [Action::ReadTranscript].to_vec ())
+  | h is Hook::PermissionRequest _ _ = hooked s h
+  | _                                = (s, Vec::new ())
+
 -- A turn that an API error ended: back to the input box, with the error.
 -- Once: a failure the hook and the screen both report is reported by the first.
 failed : State -> String -> (State, Vec Action)
@@ -134,6 +146,7 @@ step p s input =
   | s is State::Stopped _      = (s, Vec::new ())
   | input is Input::Seen screen = seen p s screen
   | input is Input::Hooked h    = hooked s h
+  | input is Input::HookedIn h  = hooked_in s h
   | input is Input::Answered c k = answered s c k
   | input is Input::Failed m    = failed s m
   | input is Input::Interrupted  = interrupted s
@@ -280,3 +293,13 @@ test "always and a reason: the keys given, the turn goes on, the fact says which
   (s2, acts2) = step (default_policy ()) waiting (Input::Answered (Choice::Because ("use b".to_string ())) (enter ()))
   assert_eq! \-> s2 \-> State::Running
   assert! \-> acts2.contains (&Action::Record (Fact::PermissionAnswered false false ("use b".to_string ())))
+
+test "a subagent's hooks: no tool call fact, no state change; its prompts still wait"
+  (s, acts) = step (default_policy ()) State::Idle (Input::HookedIn (Hook::PreToolUse ("Read".to_string ()) ("t".to_string ())))
+  assert_eq! \-> s \-> State::Idle
+  assert! \-> acts.is_empty ()
+  (s2, acts2) = step (default_policy ()) State::Idle (Input::HookedIn (Hook::PostToolUse ("Read".to_string ()) ("t".to_string ())))
+  assert_eq! \-> s2 \-> State::Idle
+  assert_eq! \-> acts2 \-> [Action::ReadTranscript].to_vec ()
+  (s3, _) = step (default_policy ()) State::Running (Input::HookedIn (Hook::PermissionRequest ("Bash".to_string ()) ("ls".to_string ())))
+  assert_eq! \-> s3 \-> State::AwaitingPermission ("Bash".to_string ()) ("ls".to_string ())
