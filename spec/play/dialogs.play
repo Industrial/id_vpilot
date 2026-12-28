@@ -1,0 +1,23 @@
+# Claude Code's start-up dialogs, each answered by vpilot's policy: the
+# workspace trust (Down to "Yes", then Enter), a project's MCP servers (Esc
+# unchecks them all, then Enter on "Enable selected" enables none), external
+# CLAUDE.md imports (Enter on "No"). Then a screen vpilot does not know
+# (left alone until the operator types "go"), the input box, and /exit.
+# The dialogs follow src/fixtures/screens/{trust,trust-yes-selected,mcp,mcp-cleared,imports}.txt.
+draw ────────────────| Accessing workspace:| /work| Quick safety check: Is this a project you created or one you trust?| ❯ No, exit|   Yes, I trust this folder| Enter to confirm · Esc to cancel
+key <esc>[B
+draw ────────────────| Accessing workspace:| /work| Quick safety check: Is this a project you created or one you trust?|   No, exit| ❯ Yes, I trust this folder| Enter to confirm · Esc to cancel
+key <enter>
+draw ────────────────|  4 new MCP servers found in this project|  Select any you wish to enable.|  ❯ [✔] vctx|    [✔] fetch|       Enable selected| Space to select · Esc to reject all
+key <esc>
+draw ────────────────|  4 new MCP servers found in this project|  Select any you wish to enable.|    [ ] vctx|    [ ] fetch|  ❯    Enable selected| Space to select · Esc to reject all
+key <enter>
+draw ────────────────|  Allow external CLAUDE.md file imports?|  External imports:|    /home/op/AGENTS.md|  ❯ No, disable external imports|    Yes, allow external imports|  Enter to confirm · Esc to cancel
+key <enter>
+draw  Claude stand-in: loading the bdd probe…
+expect go
+draw  Claude stand-in|────────────────|❯ |────────────────
+hook {"session_id":"@SID@","transcript_path":"@TRANSCRIPT@","cwd":"@CWD@","hook_event_name":"SessionStart","source":"startup","model":"claude-haiku-5-5"}
+expect /exit
+hook {"session_id":"@SID@","transcript_path":"@TRANSCRIPT@","cwd":"@CWD@","hook_event_name":"SessionEnd","reason":"prompt_input_exit"}
+exit 0

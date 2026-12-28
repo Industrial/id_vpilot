@@ -1,0 +1,11 @@
+# A project's MCP dialog that vpilot's policy answers (Esc unchecks every
+# server) and that stays up: the operator takes them (`answer allow`: Enter).
+# Then the input box, and /exit.
+draw ────────────────|  4 new MCP servers found in this project|  Select any you wish to enable.|  ❯ [✔] vctx|    [✔] fetch|       Enable selected| Space to select · Esc to reject all
+key <esc>
+key <enter>
+draw  Claude stand-in|────────────────|❯ |────────────────
+hook {"session_id":"@SID@","transcript_path":"@TRANSCRIPT@","cwd":"@CWD@","hook_event_name":"SessionStart","source":"startup","model":"claude-haiku-5-5"}
+expect /exit
+hook {"session_id":"@SID@","transcript_path":"@TRANSCRIPT@","cwd":"@CWD@","hook_event_name":"SessionEnd","reason":"prompt_input_exit"}
+exit 0

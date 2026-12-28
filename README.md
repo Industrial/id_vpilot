@@ -321,6 +321,10 @@ slot's share is the next session's), and its branches read that.
 `turn`, `edits` and `retries`. `vpilot graph permissions ID` prints each of a session's
 permission requests: `request`, `tool`, `what`, `always_rule`, `allowed`, `always`, `reason`,
 `status` and `waiting` (true while the session waits for it; 0.8.3).
+`vpilot graph facts ID` prints what a session's turns did: each tool call (`kind: tool`:
+`call`, `tool`, `status`, `exit` for Bash), each turn's tokens (`kind: usage`: `model`, the
+token counts, `cost_micros`), and the session's latest todo list (`kind: todos`: `items` as
+JSON, `done`, `total`).
 
 Text over 1024 bytes is not in the graph: it is kept beside it,
 content-addressed, in `blobs/` next to the graph's directory

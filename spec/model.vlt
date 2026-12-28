@@ -97,6 +97,7 @@ model = model_of $ [
     query "cli.graph.turns",
     query "cli.graph.messages",
     query "cli.graph.permissions",
+    query "cli.graph.facts",
     -- The daemon's API requests.
     api "api.list" (&[]),
     api "api.start" (&[]),

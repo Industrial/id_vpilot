@@ -1,8 +1,97 @@
--- Area: dialogs. The dialogs claude shows at start (trust, MCP servers, imports) and their answers.
--- No scenarios yet: the Phase B session for this area writes them (the
--- uncovered pairs listed under "dialogs" in the B0 report are its work list).
+-- Area: dialogs. The dialogs claude shows at start (trust, MCP servers,
+-- imports): what vpilot's policy answers itself, what it leaves alone, what
+-- the operator answers, and what the graph records of each.
 
-import id_vbdd::tree::{Feature, feature}
+import id_vbdd::tree::{Feature, Scenario, contains, feature, given_act, given_fixture, lacks, output, rule, run_cli, scenario, then}
+
+import crate::steps::{act, facts, played, refused, shows}
+
+-- Trust accepted in two keys, the MCP servers rejected, external imports
+-- declined: each by the policy, each once in the graph. A screen vpilot
+-- does not know is left alone (no keys, the session still starting).
+policy : Scenario
+policy =
+  steps = [
+    given_fixture "dialogs",
+    act (&["cli.start", "api.start", "screen.trust@starting", "screen.mcp@starting", "screen.mcp_cleared@starting", "screen.imports@starting", "graph.dialog_answered"]) (&["start", "$WORK"]),
+    played (contains "got <esc>[B"),
+    act (&["screen.other"]) (&["screen", "$S"]),
+    shows (&["screen", "$S"]) (contains "loading the bdd probe"),
+    shows (&["ls"]) (contains "\tdialog:imports\t"),
+    played (lacks "mismatch"),
+    given_act (run_cli (&["keys", "$S", "go", "enter"])),
+    shows (&["ls"]) (contains "\tidle\t"),
+    played (contains "got go"),
+    played (contains "\"kind\":\"dialog_answered\""),
+    played (contains "\"by\":\"policy\",\"dialog\":\"trust\""),
+    played (contains "\"by\":\"policy\",\"dialog\":\"mcp\""),
+    played (contains "\"by\":\"policy\",\"dialog\":\"imports\""),
+    facts (&["sessions"]) (contains "\"dialogs\":[\"imports: declined by policy\",\"mcp: rejected by policy\",\"trust: accepted by policy\"]"),
+    played (lacks "mismatch"),
+    act (&["cli.stop", "api.stop@idle"]) (&["stop", "$S"]),
+    played (contains "exit 0"),
+  ].to_vec ()
+  scenario "start-up" "trust, MCP servers and imports answered by the policy, once each in the graph; an unknown screen left alone" steps
+
+-- The MCP dialog after the policy's Esc, still up: `reject-mcp` (Esc)
+-- rejects every server, recorded as the operator's answer.
+rejected : Scenario
+rejected =
+  steps = [
+    given_fixture "mcp-reject",
+    act (&["cli.start", "api.start"]) (&["start", "$WORK"]),
+    shows (&["ls"]) (contains "\tdialog:mcp\t"),
+    played (contains "got <esc>"),
+    act (&["cli.reject-mcp", "api.answer@dialog"]) (&["reject-mcp", "$S"]),
+    then (output ()) (contains "\"allow\":false"),
+    shows (&["ls"]) (contains "\tidle\t"),
+    played (contains "\"by\":\"operator\",\"dialog\":\"mcp\""),
+    facts (&["sessions"]) (contains "\"dialogs\":[\"mcp: rejected by policy\"]"),
+    played (lacks "mismatch"),
+    act (&["cli.stop", "api.stop@idle"]) (&["stop", "$S"]),
+    played (contains "exit 0"),
+  ].to_vec ()
+  scenario "reject" "reject-mcp on the MCP dialog is Esc, the operator's rejection" steps
+
+-- The MCP dialog after the policy's Esc, still up: `answer allow` (Enter)
+-- takes its servers; a reason is refused, since the dialog takes none.
+allowed : Scenario
+allowed =
+  steps = [
+    given_fixture "mcp-allow",
+    act (&["cli.start", "api.start"]) (&["start", "$WORK"]),
+    shows (&["ls"]) (contains "\tdialog:mcp\t"),
+    played (contains "got <esc>"),
+    refused (&["cli.answer"]) (&["answer", "$S", "deny", "not", "these"]),
+    then (output ()) (contains "the MCP dialog takes no reason"),
+    act (&["cli.answer", "api.answer@dialog"]) (&["answer", "$S", "allow"]),
+    shows (&["ls"]) (contains "\tidle\t"),
+    played (contains "got <enter>"),
+    played (contains "\"by\":\"operator\",\"dialog\":\"mcp\""),
+    played (contains "\"answer\":\"accepted\""),
+    played (lacks "mismatch"),
+    act (&["cli.stop", "api.stop@idle"]) (&["stop", "$S"]),
+    played (contains "exit 0"),
+  ].to_vec ()
+  scenario "allow" "answer allow on the MCP dialog is Enter, the operator's acceptance; a reason is refused" steps
+
+-- After start-up, `answer` has no dialog to answer.
+none_left : Scenario
+none_left =
+  steps = [
+    given_fixture "idle",
+    act (&["cli.start", "api.start"]) (&["start", "$WORK"]),
+    shows (&["ls"]) (contains "\tidle\t"),
+    refused (&["cli.reject-mcp"]) (&["reject-mcp", "$S"]),
+    then (output ()) (contains "has no prompt to answer"),
+    played (lacks "got <esc>"),
+  ].to_vec ()
+  scenario "none-left" "reject-mcp on an idle session is refused and types nothing" steps
 
 pub area : Feature
-area = feature "dialogs" "The start-up dialogs" (Vec::new ())
+area =
+  rules = [
+    rule "policy" "vpilot's policy answers the start-up dialogs it knows, and only those" ([policy ()].to_vec ()),
+    rule "operator" "The MCP dialog is the operator's to answer too" ([rejected (), allowed (), none_left ()].to_vec ()),
+  ].to_vec ()
+  feature "dialogs" "The start-up dialogs" rules
