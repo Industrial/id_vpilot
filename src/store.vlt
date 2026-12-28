@@ -189,9 +189,20 @@ blobs_of dir =
   | p.parent () is Some up && !up.as_os_str ().is_empty () = (up.join "blobs").to_string_lossy ().to_string ()
   | _                                                       = "{dir}-blobs"
 
--- One fact into the graph: its plan, transacted; the keys updated.
+-- One fact into the graph: its plan, transacted; the keys updated. A
+-- refusal is said on stderr and dropped.
 transacted : GraphFacts -> Stamped -> Effect () Never HNil
-transacted g fact = rust
+transacted g fact = (refusal g fact).map said_refusal
+
+said_refusal : Option String -> ()
+said_refusal e =
+  | e is Some m = eprintln! \-> "vpilot: graph: {m}"
+  | _           = ()
+
+-- One fact into the graph, as `transacted` does it: what refused it
+-- (`KIND: why`), if anything did.
+pub refusal : GraphFacts -> Stamped -> Effect (Option String) Never HNil
+refusal g fact = rust
   let keys = g.keys.clone();
   let graph = g.graph.clone();
   let host = g.host.clone();
@@ -200,15 +211,16 @@ transacted g fact = rust
       let known: BTreeSet<String> = held.keys().cloned().collect();
       let ops = plan_of(&known, &host, &fact);
       if ops.is_empty() {
-          return succeed(());
+          return succeed(None);
       }
       let left = after(&known, &ops);
       let (draft, made, aliased) = draft_of(&held, &ops, fact.at_ms);
       let kind = kind_of(&fact.fact).to_string();
+      let mut unkept: Option<String> = None;
       for op in &ops {
           if let Op::Keep(hash, content) = op {
               if let Err(e) = kept(&blobs, hash, content) {
-                  eprintln!("vpilot: graph: {kind}: {e}");
+                  unkept = Some(format!("{kind}: {e}"));
               }
           }
       }
@@ -217,7 +229,7 @@ transacted g fact = rust
       }
       if draft.is_empty() {
           held.retain(|k, _| left.contains(k));
-          return succeed(());
+          return succeed(unkept);
       }
       graph
           .transact(draft)
@@ -228,11 +240,9 @@ transacted g fact = rust
                   }
               }
               held.retain(|k, _| left.contains(k));
+              unkept
           })
-          .catch(move |e| {
-              eprintln!("vpilot: graph: {kind}: {e}");
-              succeed(())
-          })
+          .catch(move |e| succeed(Some(format!("{kind}: {e}"))))
   })
 
 -- The schema in force, declared where it is missing.
@@ -676,6 +686,60 @@ test "vpilot graph permissions: the request, the rule its always option offered,
     assert_eq! \-> r[3] \-> ["true".to_string ()].to_vec ()
     assert! \-> r[4].is_empty ()
   | got is other = panic! \-> "the permissions in the graph: {other | ?}"
+
+-- Every fact transacted in order: what refused each one, if anything did.
+@cfg test
+refusals : Vec Stamped -> Effect (Vec String) VpilotError HNil
+refusals facts = rust
+  in_memory().flat_map(move |g| {
+      let mut eff: Effect<Vec<String>, Never, HNil> = succeed(Vec::new());
+      for f in facts {
+          let g = g.clone();
+          eff = eff.flat_map(move |mut acc| refusal(g, f).map(move |e| {
+              acc.extend(e);
+              acc
+          }));
+      }
+      eff.widen()
+  })
+
+-- #41 as the daemon recorded it: a turn stopped at its permission prompt
+-- (Claude Code writes `[Request interrupted by user for tool use]` as a user
+-- line, which came in as a second prompt line of the same turn), the session
+-- stopped, a new one started and prompted.
+@cfg test
+stopped_then_another : Vec Stamped
+stopped_then_another = [
+  stamped "v1" 1000 (Fact::SessionStarted ("/w".to_string ()) ("host".to_string ()) None None None),
+  stamped "v1" 1010 (Fact::TurnStarted ("run the tests".to_string ())),
+  stamped "v1" 1011 (Fact::Said ("user".to_string ()) ("run the tests".to_string ())),
+  stamped "v1" 1011 (Fact::Prompted ("u1".to_string ())),
+  stamped "v1" 1020 (Fact::ToolCall ("Bash".to_string ()) ("t1".to_string ())),
+  stamped "v1" 1021 (Fact::PermissionRequested ("Bash".to_string ()) ("cargo test".to_string ())),
+  stamped "v1" 1022 (Fact::PermissionOffered ("cargo test".to_string ())),
+  stamped "v1" 1023 (Fact::PermissionOffered ("cargo test *".to_string ())),
+  stamped "v1" 1030 (Fact::Said ("user".to_string ()) ("[Request interrupted by user for tool use]".to_string ())),
+  stamped "v1" 1030 (Fact::Prompted ("u2".to_string ())),
+  stamped "v1" 1031 (Fact::TurnInterrupted),
+  stamped "v1" 1040 (Fact::SessionEnded ("signal: 9 (SIGKILL)".to_string ())),
+  stamped "v2" 2000 (Fact::SessionStarted ("/w".to_string ()) ("host".to_string ()) None None None),
+  stamped "v2" 2010 (Fact::TurnStarted ("run the tests".to_string ())),
+  stamped "v2" 2011 (Fact::Said ("user".to_string ()) ("run the tests".to_string ())),
+  stamped "v2" 2011 (Fact::Prompted ("u3".to_string ())),
+  stamped "v2" 2020 (Fact::PermissionRequested ("Bash".to_string ()) ("cargo test".to_string ())),
+  stamped "v2" 2021 (Fact::PermissionOffered ("cargo test *".to_string ())),
+  stamped "v2" 2030 (Fact::PermissionAnswered true false (String::new ())),
+  stamped "v2" 2040 (Fact::TurnEnded ("ok".to_string ())),
+  stamped "v2" 2050 (Fact::Said ("user".to_string ()) ("again".to_string ())),
+  stamped "v2" 2050 (Fact::Prompted ("u4".to_string ())),
+  stamped "v2" 2051 (Fact::TurnStarted ("again".to_string ())),
+  stamped "v2" 2060 (Fact::TurnEnded ("ok".to_string ())),
+].to_vec ()
+
+test "#41: a turn stopped at its prompt, the session stopped, another started and prompted: the schema refuses nothing"
+  got = id_effect::testing::run_test (refusals stopped_then_another)
+  | got is id_effect::Exit::Success r = assert_eq! \-> r \-> (Vec::new () : Vec String)
+  | got is other = panic! \-> "the refusals: {other | ?}"
 
 -- A killed daemon's graph, opened again: the host found, the session it
 -- left running ended, its open edges closed.
