@@ -45,6 +45,17 @@
       cd "$DEVENV_ROOT"
       exec bin/coverage "$@"
     '';
+    # The BDD scenarios (tests/vbdd.rs, spec/suite.vlt): with no arguments
+    # the whole tree, its report and coverage, failing on a failure or an
+    # unexpected pass (coverage is gated in Phase C); with arguments, id_vbdd's
+    # `vbdd ARGS` (run --filter ID, coverage, tree, change new SLUG, change status).
+    bdd.exec = ''
+      cd "$DEVENV_ROOT"
+      if [ "$#" -eq 0 ]; then
+        exec cargo test --locked --test vbdd
+      fi
+      exec cargo test --locked --test vbdd -- vbdd "$@"
+    '';
     check-nix.exec = ''
       set -euo pipefail
       git ls-files -z "*.nix" | xargs -0 alejandra --check --quiet

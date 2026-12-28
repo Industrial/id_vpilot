@@ -1,0 +1,29 @@
+-- Area: lifecycle. A session started, listed, and stopped; the daemon's own
+-- options; what the graph records of a session's life.
+
+import id_vbdd::tree::{Feature, Scenario, contains, feature, given_fixture, lacks, rule, scenario}
+
+import crate::steps::{act, facts, played, shows}
+
+-- A session started on an idle claude, listed, and stopped at its input box.
+idle : Scenario
+idle =
+  steps = [
+    given_fixture "idle",
+    act (&["cli.start", "api.start"]) (&["start", "$WORK"]),
+    shows (&["ls"]) (contains "\tidle\t"),
+    act (&["cli.ls", "api.list"]) (&["ls"]),
+    act (&["cli.stop", "api.stop@idle"]) (&["stop", "$S"]),
+    played (contains "got /exit"),
+    played (contains "exit 0"),
+    shows (&["ls"]) (lacks "\tidle\t"),
+    facts (&["sessions"]) (contains "\"ended\":\"prompt_input_exit\""),
+  ].to_vec ()
+  scenario "idle" "a session started, listed idle, and stopped with /exit" steps
+
+pub area : Feature
+area =
+  rules = [
+    rule "start-stop" "A started session can be listed and stopped" ([idle ()].to_vec ()),
+  ].to_vec ()
+  feature "lifecycle" "A session's life: started, listed, stopped" rules

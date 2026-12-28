@@ -1,6 +1,6 @@
--- vpilot's interaction model: every way into it, one entry each (DESIGN §1).
--- spec/lint.vlt checks it against the sources: an entry missing here, or
--- one here the sources no longer have, fails the build.
+-- vpilot's interaction model: every way into it, one entry each (DESIGN §1),
+-- as id_vbdd's Model. spec/lint.vlt checks it against the sources: an entry
+-- missing here, or one here the sources no longer have, fails the build.
 --
 -- The ids, by prefix:
 --   cli.VERB, cli.flag.NAME   a subcommand, an option (src/cli.vlt)
@@ -13,35 +13,33 @@
 --
 -- `states` are the session states (src/fsm.vlt's state_name, `dialog:…` as
 -- `dialog`) whose behaviour differs and so must each be covered: a scenario
--- names `api.send@running`. An entry without states is covered once.
+-- names `when_in "api.send" "running"`. An entry without states is covered once.
 
-import crate::bdd::{Entry, Kind, Model, entry}
+import id_vbdd::model::{Entry, Kind, Model, entry, in_states, model_of}
 
 cli : &str -> &[&str] -> Entry
-cli id states = entry Kind::Cli id "src/cli.vlt:parse_args" states
+cli id states = in_states (entry Kind::Cli id "src/cli.vlt:parse_args") states
 
 query : &str -> Entry
-query id = entry Kind::Cli id "src/store.vlt:graph_queries" (&[])
+query id = entry Kind::Cli id "src/store.vlt:graph_queries"
 
 api : &str -> &[&str] -> Entry
-api id states = entry Kind::Event id "src/api.vlt:request_of" states
+api id states = in_states (entry Kind::Event id "src/api.vlt:request_of") states
 
 hook : &str -> Entry
-hook id = entry Kind::Event id "src/event.vlt:hook_of" (&[])
+hook id = entry Kind::Event id "src/event.vlt:hook_of"
 
 fact : &str -> Entry
-fact id = entry Kind::Event id "src/fact.vlt:kind_of" (&[])
+fact id = entry Kind::Event id "src/fact.vlt:kind_of"
 
 screen : &str -> &[&str] -> Entry
-screen id states = entry Kind::Event id "src/screen.vlt:recognise" states
+screen id states = in_states (entry Kind::Event id "src/screen.vlt:recognise") states
 
 mesh : &str -> Entry
-mesh id = entry Kind::Event id "src/mesh.vlt:served" (&[])
+mesh id = entry Kind::Event id "src/mesh.vlt:served"
 
 pub model : Model
-model = Model {
-  app = "vpilot".to_string (),
-  entries = [
+model = model_of $ [
     -- Subcommands.
     cli "cli.version" (&[]),
     cli "cli.daemon" (&[]),
@@ -168,8 +166,7 @@ model = Model {
     mesh "mesh.act",
     mesh "mesh.query",
     mesh "mesh.watch",
-  ].to_vec (),
-}
+  ].to_vec ()
 
 test "every id is unique and the model is not empty"
   m = model ()

@@ -1,0 +1,8 @@
+-- Area: dialogs. The dialogs claude shows at start (trust, MCP servers, imports) and their answers.
+-- No scenarios yet: the Phase B session for this area writes them (the
+-- uncovered pairs listed under "dialogs" in the B0 report are its work list).
+
+import id_vbdd::tree::{Feature, feature}
+
+pub area : Feature
+area = feature "dialogs" "The start-up dialogs" (Vec::new ())

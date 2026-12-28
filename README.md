@@ -477,20 +477,24 @@ daemon writes to its graph (`graph.…`), every screen the parser recognises
 reads the same from the sources and fails the tests when the model misses
 one or names one that is gone.
 
-`spec/scenarios.vlt` is the scenario tree (feature, rule, scenario, steps).
-The Driver (`spec/driver.vlt`) runs the built `vpilot` against a throwaway
-daemon of its own (its own sockets, graph port and directories), whose
-`claude` and `vagent` are stand-ins (`spec/standin/`) playing a script
-(`spec/play/NAME.play`: screens to draw, hook events to send, transcript
-lines to write, keys to expect). Each `when` names the model entries it
-exercises; the test prints the e2e coverage against the whole model:
+The scenario tree (feature, rule, scenario, steps) is written with
+[id_vbdd](https://github.com/Industrial/id_vbdd), one file per area in
+`spec/features/`, and run by id_vbdd's runner. The Driver
+(`spec/driver.vlt`, id_vbdd's `Driver` capability) runs the built `vpilot`
+against a throwaway daemon of its own (its own sockets, graph port and
+directories), whose `claude` and `vagent` are stand-ins (`spec/standin/`)
+playing a script (`spec/play/NAME.play`: screens to draw, hook events to
+send, transcript lines to write, keys to expect). Each `when` names the model
+entries it exercises; the run reports the e2e coverage of the whole model:
 
 ```sh
-devenv shell -- cargo test --test bdd -- --nocapture
+devenv shell -- bdd                 # every scenario, the report and the coverage
+devenv shell -- bdd run --filter stop
+devenv shell -- bdd tree
 ```
 
-The BDD types and runner (`spec/bdd.vlt`) stand in for
-[id_vbdd](https://github.com/Industrial/id_vbdd)'s until its first release.
+New work starts with a change file (`devenv shell -- bdd change new SLUG`,
+`changes/`): its scenarios run expected-fail until it is implemented.
 
 ## License
 

@@ -13,7 +13,7 @@
 --   screen.NAME       src/screen.vlt   data Screen's constructors (snake case)
 --   mesh.NAME         src/mesh.vlt     `Procedure::…("Pilot.NAME")`
 
-import crate::bdd::{Entry, Kind, Model}
+import id_vbdd::model::{Entry, Kind, Model}
 
 -- A source file, by its path in the repository, and its text.
 @derive Debug Clone PartialEq Eq
@@ -198,21 +198,18 @@ test "the lint reads verbs and flags inside parse_args only, and a data's constr
   ids = ((scanned (&probe ())).into_iter ().map (\f -> f.0)).collect () : Vec String
   assert_eq! \-> ids \-> (["cli.ls", "cli.send", "cli.keys", "cli.flag.socket", "cli.flag.rest", "screen.trust", "screen.mcp_cleared"].map (\s -> s.to_string ())).to_vec ()
 
+@cfg test
+import id_vbdd::model::{cli, in_states, model_of}
+
 test "a missing entry, a stale one, a bad source and an unknown state are each said"
-  m = Model {
-    app = "probe".to_string (),
-    entries = [crate::bdd::entry Kind::Cli "cli.ls" "src/cli.vlt:parse_args" (&[]), crate::bdd::entry Kind::Cli "cli.gone" "src/cli.vlt:parse_args" (&[]), crate::bdd::entry Kind::Cli "cli.send" "src/cli.vlt:nowhere" (&["idle", "dancing"])].to_vec (),
-  }
+  m = model_of $ [cli "cli.ls" "src/cli.vlt:parse_args", cli "cli.gone" "src/cli.vlt:parse_args", in_states (cli "cli.send" "src/cli.vlt:nowhere") (&["idle", "dancing"])].to_vec ()
   got = problems (&m) (&probe ())
   assert! \-> got.contains (&"cli.gone: stale, the sources no longer have it".to_string ())
   assert! \-> got.contains (&"cli.send: its source src/cli.vlt:nowhere is not there".to_string ())
   assert! \-> got.iter ().any (\p -> p.starts_with "cli.send: no state dancing")
   assert! \-> got.iter ().any (\p -> p.starts_with "cli.keys: missing from spec/model.vlt")
   assert! \-> !got.iter ().any (\p -> p.starts_with "cli.ls")
-  twice = Model {
-    app = "probe".to_string (),
-    entries = [crate::bdd::entry Kind::Cli "cli.ls" "src/cli.vlt:parse_args" (&[]), crate::bdd::entry Kind::Cli "cli.ls" "src/cli.vlt:parse_args" (&[])].to_vec (),
-  }
+  twice = model_of $ [cli "cli.ls" "src/cli.vlt:parse_args", cli "cli.ls" "src/cli.vlt:parse_args"].to_vec ()
   assert! \-> (problems (&twice) (&probe ())).contains (&"cli.ls: named twice".to_string ())
 
 test "the model has every way into vpilot, and nothing else"

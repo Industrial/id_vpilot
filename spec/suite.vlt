@@ -1,0 +1,118 @@
+-- vpilot's BDD suite on id_vbdd: the interaction model (spec/model.vlt), the
+-- scenario tree (one file per area, spec/features/AREA.vlt, each one line
+-- below), the change files (changes/NNNN-slug.vlt, every one, by build.rs),
+-- and the Driver factory (spec/driver.vlt) on the `vpilot` cargo built.
+--
+-- tests/vbdd.rs is its runner:
+--
+--   cargo test --test vbdd                 the whole tree; the report and the
+--                                          coverage; fails on a problem in the
+--                                          suite, a failure or an unexpected
+--                                          pass, not (yet) on coverage
+--   cargo test --test vbdd -- vbdd ARGS    id_vbdd's `vbdd ARGS`: run
+--                                          [--filter ID], coverage, tree,
+--                                          change new SLUG, change status
+
+import std::process::ExitCode
+
+import id_vbdd::change::Change
+import id_vbdd::cli::{Run, defaults, run_on}
+import id_vbdd::coverage::{coverage, coverage_report}
+import id_vbdd::driver::Drivers
+import id_vbdd::report::{gaps, junit, run_report}
+import id_vbdd::suite::{Suite, suite}
+import id_vbdd::tree::Feature
+
+import crate::model::model
+
+-- The tree: one line per area.
+pub features : Vec Feature
+features = [
+    crate::features::lifecycle::area (),
+    crate::features::permissions::area (),
+    crate::features::stop::area (),
+    crate::features::turns::area (),
+    crate::features::branch::area (),
+    crate::features::dialogs::area (),
+    crate::features::facts::area (),
+    crate::features::vm::area (),
+    crate::features::remote::area (),
+    crate::features::cli::area (),
+  ].to_vec ()
+
+pub changes : Vec Change
+changes = crate::changes::all ()
+
+pub vpilot : Suite
+vpilot = suite (model ()) (features ()) (changes ())
+
+-- Drivers for the `vpilot` binary cargo built for these tests.
+pub drivers : Drivers
+drivers = rust
+  crate::driver::pilots(env!("CARGO_BIN_EXE_vpilot").to_string())
+
+-- Where the whole run's JUnit file goes.
+pub const JUNIT : &str = "target/vbdd/junit.xml"
+
+-- The whole tree's run, judged as Phase B wants it: the report, the JUnit
+-- XML, and whether it is fine (no problem, failure or unexpected pass).
+-- Coverage is reported, and not gated until Phase C.
+pub judged : &Suite -> &Run -> (String, String, bool)
+judged s r =
+  cov = coverage (&s.model) (&r.results)
+  bad = gaps (&r.problems) (&r.results) (&cov) false
+  probs = (r.problems.iter ().map (\p -> "problem: {p}\n")).collect () : String
+  listed = (bad.iter ().map (\g -> "  {g}\n")).collect () : String
+  verdict =
+    | bad.is_empty () = "ok (coverage is not gated until Phase C)\n".to_string ()
+    | _               = "gaps: {bad.len ()}\n{listed}"
+  ("{probs}{run_report (&r.results)}{coverage_report (&cov)}{verdict}", junit (&r.problems) (&r.results) (&cov) true, bad.is_empty ())
+
+-- The whole tree, run.
+pub whole : Suite -> Drivers -> Run
+whole s d = rust
+  let rt = id_effect::Runtime::new().expect("a runtime");
+  match rt.block_on(run_on(d, s, defaults())) {
+      id_effect::Exit::Success(run) => run,
+      id_effect::Exit::Failure(cause) => panic!("the runner failed: {cause:?}"),
+  }
+
+-- tests/vbdd.rs's main: `vbdd ARGS` after a `vbdd` argument, else the whole tree judged.
+pub main_code : ExitCode
+main_code = rust
+  let args: Vec<String> = std::env::args().skip(1).collect();
+  if let Some(at) = args.iter().position(|a| a == "vbdd") {
+      return id_vbdd::live::main_args(vpilot(), drivers(), args[at + 1..].to_vec());
+  }
+  let s = vpilot();
+  let run = whole(s.clone(), drivers());
+  let (report, xml, fine) = judged(&s, &run);
+  print!("{report}");
+  if let Err(e) = id_vbdd::live::write_all(&[(JUNIT.to_string(), xml)]) {
+      eprintln!("{e}");
+  }
+  if fine { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+
+test "the suite as written has no problems"
+  got = id_vbdd::suite::problems (&vpilot ())
+  assert! \-> got.is_empty () \-> "{got.join "\n"}"
+
+test "a failure fails the judgement; a gap in coverage does not"
+  s = vpilot ()
+  ok = Run {
+    problems = Vec::new (),
+    results = Vec::new (),
+    whole = true,
+  }
+  (report, xml, fine) = judged (&s) (&ok)
+  assert! \-> fine
+  assert! \-> report.contains "not covered: cli cli.version"
+  assert! \-> report.contains "ok (coverage is not gated"
+  assert! \-> xml.contains "<testsuites"
+  bad = Run {
+    problems = ["a problem".to_string ()].to_vec (),
+    ...ok
+  }
+  (said, _, fine2) = judged (&s) (&bad)
+  assert! \-> !fine2
+  assert! \-> said.contains "problem: a problem"

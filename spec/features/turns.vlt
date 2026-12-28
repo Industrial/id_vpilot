@@ -1,0 +1,8 @@
+-- Area: turns. A turn's prompts and keys: send while running, keys, input, watch, interrupt, turns.
+-- No scenarios yet: the Phase B session for this area writes them (the
+-- uncovered pairs listed under "turns" in the B0 report are its work list).
+
+import id_vbdd::tree::{Feature, feature}
+
+pub area : Feature
+area = feature "turns" "A turn's prompts and keys" (Vec::new ())

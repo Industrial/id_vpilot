@@ -1,12 +1,13 @@
-//! The BDD tree: the interaction model (spec/model.vlt), its lint against the
-//! sources, the vpilot Driver and the scenarios, run against the `vpilot`
-//! binary with stand-in `claude` and `vagent`. The source is Voltaic
-//! (`spec/*.vlt`), compiled by build.rs; these `include!`s are the only Rust.
-//! The graph and the mesh are feature `graph`: without it (the crates.io
-//! build) there is nothing here to run.
+//! The BDD tree's own tests: the interaction model (spec/model.vlt) and its
+//! lint against the sources, the vpilot Driver, the step helpers and the
+//! suite as written. The scenarios themselves run in tests/vbdd.rs. The
+//! source is Voltaic (`spec/`, `changes/`), compiled by build.rs; these
+//! `include!`s are the only Rust. The graph and the mesh are feature `graph`:
+//! without it (the crates.io build) there is nothing here to run.
 #![cfg(feature = "graph")]
 // Lints on the shape of Voltaic's emitted Rust (as in src/lib.rs).
 #![allow(
+    dead_code,
     clippy::match_like_matches_macro,
     clippy::assign_op_pattern,
     clippy::no_effect,
@@ -23,16 +24,4 @@
     clippy::type_complexity
 )]
 
-macro_rules! spec {
-    ($name:ident) => {
-        pub mod $name {
-            include!(concat!(env!("OUT_DIR"), "/spec/", stringify!($name), ".rs"));
-        }
-    };
-}
-
-spec!(bdd);
-spec!(model);
-spec!(lint);
-spec!(driver);
-spec!(scenarios);
+include!("common/spec.rs");

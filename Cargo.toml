@@ -15,6 +15,7 @@ categories = ["command-line-utilities", "development-tools"]
 include = [
   "src/**",
   "spec/**",
+  "changes/**",
   "tests/**",
   "build.rs",
   "Cargo.toml",
@@ -71,6 +72,20 @@ graph = ["dep:id_effect_graph", "dep:id_effect_rpc", "dep:id_effect_authz", "dep
 [patch.crates-io]
 id_effect = { git = "https://github.com/Industrial/id_effect", rev = "69ed6993aac902f680fa10801408478bf3c19f82" }
 id_effect_cli = { git = "https://github.com/Industrial/id_effect", rev = "69ed6993aac902f680fa10801408478bf3c19f82" }
+
+# The BDD tree (tests/bdd.rs, tests/vbdd.rs, spec/): id_vbdd's model, tree, Driver capability and
+# runner. Its id_effect is the patched one above. Git-only like the graph, and the tree drives the
+# daemon's graph and mesh, so it is in this block too.
+[dev-dependencies.id_vbdd]
+git = "https://github.com/Industrial/id_vbdd"
+# 0.2.0 (a factory's patience). Its tag v0.2.0 is not pushed yet: the release commit, by rev.
+rev = "6e413dfd4344aee5d46a2ec98779dd347c78e4aa"
+
+# The scenario runner, `cargo test --test vbdd [-- vbdd ARGS]` (spec/suite.vlt): its own main.
+[[test]]
+name = "vbdd"
+path = "tests/vbdd.rs"
+harness = false
 # <<< graph
 
 [dev-dependencies]

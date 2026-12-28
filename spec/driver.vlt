@@ -1,30 +1,37 @@
--- The vpilot Driver (DESIGN §2, §4): the `vpilot` binary run against a
--- throwaway daemon of its own (its own sockets, graph port and directories
--- under one scratch root), with stand-in `claude` and `vagent` binaries
--- (spec/standin/) that play a script (spec/play/NAME.play). Nothing here
--- starts claude or calls a model.
+-- The vpilot Driver (DESIGN §2, §4), an implementation of id_vbdd's Driver
+-- capability: the `vpilot` binary run against a throwaway daemon of its own
+-- (its own sockets, graph port and directories under one scratch root), with
+-- stand-in `claude` and `vagent` binaries (spec/standin/) that play a script
+-- (spec/play/NAME.play). Nothing here starts claude or calls a model.
 --
 --   start NAME[+mesh]   the daemon, its claude playing spec/play/NAME.play;
 --                       with +mesh, also serving its API over a loopback mesh
---   act (Cli ARGS)      `vpilot --socket … ARGS`: its stdout, or the failure
---                       with its stderr. `start` binds $S (and $S1, $S2, …)
---                       to the new session's id. In ARGS, $S…, $WORK (a
---                       directory for sessions), $ROOT and $MESH (the mesh's
---                       address) are replaced.
---   query Output ARGS   the same, as a read
---   query Facts WHAT    `vpilot graph WHAT`
---   query Dump          what the stand-ins were typed and did, and the
+--   act (Cli ARGS)      `vpilot --socket … ARGS`; it fails when vpilot does.
+--                       `start` binds $S (and $S1, $S2, …) to the new
+--                       session's id. In ARGS, $S…, $WORK (a directory for
+--                       sessions), $ROOT and $MESH (the mesh's address) are
+--                       replaced. ARGS starting with "!" is a refusal: the act
+--                       fails unless vpilot does (its output is then stderr).
+--   query Output        the last act's output, and its exit code
+--   query (Run ARGS)    `vpilot ARGS` run now: stdout (and stderr when it
+--                       fails), and its exit code
+--   query (Graph WHAT)  `vpilot graph WHAT`
+--   query Dump          what the stand-ins were typed and did, the facts
+--                       the daemon wrote (state/facts.jsonl), and the
 --                       daemon's log
 --   stop                the daemon interrupted (it stops its sessions), the
 --                       scratch root removed (kept with VPILOT_BDD_KEEP set)
+--
+-- The daemon answers a little after the act that caused it, so the factory's
+-- patience (PATIENCE_MS) has the runner ask a failing `then` again.
 
 import std::collections::BTreeMap
 import std::sync::{Arc, Mutex}
 import std::time::Duration
 
-import id_effect::{Effect, HNil, Never, Schedule, fail, succeed, suspend}
-
-import crate::bdd::{Action, BddError, Driver, Query}
+import id_effect::{Effect, Schedule, fail, succeed, suspend}
+import id_vbdd::driver::{Answer, Drive, Driver, DriverError, DriverFactory, Drivers, Fixture, driver_error}
+import id_vbdd::tree::{Action, Query}
 
 -- The scratch root's state while a fixture runs.
 pub data Lab
@@ -33,6 +40,8 @@ pub data Lab
   pub graph  String
   pub daemon (Option std::process::Child)
   pub vars   (BTreeMap String String)
+  -- The last act's output and exit code (`query Output`).
+  pub last   Answer
 
 -- The Driver: the binary, and the fixture it is running.
 @derive Clone
@@ -49,12 +58,18 @@ pilot exe = Pilot {
     graph = String::new (),
     daemon = None,
     vars = BTreeMap::new (),
+    last = Answer::default (),
   })),
 }
 
 -- How long the daemon gets to come up, and to go once interrupted.
 pub const READY_MS : u64 = 15000
 pub const GONE_MS : u64 = 10000
+
+-- How long a failing `then` is asked again, and how many scenarios (each its
+-- own daemon, ports and directories) run at once.
+pub const PATIENCE_MS : u64 = 15000
+pub const PARALLEL : usize = 4
 
 -- A script, by fixture name (spec/play/NAME.play).
 pub play_of : &str -> Option String
@@ -252,7 +267,7 @@ gone p = rust
   }
 
 -- Whatever is left: the daemon killed and reaped, the root removed.
-cleared : &Pilot -> Effect () Never HNil
+cleared : &Pilot -> Effect () DriverError
 cleared p = rust
   if let Ok(mut lab) = p.lab.lock() {
       if let Some(mut child) = lab.daemon.take() {
@@ -296,85 +311,152 @@ bound p args out = rust
       lab.vars.insert("S".to_string(), id);
   }
 
--- `vpilot ARGS` against the fixture's daemon.
-pub called : &Pilot -> &[String] -> Result String String
-called p args =
-  full = (client_args p args)?
-  out = (ran (&p.exe) (&full))?
-  bound p args (&out)
-  Ok out
+-- `vpilot ARGS`, run to its end, whatever its exit: the output (stdout, and
+-- stderr after it when it failed) and the exit code.
+pub ran_any : &str -> &[String] -> Result Answer String
+ran_any exe args = rust
+  let out = std::process::Command::new(exe)
+      .args(args)
+      .stdin(std::process::Stdio::null())
+      .output()
+      .map_err(|e| format!("running {exe}: {e}"))?;
+  let mut text = String::from_utf8_lossy(&out.stdout).to_string();
+  if !out.status.success() {
+      text.push_str(&String::from_utf8_lossy(&out.stderr));
+  }
+  Ok(Answer { text, nodes: Vec::new(), exit: Some(out.status.code().unwrap_or(-1)) })
 
--- What the stand-ins were typed and did, and the daemon's log.
-dump : &Pilot -> Result String String
+-- `vpilot ARGS` against the fixture's daemon, as an answer.
+pub asked : &Pilot -> &[String] -> Result Answer String
+asked p args =
+  full = (client_args p args)?
+  ran_any (&p.exe) (&full)
+
+-- An act: `vpilot ARGS`, which must succeed (or, after "!", must fail). Its
+-- answer is kept for `query Output`.
+pub acted : &Pilot -> &[String] -> Result () String
+acted p args = rust
+  let (refusal, args) = match args.split_first() {
+      Some((bang, rest)) if bang == "!" => (true, rest),
+      _ => (false, args),
+  };
+  let answer = asked(p, args)?;
+  let ok = answer.exit == Some(0);
+  if ok {
+      bound(p, args, &answer.text);
+  }
+  let said = format!("vpilot {}: exit {:?}: {}", args.join(" "), answer.exit, answer.text.trim());
+  if let Ok(mut lab) = p.lab.lock() {
+      lab.last = answer;
+  }
+  match (refusal, ok) {
+      (false, false) => Err(said),
+      (true, true) => Err(format!("expected a refusal, but it succeeded: {said}")),
+      _ => Ok(()),
+  }
+
+-- The last act's answer.
+last : &Pilot -> Result Answer String
+last p = rust
+  p.lab.lock().map(|lab| lab.last.clone()).map_err(|_| "the lab's lock".to_string())
+
+-- What the stand-ins were typed and did, the facts the daemon wrote (its
+-- --facts JSONL: every fact, also those `vpilot graph` does not show), and its log.
+dump : &Pilot -> Result Answer String
 dump p = rust
   let lab = p.lab.lock().map_err(|_| "the lab's lock".to_string())?;
   let read = |rel: &str| std::fs::read_to_string(format!("{}{rel}", lab.root)).unwrap_or_default();
-  Ok(format!("--- play\n{}--- daemon\n{}", read("play/log"), read("daemon.log")))
+  Ok(Answer { text: format!("--- play\n{}--- facts\n{}--- daemon\n{}", read("play/log"), read("state/facts.jsonl"), read("daemon.log")), nodes: Vec::new(), exit: None })
 
-done : given <A: Send + 'static> Result A String -> Effect A BddError HNil
+done : given <A: Send + 'static> Result A String -> Effect A DriverError
 done r =
   | r is Ok a  = succeed a
-  | r is Err e = fail $ BddError::Failed e
-
+  | r is Err e = fail $ driver_error (&e)
 
 -- The daemon up, polled.
-up : Pilot -> Effect () BddError HNil
+up : Pilot -> Effect () DriverError
 up p = Effect::retry (move \-> ready_now (p.clone ())) ((Schedule::spaced (Duration::from_millis 100)).intersect (Schedule::recurs (READY_MS / 100)))
 
-ready_now : Pilot -> Effect () BddError HNil
+ready_now : Pilot -> Effect () DriverError
 ready_now p = suspend $ move \-> done (ready (&p))
 
 -- The daemon gone, polled.
-down : Pilot -> Effect () BddError HNil
+down : Pilot -> Effect () DriverError
 down p = Effect::retry (move \-> gone_now (p.clone ())) ((Schedule::spaced (Duration::from_millis 100)).intersect (Schedule::recurs (GONE_MS / 100)))
 
-gone_now : Pilot -> Effect () BddError HNil
+gone_now : Pilot -> Effect () DriverError
 gone_now p = suspend $ move \-> done (gone (&p))
 
-pilot_start : Pilot -> String -> Effect () BddError HNil
+pilot_start : Pilot -> String -> Effect () DriverError
 pilot_start p fixture =
   p2 = p.clone ()
   (suspend $ move \-> done (started (&p) (&fixture))).flat_map (move \_ -> up (p2.clone ()))
 
-pilot_stop : Pilot -> Effect () Never HNil
+-- Interrupted and waited for; whatever is left is cleared either way.
+pilot_stop : Pilot -> Effect () DriverError
 pilot_stop p =
   p2 = p.clone ()
   p3 = p.clone ()
   waited = (suspend $ move \-> done (interrupted (&p))).flat_map (move \_ -> down (p2.clone ()))
   (waited.catch (\_ -> succeed (()))).flat_map (move \_ -> suspend (move \-> cleared (&p3)))
 
-pilot_act : Pilot -> Action -> Effect String BddError HNil
+pilot_act : Pilot -> Action -> Effect () DriverError
 pilot_act p a = suspend $ move \->
-  | a is Action::Cli args = done (called (&p) (&args))
-  | _                     = fail $ BddError::Unsupported "{a | ?}: vpilot is driven by its command line"
+  | a is Action::Cli args = done (acted (&p) (&args))
+  | _                     = fail $ driver_error (&"{a | ?}: vpilot is driven by its command line")
 
-pilot_query : Pilot -> Query -> Effect String BddError HNil
+pilot_query : Pilot -> Query -> Effect Answer DriverError
 pilot_query p q = suspend $ move \->
-  | q is Query::Output args = done (called (&p) (&args))
-  | q is Query::Facts what  =
+  | q is Query::Output     = done (last (&p))
+  | q is Query::Run args   = done (asked (&p) (&args))
+  | q is Query::Graph what =
     mut args = ["graph".to_string ()].to_vec ()
     args.extend (what.iter ().cloned ())
-    done (called (&p) (&args))
-  | q is Query::Dump        = done (dump (&p))
+    done (asked (&p) (&args))
+  | q is Query::Dump       = done (dump (&p))
 
 instance Driver Pilot
-  start : &Self -> String -> Effect () BddError HNil
-  start it fixture = pilot_start (it.clone ()) fixture
+  start : &Self -> Fixture -> Effect () DriverError
+  start it fixture = pilot_start (it.clone ()) fixture.name
 
-  stop : &Self -> Effect () Never HNil
+  stop : &Self -> Effect () DriverError
   stop it = pilot_stop (it.clone ())
 
-  act : &Self -> Action -> Effect String BddError HNil
+  act : &Self -> Action -> Effect () DriverError
   act it a = pilot_act (it.clone ()) a
 
-  query : &Self -> Query -> Effect String BddError HNil
+  query : &Self -> Query -> Effect Answer DriverError
   query it q = pilot_query (it.clone ()) q
 
-  advance : &Self -> u64 -> Effect () BddError HNil
-  advance _it _ms = fail (BddError::Unsupported ("advance: vpilot runs on real time".to_string ()))
+  advance : &Self -> u64 -> Effect () DriverError
+  advance _it _ms = fail (driver_error "advance: vpilot runs on real time")
 
-  snapshot : &Self -> String -> Effect () BddError HNil
-  snapshot _it _path = fail (BddError::Unsupported ("snapshot: vpilot has no pixels; query its screen".to_string ()))
+  snapshot : &Self -> String -> Effect () DriverError
+  snapshot _it _path = fail (driver_error "snapshot: vpilot has no pixels; query its screen")
+
+-- Where the runner gets a fresh Pilot for each scenario.
+pub data Pilots
+  pub exe String
+
+instance DriverFactory Pilots
+  open : &Self -> Effect Drive DriverError
+  open it = succeed (Drive {
+    inner = Arc::new (pilot (it.exe.clone ())),
+  })
+
+  parallel : &Self -> usize
+  parallel _it = PARALLEL
+
+  patience : &Self -> u64
+  patience _it = PATIENCE_MS
+
+-- The Driver factory for the `vpilot` at `exe`.
+pub pilots : String -> Drivers
+pilots exe = Drivers {
+  inner = Arc::new (Pilots {
+    exe,
+  }),
+}
 
 test "variables: the longest name first, every occurrence"
   mut vars = BTreeMap::new ()
@@ -392,3 +474,13 @@ test "a stand-in's first line is the shell given"
 test "every fixture has its script, and no other name does"
   assert! \-> ["idle", "permission", "pending"].iter ().all (\n -> (play_of n).is_some ())
   assert! \-> (play_of "nope").is_none ()
+
+test "the factory hands out fresh pilots, four at a time, patient"
+  f = pilots ("/x/vpilot".to_string ())
+  assert! \-> f.inner.parallel () == 4
+  assert! \-> f.inner.patience () == PATIENCE_MS
+
+test "with no fixture running, acts and queries say so"
+  p = pilot ("/x/vpilot".to_string ())
+  assert! \-> acted (&p) (&["ls".to_string ()]) == Err ("no fixture is running".to_string ())
+  assert! \-> (last (&p)).map (\a -> a.exit) == Ok None
