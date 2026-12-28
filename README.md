@@ -216,7 +216,7 @@ valid interval, so `AsOf::valid_at(t)` answers "what was true at t"):
 | `Slot` | `number` (int), `part_of` → Host |
 | `Repository` | `path` (str: the directory a session was started from, or the guest's clone URL), `part_of` → Host |
 | `Branch` | `name` (str), `part_of` → Repository |
-| `Session` | `id` (str: vpilot's session id, as in `vpilot ls`), `dir`, `backend` (str); from the transcript (0.6): `permission_mode` (`default`, `acceptEdits`, `plan`, `auto`, …), `model`, `effort` (str; one open value each, replaced when it changes); `runs_on` → Host (open while the session lives; property `via`: the backend); `runs_in` → Slot (VM sessions, open while it lives); `on_branch` → Branch; `working_on` → Turn (open while the turn runs); `waits_for` → PermissionRequest (open until answered; property `answered`: bool); `forked_from` → Turn (the last turn it keeps), or → Session (a branch with no turn of it kept, or of a session older than 0.7); `resumed_from` → Session (0.7: see *Branches*); `ended` (str: the reason; `daemon_stopped` for a session a killed daemon left) |
+| `Session` | `id` (str: vpilot's session id), `uid` (str: `HOST/ID`, as in `vpilot ls`, unique across hosts; 0.8), `part_of` → Host (for good; 0.8), `dir`, `backend` (str); from the transcript (0.6): `permission_mode` (`default`, `acceptEdits`, `plan`, `auto`, …), `model`, `effort` (str; one open value each, replaced when it changes); `runs_on` → Host (open while the session lives; property `via`: the backend); `runs_in` → Slot (VM sessions, open while it lives); `on_branch` → Branch; `working_on` → Turn (open while the turn runs); `waits_for` → PermissionRequest (open until answered; property `answered`: bool); `forked_from` → Turn (the last turn it keeps), or → Session (a branch with no turn of it kept, or of a session older than 0.7); `resumed_from` → Session (0.7: see *Branches*); `ended` (str: the reason; `daemon_stopped` for a session a killed daemon left) |
 | `Turn` | `part_of` → Session, `prompt`, `reply` or `error` (str), `outcome` (`ended`, `failed`, `interrupted`); `prompt_uuid` (str: its prompt line's transcript uuid, 0.7); `edits` / `retries` → Turn (a branch's first turn: the turn it redoes, 0.7) |
 | `ToolCall` | `part_of` → Turn (or Session), `tool`, `tool_use_id` (str); from the transcript: `input` or `input_ref` (its JSON), `output` or `output_ref`, `status` (`ok`, `error`, `interrupted`), `exit` (int, Bash); `read` / `edited` → File, `ran` → Command, `fetched` → URL, `spawned` → Subagent |
 | `PermissionRequest` | `session` → Session, `part_of` → Turn (or Session), `tool`, `what` (str), `allowed` (bool), `always` (bool, true: the "always allow" option; 0.6), `reason` (str: what a no with a reason told Claude; 0.6) |
@@ -352,6 +352,55 @@ Query::find([v("id"), v("dir")])
 The graph needs id_effect_graph from git (its remote surface is not on
 crates.io yet): the flake's package has it; the crates.io crate is built
 without it (`bin/crates-io`), and there `--graph` does nothing.
+
+## The mesh (other hosts)
+
+With `--mesh-listen IP:PORT` (off by default), the daemon also serves its API
+and its graph to other hosts, over id_effect's process mesh
+([id_effect_node](https://github.com/Industrial/id_effect/tree/main/crates/id_effect_node)
+and id_effect_rpc's mesh transport). One Atlas, or one `vpilot --remote`, then
+reaches every host's daemon. The address must be loopback or on the tailnet
+(`100.64.0.0/10`, `fd7a:115c:a1e0::/48`); anything else, `0.0.0.0` included,
+fails the start.
+
+Every host names itself: `--host NAME` (default: the kernel's hostname). The
+graph's writer is `vpilot.HOST`, so its ids (`vpilot.HOST@hlc#n`) never clash
+with another host's. Every session is `part_of` its Host and carries a `uid`
+`HOST/ID`. `ls` lists sessions by `HOST/ID`, and every command takes `ID` or
+`HOST/ID` (another host's id is refused). Merging several daemons' graphs
+gives hosts → slots → sessions.
+
+| | |
+|---|---|
+| transport | QUIC with mutual TLS. Each node's self-signed certificate is `MESH_DIR/node.crt` and `node.key` (made on first use, 0600 in a 0700 directory; `MESH_DIR` is `--mesh-dir`, default `STATE_DIR/mesh`). A peer's certificate must be pinned by its SHA-256 in `MESH_DIR/peers` (one fingerprint per line, from `vpilot mesh-id` on that host), in both directions |
+| cookie | then id_effect's cluster handshake with `MESH_DIR/cookie`, the fleet's shared secret (32 bytes or more) |
+| reader | every peer that got in. It lists sessions, reads screens and turns, and queries and watches the graph |
+| operator | a request signed with an SSH key listed in `--operators FILE` (default `MESH_DIR/operators`; authorized_keys lines, e.g. fleet.nix's `operatorKey`) acts: start, send, answer, keys, interrupt, stop, fork, resume, retry, edit. The signature is an SSHSIG in namespace `vpilot` over `vpilot-act/1`, the target host, the time, a nonce and the request. It is taken within 2 minutes of the daemon's clock, and only once per nonce |
+| authorization | id_effect_authz RBAC: `reader` has `sessions.read`, and `operator` inherits it and adds `sessions.act` |
+
+The service is `vpilot.HOST`, served by node `vpilot@HOST`. Every payload is a
+JSON string:
+
+| Procedure | Kind | Takes | Gives |
+|---|---|---|---|
+| `Pilot.hello` | query | `""` | `{"host","node"}` |
+| `Pilot.read` | query | an API request line (list, screen, turns) | its answer; an acting request is refused |
+| `Pilot.act` | mutation | `{"request","host","at_ms","nonce","signature"}` | the request's answer |
+| `Pilot.query` | query | an id_effect_graph `Query` | `Rows` |
+| `Pilot.watch` | subscription | a `Query` | `Change`s, resumable after a cursor |
+
+The client (`ssh-keygen` signs, so the key may be in the agent):
+
+```sh
+vpilot mesh-id                                   # this node's fingerprint, for the others' peers
+vpilot --remote muninn ls                        # muninn:7818
+vpilot --remote muninn start ~/code/x -- --model haiku
+vpilot --remote muninn send muninn/v1 hello      # signed with --key (~/.ssh/id_ed25519)
+vpilot --remote muninn answer muninn/v1 allow
+vpilot --remote muninn stop muninn/v1
+```
+
+`watch` is not served over the mesh. Watch the graph instead (`Pilot.watch`).
 
 ## NixOS
 

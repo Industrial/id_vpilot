@@ -37,3 +37,20 @@ pub lifted : given <A: Send + 'static> Result A VpilotError -> Effect A VpilotEr
 lifted r =
   | r is Ok a  = succeed a
   | r is Err e = fail e
+
+-- This host's name, kept to the graph's name alphabet (letters, digits, `-`
+-- and `.`): the graph's Host, its writer `vpilot.HOST`, and the mesh node
+-- `vpilot@HOST`.
+pub host_name : String
+host_name = kept_name $ ((std::fs::read_to_string "/proc/sys/kernel/hostname").ok ()).unwrap_or ("localhost".to_string ())
+
+-- A name kept to that alphabet ("localhost" when nothing is left).
+pub kept_name : String -> String
+kept_name raw =
+  kept = ((raw.trim ().chars ()).filter (\c -> c.is_ascii_alphanumeric () || *c == '-' || *c == '.')).collect () : String
+  | kept.is_empty () = "localhost".to_string ()
+  | _                = kept
+
+test "a host name keeps letters, digits, - and ."
+  assert_eq! \-> kept_name ("drak_kar 1\n".to_string ()) \-> "drakkar1"
+  assert_eq! \-> kept_name ("  ".to_string ()) \-> "localhost"

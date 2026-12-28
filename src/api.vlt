@@ -161,6 +161,44 @@ request_json r =
   | r is Request::Branched b    = branch_json b
   | r is Request::Turns id      = json!({"op": "turns", "id": id})
 
+-- A session's id as this daemon knows it: `ID`, or `HOST/ID` with this host's
+-- name (the id the graph and a remote `ls` give: unique across hosts).
+pub local_id : &str -> &str -> Result String String
+local_id host id =
+  | id.split_once '/' is Some (h, rest) =
+    | h == host = Ok $ rest.to_string ()
+    | _         = Err "session {id} is on {h}, not on {host}"
+  | _ = Ok $ id.to_string ()
+
+-- The request with every session id it names made local.
+pub localized : &str -> Request -> Result Request String
+localized host r =
+  | r is Request::Send id t       = Ok $ Request::Send ((local_id host (&id))?) t
+  | r is Request::Answer id c     = Ok $ Request::Answer ((local_id host (&id))?) c
+  | r is Request::Keys id k       = Ok $ Request::Keys ((local_id host (&id))?) k
+  | r is Request::Show id         = Ok $ Request::Show ((local_id host (&id))?)
+  | r is Request::Watch id w      = Ok $ Request::Watch ((local_id host (&id))?) w
+  | r is Request::Stop id         = Ok $ Request::Stop ((local_id host (&id))?)
+  | r is Request::Interrupt id    = Ok $ Request::Interrupt ((local_id host (&id))?)
+  | r is Request::Input id t a    = Ok $ Request::Input ((local_id host (&id))?) t a
+  | r is Request::Turns id        = Ok $ Request::Turns ((local_id host (&id))?)
+  | r is Request::Branched b      = Ok $ Request::Branched Branch {
+    from = (local_id host (&b.from))?,
+    ...b
+  }
+  | _                             = Ok r
+
+-- A request line, its session ids made local to `host`.
+pub request_in : &str -> &str -> Result Request String
+request_in host line =
+  r = (parse_request line)?
+  localized host r
+
+-- Whether a request only reads (what a reader may ask): the list, a screen,
+-- a session's turns, its events. Everything else acts.
+pub reads : &Request -> bool
+reads r = matches!(r, Request::List | Request::Show(_) | Request::Turns(_) | Request::Watch(_, _))
+
 pub ok_with : Value -> Value
 ok_with fields =
   mut v = json!({"ok": true})
@@ -357,3 +395,28 @@ test "branch requests: fork, resume, retry and edit, both ways"
   assert! \-> (parse_request (&((json!({"op": "retry", "id": "v1"})).to_string ()))).is_err ()
   assert! \-> (parse_request (&((json!({"op": "edit", "id": "v1", "turn": "u1"})).to_string ()))).is_err ()
   assert! \-> (parse_request (&((json!({"op": "resume", "id": "v1", "turn": "u1"})).to_string ()))).is_err ()
+
+test "a host-qualified id is local on its own host and refused on another"
+  assert_eq! \-> local_id "drakkar" "drakkar/v1-2" \-> Ok ("v1-2".to_string ())
+  assert_eq! \-> local_id "drakkar" "v1-2" \-> Ok ("v1-2".to_string ())
+  assert! \-> (local_id "drakkar" "muninn/v1-2").is_err ()
+  assert_eq! \-> localized "drakkar" (Request::Send ("drakkar/v1".to_string ()) ("hi".to_string ())) \-> Ok (Request::Send ("v1".to_string ()) ("hi".to_string ()))
+  b = Branch {
+    from = "drakkar/v1".to_string (),
+    how = "fork".to_string (),
+    turn = String::new (),
+    text = String::new (),
+    slot = 0,
+    branch = String::new (),
+  }
+  | localized "drakkar" (Request::Branched b) is Ok (Request::Branched got) = assert_eq! \-> got.from \-> "v1"
+  | _ = panic! \-> "branched"
+  assert! \-> (localized "drakkar" (Request::Stop ("muninn/v1".to_string ()))).is_err ()
+
+test "reading requests and acting ones"
+  assert! \-> reads (&Request::List)
+  assert! \-> reads (&Request::Turns ("v1".to_string ()))
+  assert! \-> reads (&Request::Show ("v1".to_string ()))
+  assert! \-> !reads (&Request::Send ("v1".to_string ()) ("x".to_string ()))
+  assert! \-> !reads (&Request::Stop ("v1".to_string ()))
+  assert! \-> !reads (&Request::Keys ("v1".to_string ()) ("x".to_string ()))

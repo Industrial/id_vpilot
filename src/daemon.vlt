@@ -129,6 +129,8 @@ pub data Config
   -- ("" keeps none).
   pub state_dir   String
   pub policy      Policy
+  -- This host's name: `ls` gives each session as HOST/ID too.
+  pub host        String
 
 @derive Clone
 pub data Daemon
@@ -924,8 +926,17 @@ list d = suspend $ move \-> list_now d
 list_now : Daemon -> Effect Value VpilotError HNil
 list_now d =
   cells = ((d.sessions.lock ().ok ()).map (\m -> m.values ().cloned ().collect ())).unwrap_or_default () : Vec Cell
-  rows = (cells.iter ().map (\c -> summary_of c)).collect () : Vec Value
-  succeed $ ok_with $ json!({"sessions": rows})
+  host = d.config.host.clone ()
+  rows = (cells.iter ().map (\c -> qualified (&host) (summary_of c))).collect () : Vec Value
+  succeed $ ok_with $ json!({"host": host, "sessions": rows})
+
+-- A summary with its id qualified by the host (`uid`: HOST/ID).
+qualified : &str -> Value -> Value
+qualified host row = rust
+  let mut v = row;
+  let uid = format!("{host}/{}", v["id"].as_str().unwrap_or(""));
+  v["uid"] = Value::String(uid);
+  v
 
 -- screen: the terminal's text now.
 -- Lazy: nothing happens until the effect runs.
@@ -1464,6 +1475,7 @@ world sc rec =
     runtime_dir = "/run/v".to_string (),
     state_dir = String::new (),
     policy = default_policy (),
+    host = "drakkar".to_string (),
   }
   daemon_of config ([BackendTool (Arc::new sc)].to_vec ()) (Facts (Arc::new rec)) (ClockTool (Arc::new (FixedClock {
     at = 5,
