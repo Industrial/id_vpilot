@@ -23,6 +23,7 @@
 --   PermissionRequest  part_of Turn (or Session), session Session, tool, what, allowed,
 --                      always (the always-allow option), reason (a no's reason),
 --                      always_rule (the rule that option offers, as drawn: `cargo test *`)
+--                      status (abandoned: given up unanswered, the turn or session over)
 --
 -- From the transcript (`src/transcript.vlt`):
 --
@@ -39,7 +40,7 @@
 --   URL                url
 --   Commit             sha, subject;  Session committed / pushed Commit
 --   PullRequest        url, number;   Session opened PullRequest
---   Pending            part_of Session, text | text_ref, status (sent);
+--   Pending            part_of Session, text | text_ref, status (sent, unsent: the session ended first);
 --                      Session queued Pending (open until it is sent)
 --
 -- `at` is milliseconds since the epoch. Text over INLINE bytes is kept beside
@@ -212,9 +213,38 @@ text : &str -> Obj
 text t = Obj::Text (t.to_string ())
 
 -- What `s` says, given the keys already known. A fact about a session the
--- graph has not seen (it started before this daemon) says nothing.
+-- graph has not seen (it started before this daemon) says nothing. The plan
+-- is settled: it never ends a statement twice, or one that is not open.
 pub plan_of : &BTreeSet String -> &str -> &Stamped -> Vec Op
-plan_of known host s =
+plan_of known host s = settled known (unsettled known host s)
+
+-- A plan without its Ends that would retract nothing open: of a key not
+-- known at that step, or of a statement the plan already ended (#45: the
+-- graph refuses a whole transaction over one such retraction). A statement
+-- said again under the key can be ended again.
+pub settled : &BTreeSet String -> Vec Op -> Vec Op
+settled known ops =
+  mut keys = known.clone ()
+  mut gone : BTreeSet String = BTreeSet::new ()
+  mut out = Vec::new ()
+  mut it = ops.iter ()
+  loop
+    Some op = it.next () else break
+    | op is Op::End k && (!keys.contains (k) || gone.contains (k)) = ()
+    | _ =
+      | op is Op::End k =
+        gone.insert (k.clone ())
+        ()
+      | op is Op::Say st _ _ _ && !st.is_empty () =
+        gone.remove (st)
+        ()
+      | _ = ()
+      stepped (&mut keys) op
+      out.push (op.clone ())
+  out
+
+unsettled : &BTreeSet String -> &str -> &Stamped -> Vec Op
+unsettled known host s =
   me = "s:{s.session}"
   ak = "{me}/agent:{s.agent}"
   | s.agent.is_empty () || !known.contains (&ak) = plan_in known host s
@@ -410,7 +440,7 @@ interrupted known me =
   | known.contains (&turn) =
     ops.push (say (&turn) "outcome" (text "interrupted"))
     ops.extend (closed known (&"{me}/working_on"))
-    ops.extend (closed known (&"{me}/waits_for"))
+    ops.extend (abandoned known me)
     ops.push (Op::Forget turn)
   | _ = ()
   ops
@@ -432,7 +462,7 @@ asked : &BTreeSet String -> &str -> &str -> &str -> Vec Op
 asked known me tool what =
   up = owner known me
   key = "{up}/perm"
-  mut ops = closed known (&"{me}/waits_for")
+  mut ops = abandoned known me
   ops.push (Op::Forget (key.clone ()))
   ops.push (make (&key) "PermissionRequest")
   ops.push (say (&key) "part_of" (to (&up)))
@@ -482,15 +512,42 @@ turn_over known me outcome pred said =
   | known.contains (&turn) =
     mut ops = [say (&turn) "outcome" (text outcome), say (&turn) pred (text said)].to_vec ()
     ops.extend (closed known (&"{me}/working_on"))
-    ops.extend (closed known (&"{me}/waits_for"))
+    ops.extend (abandoned known me)
     ops.push (Op::Forget turn)
     ops
   | _ = Vec::new ()
 
+-- The request the session waits for, given up unanswered (its turn
+-- interrupted or over, a new request, the session ended): said abandoned,
+-- `waits_for` ended. Nothing pending: an open `waits_for` ended alone.
+abandoned : &BTreeSet String -> &str -> Vec Op
+abandoned known me =
+  waits = "{me}/waits_for"
+  | pending known me is Some key && known.contains (&waits) = [[say (&key) "status" (text "abandoned")].to_vec (), closed known (&waits), [Op::Forget key].to_vec ()].concat ()
+  | _ = closed known (&waits)
+
+-- The prompts a session queued and never sent: unsent, no longer queued.
+unqueued : &BTreeSet String -> &str -> Vec Op
+unqueued known me =
+  prefix = "{me}/queued:"
+  mut ops = Vec::new ()
+  mut it = (known.iter ()).filter (\k -> k.starts_with (&prefix) && !k.ends_with "/edge")
+  loop
+    Some key = it.next () else break
+    ops.push (say key "status" (text "unsent"))
+    ops.extend (closed known (&"{key}/edge"))
+    ops.push (Op::Forget (key.clone ()))
+  ops
+
+-- The session's end closes what is still open of it, each once (#45): its
+-- running turn (interrupted), the request it waits for (abandoned), the
+-- prompts it queued (unsent), where it runs. Each step plans over the keys
+-- the steps before it left.
 ended : &BTreeSet String -> &str -> &str -> Vec Op
 ended known me reason =
   mut ops = interrupted known me
-  ops.extend (closed known (&"{me}/waits_for"))
+  ops.extend (abandoned (&after known (&ops)) me)
+  ops.extend (unqueued (&after known (&ops)) me)
   ops.push (say me "ended" (text reason))
   ops.extend (closed known (&"{me}/runs_on"))
   ops.extend (closed known (&"{me}/runs_in"))
@@ -718,20 +775,25 @@ after known ops =
   mut it = ops.iter ()
   loop
     Some op = it.next () else break
-    | op is Op::Make k _ =
-      keys.insert (k.clone ())
-      ()
-    | op is Op::Say st _ _ _ && !st.is_empty () =
-      keys.insert (st.clone ())
-      ()
-    | op is Op::Alias k old && keys.contains old =
-      keys.insert (k.clone ())
-      ()
-    | op is Op::Forget k =
-      prefix = "{k}/"
-      keys.retain (\x -> x != k && !x.starts_with (&prefix))
-    | _ = ()
+    stepped (&mut keys) op
   keys
+
+-- One step of `after`.
+stepped : &mut BTreeSet String -> &Op -> ()
+stepped keys op =
+  | op is Op::Make k _ =
+    keys.insert (k.clone ())
+    ()
+  | op is Op::Say st _ _ _ && !st.is_empty () =
+    keys.insert (st.clone ())
+    ()
+  | op is Op::Alias k old && keys.contains old =
+    keys.insert (k.clone ())
+    ()
+  | op is Op::Forget k =
+    prefix = "{k}/"
+    keys.retain (\x -> x != k && !x.starts_with (&prefix))
+  | _ = ()
 
 @cfg test
 at : u64 -> Fact -> Stamped
@@ -1040,3 +1102,83 @@ test "a fork hangs off the turn it forked at; an edit's first turn edits the old
     fact = Fact::Forked ("v1".to_string ()) (String::new ()) ("resume".to_string ()) (String::new ()),
   })
   assert_eq! \-> resumed \-> [say "s:v3" "resumed_from" (to "session:v1")].to_vec ()
+
+-- No plan ends a statement twice, or one that is not open (#45: a session
+-- stopped at its permission prompt ended `waits_for` twice, and the graph
+-- refused the whole transaction).
+@cfg test
+ends_once : &BTreeSet String -> &[Op] -> bool
+ends_once known ops =
+  mut keys = known.clone ()
+  mut gone : BTreeSet String = BTreeSet::new ()
+  mut ok = true
+  mut it = ops.iter ()
+  loop
+    Some op = it.next () else break
+    | op is Op::End k =
+      | !keys.contains k || gone.contains k = ok := false
+      | _ = ()
+      gone.insert (k.clone ())
+      ()
+    | _ = ()
+    keys := after (&keys) (std::slice::from_ref op)
+  ok
+
+@cfg test
+open_edges : &BTreeSet String -> Vec String
+open_edges known = ((known.iter ()).filter (\k -> k.ends_with "/waits_for" || k.ends_with "/working_on" || k.ends_with "/runs_on" || k.ends_with "/edge")).cloned ().collect ()
+
+@cfg test
+stamped_all : &[Fact] -> Vec Stamped
+stamped_all facts = ((facts.iter ()).map (\f -> at 1 (f.clone ()))).collect ()
+
+@cfg test
+stop_cases : Vec (&'static str, Vec Fact)
+stop_cases =
+  start = Fact::SessionStarted ("/w".to_string ()) ("host".to_string ()) None None None
+  turn = Fact::TurnStarted ("edit a".to_string ())
+  asked = Fact::PermissionRequested ("Edit".to_string ()) ("a.txt".to_string ())
+  stop = Fact::SessionEnded ("stopped".to_string ())
+  [
+    ("stop with a pending permission", [start.clone (), turn.clone (), Fact::ToolCall ("Edit".to_string ()) ("t1".to_string ()), asked.clone (), Fact::PermissionOffered ("Edit".to_string ()), stop.clone ()].to_vec ()),
+    ("stop with a pending permission outside a turn", [start.clone (), asked.clone (), stop.clone ()].to_vec ()),
+    ("stop during a running turn", [start.clone (), turn.clone (), Fact::Queued 1 ("next".to_string ()), stop.clone ()].to_vec ()),
+    ("stop twice", [start.clone (), turn.clone (), asked.clone (), stop.clone (), stop.clone ()].to_vec ()),
+    ("stop after an answer", [start.clone (), turn.clone (), asked.clone (), Fact::PermissionAnswered true false (String::new ()), stop.clone ()].to_vec ()),
+    ("stop after an interrupt", [start.clone (), turn.clone (), asked.clone (), Fact::TurnInterrupted, stop.clone ()].to_vec ()),
+  ].to_vec ()
+
+test "#45: a stopped session ends each open statement once, and nothing of it stays open"
+  mut it = stop_cases ().into_iter ()
+  loop
+    Some case = it.next () else break
+    (name, facts) = case
+    mut known = BTreeSet::new ()
+    mut seen = Vec::new ()
+    mut f = facts.iter ()
+    loop
+      Some fact = f.next () else break
+      ops = plan_of (&known) "drakkar" (&at 1 (fact.clone ()))
+      assert! \-> (ends_once (&known) (&ops)) \-> "{name}: {ops | ?}"
+      known := after (&known) (&ops)
+      seen.push ops
+    assert_eq! \-> open_edges (&known) \-> (Vec::new () : Vec String) \-> "{name}"
+    assert! \-> !known.contains "s:v1" \-> "{name}"
+    assert! \-> (seen.iter ()).any (\p -> p.contains (&say "s:v1" "ended" (text "stopped"))) \-> "{name}"
+
+test "#45: a pending permission the session's end abandons says so; its turn is interrupted"
+  (plans, _) = replay (stamped_all (&(stop_cases ())[0].1))
+  last = plans.last ().unwrap ()
+  assert! \-> last.contains (&say "s:v1/turn" "outcome" (text "interrupted"))
+  assert! \-> last.contains (&say "s:v1/turn/perm" "status" (text "abandoned"))
+  assert_eq! \-> ((last.iter ()).filter (\o -> **o == Op::End ("s:v1/waits_for".to_string ()))).count () \-> 1
+  -- A queued prompt the end leaves unsent stops being queued.
+  (q, _) = replay (stamped_all (&(stop_cases ())[2].1))
+  assert! \-> q.last ().unwrap ().contains (&Op::End ("s:v1/queued:1/edge".to_string ()))
+test "#45: a plan's End of a statement already ended, or never open, is dropped"
+  known : BTreeSet String = ["s:v1".to_string (), "s:v1/waits_for".to_string ()].into_iter ().collect ()
+  ops = [Op::End ("s:v1/waits_for".to_string ()), Op::End ("s:v1/waits_for".to_string ()), Op::End ("s:v1/nope".to_string ()), Op::Forget ("s:v1/waits_for".to_string ()), Op::End ("s:v1/waits_for".to_string ())].to_vec ()
+  assert_eq! \-> settled (&known) ops \-> [Op::End ("s:v1/waits_for".to_string ()), Op::Forget ("s:v1/waits_for".to_string ())].to_vec ()
+  -- A statement said again under the key can be ended again.
+  again = [Op::End ("s:v1/waits_for".to_string ()), named "s:v1/waits_for" "s:v1" "waits_for" (to "s:v1"), Op::End ("s:v1/waits_for".to_string ())].to_vec ()
+  assert_eq! \-> settled (&known) (again.clone ()) \-> again
