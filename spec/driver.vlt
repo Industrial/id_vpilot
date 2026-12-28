@@ -7,8 +7,8 @@
 --   start NAME[+mesh]   the daemon, its claude playing spec/play/NAME.play;
 --                       with +mesh, also serving its API over a loopback mesh
 --   act (Cli ARGS)      `vpilot --socket … ARGS`; it fails when vpilot does.
---                       `start` binds $S (and $S1, $S2, …) to the new
---                       session's id. In ARGS, $S…, $WORK (a directory for
+--                       `start` (and fork, resume, retry, edit) binds $S (and
+--                       $S1, $S2, …) to the new session's id. In ARGS, $S…, $WORK (a directory for
 --                       sessions), $ROOT and $MESH (the mesh's address) are
 --                       replaced. ARGS starting with "!" is a refusal: the act
 --                       fails unless vpilot does (its output is then stderr).
@@ -83,6 +83,14 @@ play_of name = rust
       "idle" => Some(play!("idle")),
       "permission" => Some(play!("permission")),
       "pending" => Some(play!("pending")),
+      "queue" => Some(play!("queue")),
+      "failure" => Some(play!("failure")),
+      "stream" => Some(play!("stream")),
+      // A branch: the session branched from, and the branch's own section.
+      "fork" => Some(play!("branch") + &play!("fork")),
+      "resume" => Some(play!("branch") + &play!("resume")),
+      "retry" => Some(play!("branch") + &play!("retry")),
+      "edit" => Some(play!("branch") + &play!("edit")),
       _ => None,
   }
 
@@ -298,10 +306,10 @@ client_args p args = rust
   out.extend(substituted(&lab.vars, args));
   Ok(out)
 
--- A started session's id bound: $S, and $S1, $S2, … in order.
+-- A started (or branched) session's id bound: $S, and $S1, $S2, … in order.
 bound : &Pilot -> &[String] -> &str -> ()
 bound p args out = rust
-  if args.first().map(String::as_str) != Some("start") {
+  if !matches!(args.first().map(String::as_str), Some("start" | "fork" | "resume" | "retry" | "edit")) {
       return;
   }
   let id = serde_json::from_str::<serde_json::Value>(out.trim()).ok().and_then(|v| v["id"].as_str().map(str::to_string));
@@ -472,7 +480,8 @@ test "a stand-in's first line is the shell given"
   assert! \-> (standin "vagent" "/bin/sh").contains "exit 255"
 
 test "every fixture has its script, and no other name does"
-  assert! \-> ["idle", "permission", "pending"].iter ().all (\n -> (play_of n).is_some ())
+  assert! \-> ["idle", "permission", "pending", "queue", "failure", "stream", "fork", "resume", "retry", "edit"].iter ().all (\n -> (play_of n).is_some ())
+  assert! \-> ((play_of "retry").unwrap_or_default ()).contains "\n== 2\n"
   assert! \-> (play_of "nope").is_none ()
 
 test "the factory hands out fresh pilots, four at a time, patient"

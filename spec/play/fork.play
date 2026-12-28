@@ -1,0 +1,9 @@
+# A fork of the whole conversation: a new Claude Code session that begins
+# with the origin's transcript; idle until /exit.
+== 2
+args *--resume 00000000-* --fork-session *
+draw  Claude stand-in|────────────────|❯ |────────────────
+hook {"session_id":"@SID@","transcript_path":"@TRANSCRIPT@","cwd":"@CWD@","hook_event_name":"SessionStart","source":"resume","model":"claude-haiku-5-5"}
+expect /exit
+hook {"session_id":"@SID@","transcript_path":"@TRANSCRIPT@","cwd":"@CWD@","hook_event_name":"SessionEnd","reason":"prompt_input_exit"}
+exit 0
