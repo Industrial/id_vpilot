@@ -88,7 +88,9 @@ the session in [vagent](https://github.com/Industrial/id_vagent)'s microVM `N`,
 on a new branch `B` of the guest's clone. `HOST_REPO` goes to vagent as
 `--host-repo`, and without `--repo` the guest clones its `origin` remote (an
 ssh URL in its https form); `--export`: vagent pushes the branch from that host
-repository when the session ends. See *The VM backend*.
+repository when the session ends. A `HOST_REPO` with no origin the guest can
+clone (https, or ssh in its https form) and no `--repo` is refused (0.8.4,
+#52): vagent would otherwise clone its own default repository. See *The VM backend*.
 
 States: `starting` → `dialog:trust` / `dialog:mcp` → `idle` ⇄ `running` →
 `awaiting-permission` → (`running` on allow, `idle` on deny; `idle` on allow too when a background

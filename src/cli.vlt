@@ -437,3 +437,11 @@ test "the graph's defaults follow the state and runtime directories; off is off"
     assert_eq! \-> graph_dir (&d) \-> None
     assert_eq! \-> graph_listen_of (&d) \-> None
   | off is other = panic! \-> "graph off: {other | ?}"
+
+test "#52: start HOST_REPO --slot N --repo URL passes the URL through to the guest"
+  got = parse_args (&strs (&["start", "/w", "--slot", "1", "--branch", "b", "--repo", "https://github.com/o/r", "--export"])) (opts ())
+  | got is Ok (Command::Client _ (Request::Begin s)) =
+    assert_eq! \-> s.dir \-> "/w"
+    g = (s.vm.clone ()).expect "guest"
+    assert_eq! \-> (g.slot, g.repo.clone (), g.export) \-> (1, Some ("https://github.com/o/r".to_string ()), true)
+  | got is other = panic! \-> "start --repo: {other | ?}"

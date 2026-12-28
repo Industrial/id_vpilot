@@ -218,7 +218,10 @@ prepared_vm l =
         repo = Some r,
         export = g.export,
       }
-    | _ = ()
+    -- No remote to clone: refused, never vagent's default repository (#52).
+    -- --export does not help: the guest still clones from a remote.
+    | _ =
+      return Err "a VM session needs a repo the guest can clone: {l.dir} has no remote (an https or ssh origin); pass --repo URL"
   | _ = ()
   out.hook_command := relay_command (&l.id)
   (written_settings $ &out)?
@@ -603,4 +606,48 @@ test "a session id the relay cannot name a file by is refused"
   mut l = sample $ (d.join "s").to_string_lossy ().to_string ()
   l.id := "../v1".to_string ()
   assert! \-> (prepared_vm l).is_err ()
+  (fs::remove_dir_all $ &d).ok ()
+
+test "#52: a HOST_REPO with no remote the guest can clone is refused, never cloned as vagent's default"
+  d = scratch "no-remote"
+  (fs::create_dir_all (d.join ".git")).expect "git dir"
+  (fs::write (d.join ".git/config") "[core]\n\tbare = false\n").expect "config"
+  mut l = sample $ (d.join "s").to_string_lossy ().to_string ()
+  l.dir := d.to_string_lossy ().to_string ()
+  l.vm := Some $ Guest {
+    slot = 1,
+    base = None,
+    repo = None,
+    export = true,
+  }
+  e = (prepared_vm (l.clone ())).expect_err "a repository with no remote"
+  assert! \-> e.starts_with "a VM session needs a repo the guest can clone: " && e.contains "has no remote" && e.contains "pass --repo URL"
+  (fs::write (d.join ".git/config") "[remote \"origin\"]\n\turl = /srv/git/r\n").expect "config"
+  assert! \-> (prepared_vm (l.clone ())).is_err ()
+  l.vm := Some $ Guest {
+    slot = 1,
+    base = None,
+    repo = Some $ "https://github.com/o/r".to_string (),
+    export = true,
+  }
+  assert! \-> (prepared_vm l).is_ok ()
+  (fs::remove_dir_all $ &d).ok ()
+
+test "#52: --repo given is what vagent clones; HOST_REPO's origin is used only without it"
+  d = scratch "repo-given"
+  (fs::create_dir_all (d.join ".git")).expect "git dir"
+  (fs::write (d.join ".git/config") "[remote \"origin\"]\n\turl = git@github.com:o/origin.git\n").expect "config"
+  mut l = sample $ (d.join "s").to_string_lossy ().to_string ()
+  l.dir := d.to_string_lossy ().to_string ()
+  l.vm := Some $ Guest {
+    slot = 1,
+    base = None,
+    repo = Some $ "https://github.com/o/given".to_string (),
+    export = false,
+  }
+  out = (prepared_vm l).expect "prepared"
+  g = (out.vm.clone ()).expect "vm"
+  argv = vagent_argv "vagent" (&out) (&g)
+  assert! \-> (argv.windows 2).any (\w -> w[0] == "--repo" && w[1] == "https://github.com/o/given")
+  assert! \-> !(argv.iter ()).any (\a -> a.contains "origin.git")
   (fs::remove_dir_all $ &d).ok ()
