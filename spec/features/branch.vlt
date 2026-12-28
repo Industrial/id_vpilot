@@ -1,8 +1,112 @@
--- Area: branch. Branching a session: fork, resume, retry and edit.
--- No scenarios yet: the Phase B session for this area writes them (the
--- uncovered pairs listed under "branch" in the B0 report are its work list).
+-- Area: branch. Branching a session: fork, resume, retry and edit. Each
+-- fixture's origin is spec/play/branch.play (two turns: say APPLE, u-1; say
+-- BANANA, u-2); the branch is the daemon's second claude, playing its own
+-- section (spec/play/fork.play, resume.play, retry.play, edit.play), which
+-- checks the command line it was given.
 
-import id_vbdd::tree::{Feature, feature}
+import id_vbdd::tree::{Feature, Scenario, Step, contains, feature, given_fixture, lacks, output, rule, scenario, then}
+
+import crate::steps::{act, facts, played, refused, shows}
+
+-- The origin: started, its two turns run to their replies.
+origin : &str -> Vec Step
+origin fixture = [
+    given_fixture fixture,
+    act (&["cli.start", "api.start"]) (&["start", "$WORK"]),
+    shows (&["ls"]) (contains "\tidle\t"),
+    act (&["cli.send", "api.send@idle"]) (&["send", "$S", "say APPLE"]),
+    facts (&["messages", "$S"]) (contains "\"text\":\"APPLE\""),
+    shows (&["ls"]) (contains "\tidle\t"),
+    act (&["cli.send", "api.send@idle"]) (&["send", "$S", "say BANANA"]),
+    facts (&["messages", "$S"]) (contains "\"text\":\"BANANA\""),
+    shows (&["ls"]) (contains "\tidle\t"),
+  ].to_vec ()
+
+plus : Vec Step -> Vec Step -> Vec Step
+plus first rest =
+  mut all = first
+  all.extend rest
+  all
+
+-- A fork of the whole conversation: claude resumes the origin's session as a
+-- new one; the history it starts with is not read again.
+forked : Scenario
+forked =
+  steps = plus (origin "fork") ([
+    refused (&["cli.fork", "api.fork"]) (&["fork", "$S", "u-9"]),
+    then (output ()) (contains "no turn u-9 in the session"),
+    act (&["cli.fork", "api.fork", "graph.forked"]) (&["fork", "$S"]),
+    then (output ()) (contains "\"how\":\"fork\""),
+    then (output ()) (contains "\"at\":\"u-2\""),
+    played (contains "\"kind\":\"forked\""),
+    played (contains "launch 2"),
+    played (contains "args ok *--resume 00000000-* --fork-session *"),
+    shows (&["ls"]) (contains "\tidle\t"),
+    facts (&["sessions"]) (contains "\"forked_at\":\"u-2\""),
+    facts (&["messages", "$S"]) (lacks "APPLE"),
+    act (&["cli.stop", "api.stop@idle"]) (&["stop", "$S"]),
+    act (&["cli.stop", "api.stop@idle"]) (&["stop", "$S1"]),
+    played (lacks "mismatch"),
+  ].to_vec ())
+  scenario "fork" "a fork of the whole conversation is a new Claude Code session that starts with its history" steps
+
+-- A resume: refused while the origin runs; once it has ended, its own
+-- Claude Code session again (not a fork), and it takes prompts.
+resumed : Scenario
+resumed =
+  steps = plus (origin "resume") ([
+    refused (&["cli.resume", "api.resume"]) (&["resume", "$S"]),
+    then (output ()) (contains "is still running"),
+    act (&["cli.stop", "api.stop@idle"]) (&["stop", "$S"]),
+    played (contains "got /exit"),
+    act (&["cli.resume", "api.resume", "graph.forked"]) (&["resume", "$S1"]),
+    then (output ()) (contains "\"how\":\"resume\""),
+    played (contains "args ok !*--fork-session*"),
+    facts (&["sessions"]) (contains "\"resumed_from\":\"v"),
+    shows (&["ls"]) (contains "\tidle\t"),
+    act (&["cli.send", "api.send@idle"]) (&["send", "$S", "say CHERRY"]),
+    played (contains "\"text\":\"CHERRY\""),
+    played (lacks "mismatch"),
+  ].to_vec ())
+  scenario "resume" "an ended session resumed is its own Claude Code session again" steps
+
+-- A retry of the second turn: a fork cut before it, its prompt typed again.
+retried : Scenario
+retried =
+  steps = plus (origin "retry") ([
+    act (&["cli.retry", "api.retry", "graph.forked"]) (&["retry", "$S", "u-2"]),
+    then (output ()) (contains "\"how\":\"retry\""),
+    then (output ()) (contains "\"at\":\"u-1\""),
+    then (output ()) (contains "\"redoes\":\"u-2\""),
+    played (contains "args ok !*--resume 00000000-*"),
+    facts (&["sessions"]) (contains "\"forked_at\":\"u-1\""),
+    played (contains "\"kind\":\"queued\""),
+    played (contains "\"text\":\"BANANA again\""),
+    facts (&["turns", "$S"]) (contains "BANANA again"),
+    played (lacks "mismatch"),
+  ].to_vec ())
+  scenario "retry" "a retry is a fork up to the turn before, its prompt typed again" steps
+
+-- An edit of the second turn: the same, with a new prompt.
+edited : Scenario
+edited =
+  steps = plus (origin "edit") ([
+    act (&["cli.edit", "api.edit", "graph.forked"]) (&["edit", "$S", "u-2", "say", "CHERRY"]),
+    then (output ()) (contains "\"how\":\"edit\""),
+    then (output ()) (contains "\"redoes\":\"u-2\""),
+    played (contains "got say CHERRY"),
+    played (contains "\"text\":\"CHERRY\""),
+    facts (&["turns", "$S"]) (contains "say CHERRY"),
+    facts (&["turns", "$S"]) (lacks "say BANANA"),
+    played (lacks "mismatch"),
+  ].to_vec ())
+  scenario "edit" "an edit is a fork up to the turn before, with a new prompt" steps
 
 pub area : Feature
-area = feature "branch" "Fork, resume, retry and edit" (Vec::new ())
+area =
+  rules = [
+    rule "fork" "A fork is a new session with the conversation so far" ([forked ()].to_vec ()),
+    rule "resume" "A resume continues an ended session's own conversation" ([resumed ()].to_vec ()),
+    rule "redo" "A retry or an edit redoes a turn in a fork" ([retried (), edited ()].to_vec ()),
+  ].to_vec ()
+  feature "branch" "Fork, resume, retry and edit" rules

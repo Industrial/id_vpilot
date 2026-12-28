@@ -1,0 +1,20 @@
+# A turn an API error ends (StopFailure, no Stop), then a prompt with a
+# file attached (an @ mention after its text) that ends with a reply; then /exit.
+draw  Claude stand-in|────────────────|❯ |────────────────
+hook {"session_id":"@SID@","transcript_path":"@TRANSCRIPT@","cwd":"@CWD@","hook_event_name":"SessionStart","source":"startup","model":"claude-haiku-5-5"}
+expect say APPLE
+log {"parentUuid":null,"isSidechain":false,"promptId":"p-1","type":"user","message":{"role":"user","content":"say APPLE"},"uuid":"u-1","timestamp":"2026-12-28T10:00:00.000Z","cwd":"@CWD@","sessionId":"@SID@"}
+hook {"session_id":"@SID@","transcript_path":"@TRANSCRIPT@","cwd":"@CWD@","prompt_id":"p-1","permission_mode":"default","hook_event_name":"UserPromptSubmit","prompt":"say APPLE"}
+draw  Claude stand-in|❯ say APPLE||  ✻ Working…
+hook {"session_id":"@SID@","transcript_path":"@TRANSCRIPT@","cwd":"@CWD@","prompt_id":"p-1","hook_event_name":"StopFailure","error":"rate_limit","last_assistant_message":"API Error: Rate limit reached"}
+draw  Claude stand-in|❯ say APPLE|  ⎿  API Error: Rate limit reached|────────────────|❯ |────────────────
+expect look at @notes.txt
+log {"parentUuid":"u-1","isSidechain":false,"promptId":"p-2","type":"user","message":{"role":"user","content":"look at @notes.txt"},"uuid":"u-2","timestamp":"2026-12-28T10:00:00.000Z","cwd":"@CWD@","sessionId":"@SID@"}
+hook {"session_id":"@SID@","transcript_path":"@TRANSCRIPT@","cwd":"@CWD@","prompt_id":"p-2","permission_mode":"default","hook_event_name":"UserPromptSubmit","prompt":"look at @notes.txt"}
+draw  Claude stand-in|❯ look at @notes.txt||  ✻ Working…
+log {"parentUuid":"u-2","isSidechain":false,"message":{"model":"claude-haiku-5-5","id":"msg-2","type":"message","role":"assistant","content":[{"type":"text","text":"notes.txt is empty."}],"stop_reason":"end_turn","usage":{"input_tokens":3,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":2}},"type":"assistant","uuid":"a-2","timestamp":"2026-12-28T10:00:01.000Z","cwd":"@CWD@","sessionId":"@SID@"}
+draw  Claude stand-in|● notes.txt is empty.|────────────────|❯ |────────────────
+hook {"session_id":"@SID@","transcript_path":"@TRANSCRIPT@","cwd":"@CWD@","permission_mode":"default","hook_event_name":"Stop","stop_hook_active":false,"last_assistant_message":"notes.txt is empty."}
+expect /exit
+hook {"session_id":"@SID@","transcript_path":"@TRANSCRIPT@","cwd":"@CWD@","hook_event_name":"SessionEnd","reason":"prompt_input_exit"}
+exit 0

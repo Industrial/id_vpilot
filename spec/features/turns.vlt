@@ -1,8 +1,93 @@
--- Area: turns. A turn's prompts and keys: send while running, keys, input, watch, interrupt, turns.
--- No scenarios yet: the Phase B session for this area writes them (the
--- uncovered pairs listed under "turns" in the B0 report are its work list).
+-- Area: turns. A turn's prompts and keys: a prompt sent while a turn runs
+-- (queued, then typed), raw keys, a prompt with attachments, a turn an API
+-- error ends, the session's turns, and its events watched.
 
-import id_vbdd::tree::{Feature, feature}
+import id_vbdd::tree::{Feature, Scenario, contains, feature, given_fixture, lacks, output, rule, scenario, then}
+
+import crate::steps::{act, facts, played, shows}
+
+-- A prompt sent while a turn runs is held (queued) and typed when the input
+-- box is back; raw keys reach claude as typed; the turns list both prompts.
+queued : Scenario
+queued =
+  steps = [
+    given_fixture "queue",
+    act (&["cli.start", "api.start"]) (&["start", "$WORK"]),
+    shows (&["ls"]) (contains "\tidle\t"),
+    act (&["cli.send", "api.send@idle", "hook.Notification"]) (&["send", "$S", "say APPLE"]),
+    shows (&["ls"]) (contains "\trunning\t"),
+    act (&["cli.send", "api.send@running", "graph.queued"]) (&["send", "$S", "say BANANA"]),
+    then (output ()) (contains "\"queued\":1"),
+    played (contains "\"kind\":\"queued\""),
+    played (lacks "got say BANANA"),
+    act (&["cli.keys", "api.keys", "graph.dequeued"]) (&["keys", "$S", "go", "enter"]),
+    played (contains "got go"),
+    played (contains "\"kind\":\"dequeued\""),
+    played (contains "got say BANANA"),
+    facts (&["turns", "$S"]) (contains "BANANA"),
+    shows (&["ls"]) (contains "\tidle\t"),
+    act (&["cli.turns", "api.turns"]) (&["turns", "$S"]),
+    then (output ()) (contains "\"prompt\":\"say APPLE\",\"turn\":\"u-1\""),
+    then (output ()) (contains "\"prompt\":\"say BANANA\",\"turn\":\"u-2\""),
+    played (lacks "mismatch"),
+    act (&["cli.stop", "api.stop@idle"]) (&["stop", "$S"]),
+    played (contains "got /exit"),
+  ].to_vec ()
+  scenario "queued" "a prompt sent while a turn runs is queued, and typed when the turn ends" steps
+
+-- A turn that an API error ends (StopFailure, no Stop) is failed in the
+-- graph and leaves the input box; a prompt with an attachment is typed with
+-- its @ mention.
+failed : Scenario
+failed =
+  steps = [
+    given_fixture "failure",
+    act (&["cli.start", "api.start"]) (&["start", "$WORK"]),
+    shows (&["ls"]) (contains "\tidle\t"),
+    act (&["cli.send", "api.send@idle", "hook.StopFailure", "graph.turn_failed"]) (&["send", "$S", "say APPLE"]),
+    played (contains "\"kind\":\"turn_failed\""),
+    played (contains "API Error: Rate limit reached"),
+    shows (&["ls"]) (contains "\tidle\t"),
+    act (&["cli.send", "cli.flag.attach", "api.input"]) (&["send", "$S", "look", "at", "--attach", "notes.txt"]),
+    played (contains "got look at @notes.txt"),
+    facts (&["turns", "$S"]) (contains "notes.txt is empty."),
+    played (lacks "mismatch"),
+  ].to_vec ()
+  scenario "failed-then-attached" "a turn an API error ends is failed; a prompt's attachments are @ mentions" steps
+
+-- A watcher gets the session's events so far, then each new one (a
+-- streaming reply's batches among them) until the session ends; screens
+-- only with --screen.
+watched : Scenario
+watched =
+  steps = [
+    given_fixture "stream",
+    act (&["cli.start", "api.start"]) (&["start", "$WORK"]),
+    shows (&["ls"]) (contains "\tidle\t"),
+    act (&["cli.send", "api.send@idle"]) (&["send", "$S", "say APPLE"]),
+    shows (&["ls"]) (contains "\trunning\t"),
+    act (&["cli.keys", "api.keys"]) (&["keys", "$S", "go", "enter"]),
+    act (&["cli.watch", "api.watch", "cli.flag.screen", "hook.MessageDisplay"]) (&["watch", "$S", "--screen"]),
+    then (output ()) (contains "\"event\":\"partial\""),
+    then (output ()) (contains "\"message_id\":\"msg-1\""),
+    then (output ()) (contains "\"text\":\"APPLE\\nPIE\""),
+    then (output ()) (contains "\"event\":\"screen\""),
+    then (output ()) (contains "\"event\":\"end\""),
+    shows (&["ls"]) (contains "\tstopped\t"),
+    act (&["cli.watch", "api.watch"]) (&["watch", "$S"]),
+    then (output ()) (contains "\"hook\":\"UserPromptSubmit\""),
+    then (output ()) (contains "\"event\":\"reply\""),
+    then (output ()) (lacks "\"event\":\"screen\""),
+    then (output ()) (lacks "\"event\":\"partial\""),
+    played (lacks "mismatch"),
+  ].to_vec ()
+  scenario "watched" "a watcher gets the history, then each event, until the end; screens only when asked" steps
 
 pub area : Feature
-area = feature "turns" "A turn's prompts and keys" (Vec::new ())
+area =
+  rules = [
+    rule "send" "A prompt reaches claude now, or once the running turn ends" ([queued ()].to_vec ()),
+    rule "failure" "A turn an API error ends goes back to the input box" ([failed ()].to_vec ()),
+    rule "watch" "A session's events, as a stream" ([watched ()].to_vec ()),
+  ].to_vec ()
+  feature "turns" "A turn's prompts and keys" rules

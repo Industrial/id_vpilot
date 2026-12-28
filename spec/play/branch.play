@@ -1,0 +1,21 @@
+# The session branched from: two turns, then /exit. A branch fixture is
+# this script and a section for the branch's own claude (spec/play/fork.play …).
+draw  Claude stand-in|────────────────|❯ |────────────────
+hook {"session_id":"@SID@","transcript_path":"@TRANSCRIPT@","cwd":"@CWD@","hook_event_name":"SessionStart","source":"startup","model":"claude-haiku-5-5"}
+expect say APPLE
+log {"parentUuid":null,"isSidechain":false,"promptId":"p-1","type":"user","message":{"role":"user","content":"say APPLE"},"uuid":"u-1","timestamp":"2026-12-28T10:00:00.000Z","cwd":"@CWD@","sessionId":"@SID@"}
+hook {"session_id":"@SID@","transcript_path":"@TRANSCRIPT@","cwd":"@CWD@","prompt_id":"p-1","permission_mode":"default","hook_event_name":"UserPromptSubmit","prompt":"say APPLE"}
+draw  Claude stand-in|❯ say APPLE||  ✻ Working…
+log {"parentUuid":"u-1","isSidechain":false,"message":{"model":"claude-haiku-5-5","id":"msg-1","type":"message","role":"assistant","content":[{"type":"text","text":"APPLE"}],"stop_reason":"end_turn","usage":{"input_tokens":3,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":2}},"type":"assistant","uuid":"a-1","timestamp":"2026-12-28T10:00:01.000Z","cwd":"@CWD@","sessionId":"@SID@"}
+draw  Claude stand-in|● APPLE|────────────────|❯ |────────────────
+hook {"session_id":"@SID@","transcript_path":"@TRANSCRIPT@","cwd":"@CWD@","permission_mode":"default","hook_event_name":"Stop","stop_hook_active":false,"last_assistant_message":"APPLE"}
+expect say BANANA
+log {"parentUuid":"a-1","isSidechain":false,"promptId":"p-2","type":"user","message":{"role":"user","content":"say BANANA"},"uuid":"u-2","timestamp":"2026-12-28T10:00:00.000Z","cwd":"@CWD@","sessionId":"@SID@"}
+hook {"session_id":"@SID@","transcript_path":"@TRANSCRIPT@","cwd":"@CWD@","prompt_id":"p-2","permission_mode":"default","hook_event_name":"UserPromptSubmit","prompt":"say BANANA"}
+draw  Claude stand-in|❯ say BANANA||  ✻ Working…
+log {"parentUuid":"u-2","isSidechain":false,"message":{"model":"claude-haiku-5-5","id":"msg-2","type":"message","role":"assistant","content":[{"type":"text","text":"BANANA"}],"stop_reason":"end_turn","usage":{"input_tokens":3,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":2}},"type":"assistant","uuid":"a-2","timestamp":"2026-12-28T10:00:01.000Z","cwd":"@CWD@","sessionId":"@SID@"}
+draw  Claude stand-in|● BANANA|────────────────|❯ |────────────────
+hook {"session_id":"@SID@","transcript_path":"@TRANSCRIPT@","cwd":"@CWD@","permission_mode":"default","hook_event_name":"Stop","stop_hook_active":false,"last_assistant_message":"BANANA"}
+expect /exit
+hook {"session_id":"@SID@","transcript_path":"@TRANSCRIPT@","cwd":"@CWD@","hook_event_name":"SessionEnd","reason":"prompt_input_exit"}
+exit 0

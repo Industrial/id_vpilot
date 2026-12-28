@@ -12,27 +12,62 @@
 #   log JSON        append a line to the session's transcript
 #   expect TEXT     the next line typed (up to Enter) must be TEXT: `<esc>` is
 #                   Esc, `<enter>` an Enter alone; a mismatch is logged and ends the play (exit 3)
+#   args GLOB       this launch's command line must match GLOB (`!GLOB`: must
+#                   not); a mismatch is logged and ends the play (exit 3)
 #   sleep SECONDS
 #   exit CODE
+#   == N            the start of the section for the Nth launch in this daemon
+#                   (a branch is another claude): launch N plays its section,
+#                   or the lines before the first section when it has none
 # In JSON and TEXT, @SID@ is this play's Claude Code session id, @TRANSCRIPT@
 # its transcript's path and @CWD@ its directory.
+#
+# As Claude Code does, `--resume S` continues session S (its id, appending to
+# its transcript), and with `--fork-session` starts a new session whose
+# transcript begins with S's lines.
 set -u
 
 settings=""
+resumed=""
+forked=false
 prev=""
 for a in "$@"; do
   [ "$prev" = "--settings" ] && settings=$a
+  [ "$prev" = "--resume" ] && resumed=$a
+  [ "$a" = "--fork-session" ] && forked=true
   prev=$a
 done
 [ -f "$settings" ] && settings=$(cat "$settings")
 # Every hook runs the same command: the first one is enough.
 hook_cmd=$(printf '%s' "$settings" | tr -d '\n' | sed -n 's/.*"command": *"\([^"]*\)".*/\1/p')
 
-sid="00000000-0000-4000-8000-$(printf '%012d' "$$")"
 mkdir -p "$VPILOT_PLAY_DIR"
+sid="00000000-0000-4000-8000-$(printf '%012d' "$$")"
+[ -n "$resumed" ] && [ "$forked" = false ] && sid=$resumed
 transcript="$VPILOT_PLAY_DIR/$sid.jsonl"
-: > "$transcript"
+if [ -n "$resumed" ] && [ "$forked" = true ]; then
+  cat "$VPILOT_PLAY_DIR/$resumed.jsonl" > "$transcript" 2>/dev/null || : > "$transcript"
+elif [ -z "$resumed" ]; then
+  : > "$transcript"
+fi
 log() { printf '%s %s\n' "$sid" "$*" >> "$VPILOT_PLAY_LOG"; }
+
+# This launch's number, and its section of the script (the first section's
+# when it has none of its own).
+launch=$(( $(cat "$VPILOT_PLAY_DIR/launches" 2>/dev/null || echo 0) + 1 ))
+printf '%s' "$launch" > "$VPILOT_PLAY_DIR/launches"
+script="$VPILOT_PLAY_DIR/script.$launch"
+pick() {
+  section=1
+  : > "$script"
+  while IFS= read -r l || [ -n "$l" ]; do
+    case "$l" in "== "*) section=${l#== }; continue ;; esac
+    [ "$section" = "$1" ] && printf '%s\n' "$l" >> "$script"
+  done < "$VPILOT_PLAY"
+}
+pick "$launch"
+[ -s "$script" ] || pick 1
+log "launch $launch"
 subst() { printf '%s' "$1" | sed -e "s|@SID@|$sid|g" -e "s|@TRANSCRIPT@|$transcript|g" -e "s|@CWD@|$PWD|g"; }
 
 esc=$(printf '\033')
@@ -90,9 +125,20 @@ while IFS= read -r directive <&3 || [ -n "$directive" ]; do
         printf '\033[2J\033[Hstand-in: expected %s, got %s\r\n' "$want" "$line"
         exit 3
       fi ;;
+    args)
+      ok=false
+      case "$rest" in
+        '!'*) case "$*" in ${rest#!}) ;; *) ok=true ;; esac ;;
+        *) case "$*" in $rest) ok=true ;; esac ;;
+      esac
+      if [ "$ok" = false ]; then
+        log "mismatch: args $* do not match $rest"
+        exit 3
+      fi
+      log "args ok $rest" ;;
     sleep) sleep "$rest" ;;
     exit) log "exit $rest"; exit "$rest" ;;
     *) log "mismatch: unknown directive $verb"; exit 4 ;;
   esac
-done 3< "$VPILOT_PLAY"
+done 3< "$script"
 log "exit 0"
