@@ -42,10 +42,17 @@ transcript. The other subcommands are clients of its Unix-socket API.
 Run everything through devenv; nothing else is assumed on PATH.
 
 ```sh
-devenv shell -- check       # fmt, clippy -D warnings, tests, cargo package
+devenv shell -- check       # fmt, clippy -D warnings, tests (under coverage), cargo package
+devenv shell -- coverage    # the tests under cargo-llvm-cov: target/coverage/table.md, the gate
 devenv shell -- check-nix   # alejandra, nix flake check (package with tests, VM test)
 devenv test                 # both: the CI gate
 ```
+
+Line coverage is gated (`bin/coverage`, the CI job `coverage`, feature
+`graph`): the gate is the last baseline rounded down, so it cannot drop; the
+target is 95%. Generated Rust has no line map, so each `OUT_DIR/X.rs` counts as
+`src/X.vlt`, and `#[cfg(test)]` items (test blocks, test helpers) are left
+out. Raise the gate in `bin/coverage` when tests lift the total; never lower it.
 
 ## Rules
 

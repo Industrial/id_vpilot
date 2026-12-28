@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+# Line coverage of the crate, gated: `coverage [MIN]` runs the tests under
+# cargo-llvm-cov, writes a table per source file (lowest first) and fails when
+# the total is under MIN percent (default: the gate below).
+#
+# Voltaic compiles each `src/X.vlt` to one `OUT_DIR/X.rs` with no line mapping
+# back, so a generated module stands for its `.vlt` and the table names the
+# `.vlt`. Test code is not counted: a top-level `#[cfg(test)]` item (Voltaic's
+# `mod __vlt_tests` and test-only helpers) runs from its attribute to the next
+# `}` in column 0, or is one line ending in `;`.
+#
+# The gate is the baseline rounded down (80.4% on 2026-12-28, feature
+# `graph`), so coverage cannot regress; the target (Phase B of the BDD tests)
+# is 95%. Raise the gate as tests land, never lower it.
+set -euo pipefail
+
+min=${1:-${COVERAGE_MIN:-80}}
+out=${COVERAGE_DIR:-target/coverage}
+mkdir -p "$out"
+
+# The generated Rust is under the target directory, which cargo-llvm-cov
+# leaves out by default: keep it, and the filter below keeps this crate only.
+cargo llvm-cov --locked --lcov --output-path "$out/lcov.info" \
+  --disable-default-ignore-filename-regex \
+  --ignore-filename-regex '(/\.cargo/|/rustc/|/nix/store/)'
+
+crate=$(sed -n 's/^name = "\(.*\)"/\1/p' Cargo.toml | head -1)
+
+awk -v min="$min" -v table="$out/table.md" -v crate="$crate" -v src="$PWD/src/" '
+  function excluded(file,    line, n, intest) {
+    delete skip
+    n = 0; intest = 0
+    while ((getline line < file) > 0) {
+      n++
+      if (intest == 1) {           # the item after the attribute
+        skip[n] = 1
+        intest = (line ~ /;[ \t]*$/ && line !~ /\{/) ? 0 : 2
+        continue
+      }
+      if (intest == 2) { skip[n] = 1; if (line ~ /^\}/) intest = 0; continue }
+      if (line ~ /^#\[cfg\(test\)\]/) { skip[n] = 1; intest = 1 }
+    }
+    close(file)
+  }
+  /^SF:/ {
+    file = substr($0, 4); f = ""
+    if (match(file, "/build/" crate "-[0-9a-f]+/out/[A-Za-z0-9_]+[.]rs$")) {
+      f = file; sub(/^.*\/out\//, "src/", f); sub(/[.]rs$/, ".vlt", f)
+    } else if (index(file, src) == 1) {
+      f = "src/" substr(file, length(src) + 1)
+    }
+    if (f != "") excluded(file)
+    next
+  }
+  /^DA:/ && f != "" {
+    split(substr($0, 4), da, ",")
+    if (da[1] in skip) next
+    found[f]++; if (da[2] > 0) hit[f]++
+  }
+  END {
+    for (f in found) { tf += found[f]; th += hit[f] }
+    print "| File | Lines | Covered | % |" > table
+    print "|---|---:|---:|---:|" > table
+    close(table)
+    cmd = "sort -t \"|\" -k5,5n -k2,2 >> " table
+    for (f in found)
+      printf "| %s | %d | %d | %.1f |\n", f, found[f], hit[f], 100 * hit[f] / found[f] | cmd
+    close(cmd)
+    pct = tf ? 100 * th / tf : 0
+    printf "| **total** | %d | %d | %.1f |\n", tf, th, pct >> table
+    close(table)
+    while ((getline line < table) > 0) print line
+    if (pct < min) {
+      printf "coverage: %.1f%% of lines, under the gate of %s%%\n", pct, min
+      exit 1
+    }
+    printf "coverage: %.1f%% of lines (gate %s%%, target 95%%)\n", pct, min
+  }
+' "$out/lcov.info"
