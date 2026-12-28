@@ -43,6 +43,15 @@ Should the MCP dialog stay up (state `dialog:mcp`), `vpilot answer ID allow`
 takes the servers (Enter) and `vpilot reject-mcp ID` (or `answer ID deny`)
 rejects them all (Esc).
 
+These answers are vpilot's own, on purpose, within a second of the dialog
+showing: a session started in a repository with a `.mcp.json` (as a VM
+session's clone often is) has its MCP dialog rejected by vpilot without
+anyone running `vpilot answer`. Each answer is a `dialog_answered` fact
+(`dialog`: trust, mcp, imports; `answer`: accepted, rejected, declined;
+`by`: `policy`, or `operator` for `vpilot answer` / `reject-mcp`) and a
+`dialog` statement on the session in the graph (`mcp: rejected by policy`),
+listed by `vpilot graph sessions` as `dialogs` (0.8.4).
+
 A turn that an API error ends (a rate limit, a refused credential, …) gets no
 `Stop` hook: Claude Code fires `StopFailure` and shows `API Error: …` above the
 input box. Either one puts the session back to `idle` with one `error` event
@@ -62,6 +71,7 @@ vpilot screen v1798…-1                             # the terminal as it is
 vpilot reject-mcp v1798…-1                         # the MCP dialog: Esc (answer … allow takes the servers)
 vpilot keys v1798…-1 down enter                    # raw keys, for a dialog vpilot leaves to you
 vpilot stop v1798…-1                               # /exit, then hang up after 10 s
+vpilot --version                                   # vpilot 0.8.4 (GIT REV), the rev where the build knew it
 vpilot turns v1798…-1                              # its turns: {"turn": prompt uuid, "prompt"}, oldest first
 vpilot fork v1798…-1 TURN                          # a new session with the conversation up to and including TURN
 vpilot edit v1798…-1 TURN say CHERRY instead       # a new session up to the turn before TURN, the new prompt typed
@@ -121,6 +131,12 @@ A refusal is `{"ok":false,"error":E}`. Events (`watch`) all carry
 | `end` | `reason` |
 | `partial` | `text` (the assistant message so far), `message_id`, `final`, `source` (`hook` or `screen`): see the graph section |
 
+The daemon says on stderr (the journal, for the user service) when a session
+starts, ends and is removed from `ls`, and which sessions it stops when it
+ends itself: a session gone from `ls` is explained there (0.8.4). A restart
+of the daemon (a deploy restarting `vpilot.service`) ends every session.
+A client whose output is closed early (`vpilot watch ID | head`) exits 0, quietly.
+
 `vpilot keys ID KEY...` takes key names: `enter`, `esc`, `up`, `down`, `tab`,
 `space`, `backspace`; any other word is typed as text. A backslash escape
 (`'\e'`, `'\x1b'`, `'\n'`) is refused rather than typed as two characters.
@@ -152,10 +168,13 @@ and gives it 90 s). The settings travel on the command line (`--settings`
 takes JSON), so nothing is copied into the guest for them.
 
 The guest has no vpilot and no socket to the host, so each hook appends its
-event as one line to `/work/.vpilot/hooks.jsonl` (POSIX sh, jq, `flock` when
+event as one line to `/work/.vpilot/hooks-ID.jsonl`, ID the vpilot session's id (POSIX sh, jq, `flock` when
 there; nothing on stdout; exit 0), and the daemon reads that file on the
 slot's share (`work` in vagent's `--info`) every 100 ms. Transcript paths in
 hook events are guest paths; only `/work/home/.claude/…` maps, to the share.
+The file is the session's own (0.8.4, #33): a session reads nothing the
+slot's previous session left on the share (its hooks, and so its transcript),
+also when vagent fails before the share is reset.
 The guest's Claude Code writes its transcript 0600; the relay makes it (and
 its subagents' transcripts beside it) group-readable (`chmod g+r`, at every hook) so the daemon, a member of the
 share's group, can read it. A transcript the daemon cannot read is said
@@ -176,7 +195,7 @@ and the host's gateway); vpilot passes no credential.
 `permission_answered` (`allow`, `always`, `reason`), `permission_offered` (`always_rule`: the rule the pending prompt's always option offers, as drawn; 0.8.1), `session_ended`, `turn_interrupted`, and from the
 transcript `mode_set` (`mode`), `model_set` (`model`, `effort`), `said` (`role`, `text`), `thought`, `tool_used` (`input`),
 `tool_output` (`status`, `output`, `exit`), `spawned`, `todos`, `usage`,
-`committed`, `pushed`, `opened`, `prompted` (`prompt_uuid`: a prompt line's transcript uuid); `forked` (`from`, `at`, `how`, `turn`: a branch's origin, see *Branches*); and `queued` / `dequeued`; each with `session` and
+`committed`, `pushed`, `opened`, `prompted` (`prompt_uuid`: a prompt line's transcript uuid); `dialog_answered` (`dialog`, `answer`, `by`; 0.8.4); `forked` (`from`, `at`, `how`, `turn`: a branch's origin, see *Branches*); and `queued` / `dequeued`; each with `session` and
 `at_ms` (a transcript fact's is its line's own time). The
 sink is a capability (`FactSink` in `src/fact.vlt`); the graph below is
 another, and both can be on.
@@ -216,7 +235,7 @@ valid interval, so `AsOf::valid_at(t)` answers "what was true at t"):
 | `Slot` | `number` (int), `part_of` → Host |
 | `Repository` | `path` (str: the directory a session was started from, or the guest's clone URL), `part_of` → Host |
 | `Branch` | `name` (str), `part_of` → Repository |
-| `Session` | `id` (str: vpilot's session id), `uid` (str: `HOST/ID`, as in `vpilot ls`, unique across hosts; 0.8), `part_of` → Host (for good; 0.8), `dir`, `backend` (str); from the transcript (0.6): `permission_mode` (`default`, `acceptEdits`, `plan`, `auto`, …), `model`, `effort` (str; one open value each, replaced when it changes); `runs_on` → Host (open while the session lives; property `via`: the backend); `runs_in` → Slot (VM sessions, open while it lives); `on_branch` → Branch; `working_on` → Turn (open while the turn runs); `waits_for` → PermissionRequest (open until answered or given up: the turn or the session over; property `answered`: bool); `forked_from` → Turn (the last turn it keeps), or → Session (a branch with no turn of it kept, or of a session older than 0.7); `resumed_from` → Session (0.7: see *Branches*); `ended` (str: the reason; `daemon_stopped` for a session a killed daemon left) |
+| `Session` | `id` (str: vpilot's session id), `uid` (str: `HOST/ID`, as in `vpilot ls`, unique across hosts; 0.8), `part_of` → Host (for good; 0.8), `dir`, `backend` (str); from the transcript (0.6): `permission_mode` (`default`, `acceptEdits`, `plan`, `auto`, …), `model`, `effort` (str; one open value each, replaced when it changes); `runs_on` → Host (open while the session lives; property `via`: the backend); `runs_in` → Slot (VM sessions, open while it lives); `on_branch` → Branch; `working_on` → Turn (open while the turn runs); `waits_for` → PermissionRequest (open until answered or given up: the turn or the session over; property `answered`: bool); `forked_from` → Turn (the last turn it keeps), or → Session (a branch with no turn of it kept, or of a session older than 0.7); `resumed_from` → Session (0.7: see *Branches*); `dialog` (str, one per start-up dialog answered: `mcp: rejected by policy`; 0.8.4); `ended` (str: the reason; `daemon_stopped` for a session a killed daemon left) |
 | `Turn` | `part_of` → Session, `prompt`, `reply` or `error` (str), `outcome` (`ended`, `failed`, `interrupted`); `prompt_uuid` (str: its prompt line's transcript uuid, 0.7); `edits` / `retries` → Turn (a branch's first turn: the turn it redoes, 0.7) |
 | `ToolCall` | `part_of` → Turn (or Session), `tool`, `tool_use_id` (str); from the transcript: `input` or `input_ref` (its JSON), `output` or `output_ref`, `status` (`ok`, `error`, `interrupted`), `exit` (int, Bash); `read` / `edited` → File, `ran` → Command, `fetched` → URL, `spawned` → Subagent |
 | `PermissionRequest` | `session` → Session, `part_of` → Turn (or Session), `tool`, `what` (str), `allowed` (bool), `always` (bool, true: the "always allow" option; 0.6), `reason` (str: what a no with a reason told Claude; 0.6), `always_rule` (str: the rule the prompt's always option offers, exactly as Claude Code draws it, e.g. `cargo test *` from "Yes, and don’t ask again for: cargo test *": the label for an always button; said while the request is pending, once the option is drawn; absent when the option names none; 0.8.1), `status` (str: `abandoned`, given up unanswered: its turn interrupted or over, a new request, or the session ended; 0.8.3) |
