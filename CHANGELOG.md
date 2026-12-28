@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.8.1 (2026-12-28)
+
+- `answer ID always` works on Claude Code 2.1.330's `Yes, and don’t ask
+  again for: RULE` option. The always option is found with a straight or
+  curly apostrophe, with or without `for:` (#38).
+- The rule that option offers (e.g. `cargo test *`) is published:
+  `always_rule` on the pending `PermissionRequest` in the graph, a
+  `permission_offered` fact, and `permission.always_rule` in `vpilot ls`.
+  Atlas can label its always button with it.
+- `vpilot graph permissions ID`: a session's permission requests, with the
+  rule, the answer and the reason.
+
 ## 0.8.0 (2026-12-28)
 
 - The mesh: `--mesh-listen IP:PORT` (off by default; loopback or tailnet

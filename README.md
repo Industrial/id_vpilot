@@ -408,7 +408,7 @@ vpilot --remote muninn stop muninn/v1
 ```nix
 {
   inputs.id_vpilot = {
-    url = "github:Industrial/id_vpilot/v0.8.0";
+    url = "github:Industrial/id_vpilot/v0.8.1";
     inputs.nixpkgs.follows = "nixpkgs";
   };
   # in a host's configuration:
@@ -436,7 +436,7 @@ cargo install id_vpilot
 ```
 
 The crates.io crate has no graph (its id_effect_graph dependency is git-only for
-now); `cargo install --git https://github.com/Industrial/id_vpilot --tag v0.8.0`
+now); `cargo install --git https://github.com/Industrial/id_vpilot --tag v0.8.1`
 or the flake has it.
 
 ## Development
