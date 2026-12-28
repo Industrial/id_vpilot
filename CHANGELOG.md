@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.9.0 (2026-12-28)
+
+- A permission prompt that was allowed is recorded as allowed (#55). Before,
+  a fast tool's hooks (PostToolUse, Stop) could arrive while vpilot was still
+  typing the answer. The turn then ended in the graph first, and the graph
+  showed the prompt as `abandoned` with `allowed: null`. vpilot now records
+  the answer (`permission_answered`, and an operator's `dialog_answered`)
+  before it types the keys.
+- The interaction model and its scenarios (#55). `spec/model.vlt` lists every
+  way into vpilot: 118 entries covering subcommands, options, graph queries,
+  API requests, hook events, graph facts, screens and mesh procedures. A lint
+  checks it against the sources in `cargo test`. The BDD Driver
+  (`spec/driver.vlt`) runs the built binary against a throwaway daemon whose
+  `claude` and `vagent` are stand-ins playing scripts. The first scenarios
+  are: a permission prompt allowed; a stop at a pending prompt; a VM session
+  whose vagent fails; `ls` over a loopback mesh. Line coverage went from
+  80.4% to 91.1%, and the gate is now 90%.
+
 ## 0.8.4 (2026-12-28)
 
 - `vpilot --version` (also `-V`, `version`) prints the version and the git
