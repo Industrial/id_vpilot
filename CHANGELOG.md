@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.8.4 (2026-12-28)
+
+- `vpilot --version` (also `-V`, `version`) prints the version and the git
+  revision the build was made from, when the build knew it (#44).
+- A VM session reads only its own relay file, `/work/.vpilot/hooks-ID.jsonl`
+  (#33). Before, a session whose vagent failed before the slot's share was
+  reset read the previous session's `hooks.jsonl`. With it came that session's
+  Claude Code session, its transcript and its kept origin.
+- A VM session whose HOST_REPO has no remote the guest can clone, started
+  without `--repo`, is refused: "a VM session needs a repo the guest can
+  clone: … pass --repo URL" (#52). Before, vagent cloned its own default
+  repository (nixos-dotfiles) and the agent worked in the wrong repository.
+- A client whose output is closed early (`vpilot watch ID | head`,
+  `vpilot graph sessions | head`) exits 0, quietly (#48). Before, `watch`
+  hung after a panic and `graph` died with one.
+- The start-up policy's dialog answers are recorded (#49). vpilot rejects a
+  project's MCP servers by itself, as documented. Each answer is now a
+  `dialog_answered` fact and a `dialog` statement on the Session
+  (`mcp: rejected by policy`), and `vpilot graph sessions` lists them as
+  `dialogs`. An operator's `answer` or `reject-mcp` is recorded `by operator`.
+- The daemon writes to the journal when a session starts, ends and leaves
+  `vpilot ls`, and which sessions it stops when it ends itself (#50).
+
 ## 0.8.3 (2026-12-28)
 
 - A session stopped while a permission prompt was pending ends in the graph
