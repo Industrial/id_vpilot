@@ -1,0 +1,220 @@
+-- The interaction model's lint: every way into vpilot, listed from the
+-- sources themselves, against spec/model.vlt. It fails on an entry the model
+-- misses, on one it names that the sources no longer have, on a source
+-- (file:fn) that is not there and on a state vpilot has no name for.
+--
+-- What it reads, by id prefix:
+--   cli.VERB          src/cli.vlt      parse_args: `verb == "VERB"`
+--   cli.flag.NAME     src/cli.vlt      parse_args: `a.as_str () is "--NAME"`
+--   cli.graph.WHAT    src/store.vlt    graph_queries: `["WHAT"`
+--   api.OP            src/api.vlt      request_of: `op == "OP"`
+--   hook.NAME         src/event.vlt    hook_of: `name == "NAME"`
+--   graph.KIND        src/fact.vlt     kind_of: `= "KIND"`
+--   screen.NAME       src/screen.vlt   data Screen's constructors (snake case)
+--   mesh.NAME         src/mesh.vlt     `Procedure::…("Pilot.NAME")`
+
+import crate::bdd::{Entry, Kind, Model}
+
+-- A source file, by its path in the repository, and its text.
+@derive Debug Clone PartialEq Eq
+pub data Source
+  pub path String
+  pub text String
+
+-- vpilot's sources, as built (include_str: the lint is rebuilt with them).
+pub sources : Vec Source
+sources = rust
+  macro_rules! src {
+      ($p:literal) => {
+          Source { path: $p.to_string(), text: include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/", $p)).to_string() }
+      };
+  }
+  vec![
+      src!("src/api.vlt"),
+      src!("src/app.vlt"),
+      src!("src/cli.vlt"),
+      src!("src/daemon.vlt"),
+      src!("src/event.vlt"),
+      src!("src/fact.vlt"),
+      src!("src/fsm.vlt"),
+      src!("src/graph.vlt"),
+      src!("src/mesh.vlt"),
+      src!("src/screen.vlt"),
+      src!("src/server.vlt"),
+      src!("src/store.vlt"),
+      src!("src/transcript.vlt"),
+  ]
+
+-- The session states an entry may name (fsm's state_name, `dialog:…` as one).
+pub const STATES : [&str; 6] = ["starting", "dialog", "idle", "running", "awaiting-permission", "stopped"]
+
+-- The prefixes the lint reads; every model entry must have one.
+pub const PREFIXES : [&str; 8] = ["cli.flag.", "cli.graph.", "cli.", "api.", "hook.", "graph.", "screen.", "mesh."]
+
+text_of : &[Source] -> &str -> String
+text_of srcs path = (((srcs.iter ().find (\s -> s.path == path)).map (\s -> s.text.clone ()))).unwrap_or_default ()
+
+-- Every quoted word that follows `marker` on a line, in order, once each.
+pub quoted_after : &str -> &str -> Vec String
+quoted_after text marker =
+  mut out = Vec::new ()
+  mut lines = text.lines ()
+  loop
+    Some line = lines.next () else break
+    mut rest = line
+    loop
+      Some at = rest.find marker else break
+      (_, after) = rest.split_at (at + marker.len ())
+      word = (after.split '"').next ().unwrap_or ""
+      | !word.is_empty () && !out.contains (&word.to_string ()) = out.push (word.to_string ())
+      | _ = ()
+      rest := after
+  out
+
+-- The lines of `text` from the definition of `name` up to the next top-level line.
+pub body_of : &str -> &str -> String
+body_of text name =
+  head = "{name} "
+  mut out = Vec::new ()
+  mut inside = false
+  mut lines = text.lines ()
+  loop
+    Some line = lines.next () else break
+    top = !line.is_empty () && !line.starts_with " " && !line.starts_with "--"
+    | top && line.starts_with (head.as_str ()) && !line.contains " : " = inside := true
+    | top && inside = break
+    | _ = ()
+    | inside = out.push line
+    | _      = ()
+  out.join "\n"
+
+-- A constructor name in snake case (McpCleared: mcp_cleared).
+pub snake : &str -> String
+snake name =
+  mut out = String::new ()
+  mut cs = name.chars ()
+  loop
+    Some c = cs.next () else break
+    | c.is_ascii_uppercase () && !out.is_empty () =
+      out.push '_'
+      out.push (c.to_ascii_lowercase ())
+    | _ = out.push (c.to_ascii_lowercase ())
+  out
+
+-- The constructors of `pub data NAME`.
+pub constructors : &str -> &str -> Vec String
+constructors text name =
+  head = "pub data {name}"
+  mut out = Vec::new ()
+  mut inside = false
+  mut lines = text.lines ()
+  loop
+    Some line = lines.next () else break
+    | line == head = inside := true
+    | inside && (line.starts_with "  = " || line.starts_with "  | ") =
+      word = (((line.split_at 4).1.split ' ').next ()).unwrap_or ""
+      out.push (word.to_string ())
+    | inside = break
+    | _ = ()
+  out
+
+-- A flag's name in its id: `--socket` is `socket`, `-h` is `h`, `--` (the
+-- rest goes to claude) is `rest`.
+pub flag_id : &str -> String
+flag_id f =
+  bare = f.trim_start_matches '-'
+  | bare.is_empty () = "cli.flag.rest".to_string ()
+  | _                = "cli.flag.{bare}"
+
+-- The lines of `text` that hold `needle`.
+pub lines_with : &str -> &str -> String
+lines_with text needle = (((text.lines ()).filter (\l -> l.contains needle)).collect () : Vec (&str)).join "\n"
+
+-- Every way in the sources show: (id, kind, source).
+pub scanned : &[Source] -> Vec (String, Kind, String)
+scanned srcs =
+  mut out = Vec::new ()
+  cli = body_of (&text_of srcs "src/cli.vlt") "parse_args"
+  out.extend ((quoted_after (&cli) "verb == \"").into_iter ().map (\v -> ("cli.{v}", Kind::Cli, "src/cli.vlt:parse_args".to_string ())))
+  out.extend ((quoted_after (&cli) "a.as_str () is \"").into_iter ().map (\f -> (flag_id (&f), Kind::Cli, "src/cli.vlt:parse_args".to_string ())))
+  queries = body_of (&text_of srcs "src/store.vlt") "graph_queries"
+  out.extend ((quoted_after (&queries) "      [\"").into_iter ().map (\q -> ("cli.graph.{q}", Kind::Cli, "src/store.vlt:graph_queries".to_string ())))
+  api = body_of (&text_of srcs "src/api.vlt") "request_of"
+  out.extend ((quoted_after (&api) "op == \"").into_iter ().map (\o -> ("api.{o}", Kind::Event, "src/api.vlt:request_of".to_string ())))
+  hooks = body_of (&text_of srcs "src/event.vlt") "hook_of"
+  out.extend ((quoted_after (&hooks) "name == \"").into_iter ().map (\h -> ("hook.{h}", Kind::Event, "src/event.vlt:hook_of".to_string ())))
+  facts = body_of (&text_of srcs "src/fact.vlt") "kind_of"
+  out.extend ((quoted_after (&facts) "= \"").into_iter ().map (\k -> ("graph.{k}", Kind::Event, "src/fact.vlt:kind_of".to_string ())))
+  screens = constructors (&text_of srcs "src/screen.vlt") "Screen"
+  out.extend (screens.into_iter ().map (\s -> ("screen.{snake (&s)}", Kind::Event, "src/screen.vlt:recognise".to_string ())))
+  procedures = lines_with (&text_of srcs "src/mesh.vlt") "Procedure::"
+  out.extend ((quoted_after (&procedures) "(\"Pilot.").into_iter ().map (\p -> ("mesh.{p}", Kind::Event, "src/mesh.vlt:served".to_string ())))
+  out
+
+-- Whether `path` has a top-level definition named `name`.
+pub defines : &[Source] -> &str -> &str -> bool
+defines srcs path name =
+  text = text_of srcs path
+  heads = ["{name} ", "pub {name} ", "pub data {name}", "data {name}"]
+  (text.lines ()).any (\l -> heads.iter ().any (\h -> l.starts_with (h.as_str ())))
+
+-- What is wrong with the model against the sources: each problem, said.
+pub problems : &Model -> &[Source] -> Vec String
+problems m srcs =
+  found = scanned srcs
+  ids = ((m.entries.iter ()).map (\e -> e.id.clone ())).collect () : Vec String
+  mut out = (((ids.iter ().enumerate ()).filter (\p -> (ids.iter ().take p.0).any (\x -> x == p.1))).map (\p -> "{p.1}: named twice")).collect () : Vec String
+  out.extend ((m.entries.iter ()).flat_map (\e -> entry_problems e srcs (&found)))
+  out.extend (((found.iter ()).filter (\f -> !ids.contains (&f.0))).map (\f -> "{f.0}: missing from spec/model.vlt (kind {f.1 | ?}, {f.2})"))
+  out
+
+-- What is wrong with one entry: its prefix, whether the sources have it (and
+-- of that kind), its source and its states.
+entry_problems : &Entry -> &[Source] -> &[(String, Kind, String)] -> Vec String
+entry_problems e srcs found =
+  mut out = Vec::new ()
+  | !PREFIXES.iter ().any (\p -> e.id.starts_with p) = out.push "{e.id}: no prefix the lint reads ({PREFIXES.join ", "})"
+  | !found.iter ().any (\f -> f.0 == e.id)          = out.push "{e.id}: stale, the sources no longer have it"
+  | _ = ()
+  | found.iter ().find (\f -> f.0 == e.id) is Some f && f.1 != e.kind = out.push "{e.id}: kind {e.kind | ?}, the sources say {f.1 | ?}"
+  | _ = ()
+  (file, func) = (e.source.split_once ':').unwrap_or ((e.source.as_str (), ""))
+  | !defines srcs file func = out.push "{e.id}: its source {e.source} is not there"
+  | _ = ()
+  out.extend (((e.states.iter ()).filter (\s -> !STATES.contains (&s.as_str ()))).map (\s -> "{e.id}: no state {s} ({STATES.join ", "})"))
+  out
+
+@cfg test
+probe : Vec Source
+probe = [Source {
+  path = "src/cli.vlt".to_string (),
+  text = "parse_args : X\nparse_args args =\n    | a.as_str () is \"--socket\" = x\n    | a.as_str () is \"--\" = y\n  | verb == \"ls\" = z\n  | verb == \"send\" || verb == \"keys\" = w\nother = 1\n  | verb == \"nope\" = v\n".to_string (),
+}, Source {
+  path = "src/screen.vlt".to_string (),
+  text = "pub data Screen\n  = Trust bool\n  | McpCleared\n\nrecognise text = x\n".to_string (),
+}].to_vec ()
+
+test "the lint reads verbs and flags inside parse_args only, and a data's constructors"
+  ids = ((scanned (&probe ())).into_iter ().map (\f -> f.0)).collect () : Vec String
+  assert_eq! \-> ids \-> (["cli.ls", "cli.send", "cli.keys", "cli.flag.socket", "cli.flag.rest", "screen.trust", "screen.mcp_cleared"].map (\s -> s.to_string ())).to_vec ()
+
+test "a missing entry, a stale one, a bad source and an unknown state are each said"
+  m = Model {
+    app = "probe".to_string (),
+    entries = [crate::bdd::entry Kind::Cli "cli.ls" "src/cli.vlt:parse_args" (&[]), crate::bdd::entry Kind::Cli "cli.gone" "src/cli.vlt:parse_args" (&[]), crate::bdd::entry Kind::Cli "cli.send" "src/cli.vlt:nowhere" (&["idle", "dancing"])].to_vec (),
+  }
+  got = problems (&m) (&probe ())
+  assert! \-> got.contains (&"cli.gone: stale, the sources no longer have it".to_string ())
+  assert! \-> got.contains (&"cli.send: its source src/cli.vlt:nowhere is not there".to_string ())
+  assert! \-> got.iter ().any (\p -> p.starts_with "cli.send: no state dancing")
+  assert! \-> got.iter ().any (\p -> p.starts_with "cli.keys: missing from spec/model.vlt")
+  assert! \-> !got.iter ().any (\p -> p.starts_with "cli.ls")
+  twice = Model {
+    app = "probe".to_string (),
+    entries = [crate::bdd::entry Kind::Cli "cli.ls" "src/cli.vlt:parse_args" (&[]), crate::bdd::entry Kind::Cli "cli.ls" "src/cli.vlt:parse_args" (&[])].to_vec (),
+  }
+  assert! \-> (problems (&twice) (&probe ())).contains (&"cli.ls: named twice".to_string ())
+
+test "the model has every way into vpilot, and nothing else"
+  got = problems (&crate::model::model ()) (&sources ())
+  assert! \-> got.is_empty () \-> "spec/model.vlt is out of date with the sources:\n  {got.join "\n  "}"

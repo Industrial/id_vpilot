@@ -14,6 +14,8 @@ categories = ["command-line-utilities", "development-tools"]
 # the repository, not for crates.io.
 include = [
   "src/**",
+  "spec/**",
+  "tests/**",
   "build.rs",
   "Cargo.toml",
   "Cargo.lock",

@@ -32,6 +32,13 @@ transcript. The other subcommands are clients of its Unix-socket API.
 | `src/server.vlt` | The API and hook sockets; the client's connection |
 | `src/cli.vlt`, `src/app.vlt` | Options and `USAGE`; the program and `main_code` |
 | `src/fixtures/` | Screens, hook events and transcripts recorded from Claude Code 2.1.330 (paths anonymised) |
+| `spec/model.vlt` | The interaction model: every way into vpilot (subcommands, options, graph queries, API requests, hook events, graph facts, screens, mesh procedures), one entry each |
+| `spec/lint.vlt` | The model against the sources: a missing or stale entry fails the tests |
+| `spec/bdd.vlt` | The BDD types, Driver capability, runner and coverage (DESIGN §2), until id_vbdd v0.1.0 replaces them |
+| `spec/driver.vlt` | The vpilot Driver: the built binary against a throwaway daemon with stand-in `claude` and `vagent` |
+| `spec/standin/`, `spec/play/` | The stand-ins (shell), and the scripts they play |
+| `spec/scenarios.vlt` | The scenario tree, run with the Driver; prints e2e coverage |
+| `tests/bdd.rs` | `include!`s of the generated spec Rust (feature `graph` only) |
 | `src/lib.rs`, `src/main.rs` | `include!`s of the generated Rust, and the entry point |
 | `build.rs` | Compiles `src/*.vlt` into `OUT_DIR` with `voltaic-driver` |
 | `nix/package.nix`, `nix/module.nix`, `nix/test.nix` | The package (from `Cargo.lock` alone), the user service, its VM test |

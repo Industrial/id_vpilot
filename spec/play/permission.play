@@ -1,0 +1,23 @@
+# A turn that asks to run a Bash command, is allowed, and ends with a reply;
+# then /exit. The hook events and transcript lines follow
+# src/fixtures/{hooks,transcripts}/permission-* (Claude Code 2.1.330).
+draw  Claude stand-in|────────────────|❯ |────────────────
+hook {"session_id":"@SID@","transcript_path":"@TRANSCRIPT@","cwd":"@CWD@","hook_event_name":"SessionStart","source":"startup","model":"claude-haiku-5-5"}
+expect Use the Bash tool to run: touch probe.txt
+log {"type":"permission-mode","permissionMode":"default","sessionId":"@SID@"}
+log {"parentUuid":null,"isSidechain":false,"promptId":"p-1","type":"user","message":{"role":"user","content":"Use the Bash tool to run: touch probe.txt"},"uuid":"u-1","timestamp":"2026-12-28T10:00:00.000Z","cwd":"@CWD@","sessionId":"@SID@"}
+hook {"session_id":"@SID@","transcript_path":"@TRANSCRIPT@","cwd":"@CWD@","prompt_id":"p-1","permission_mode":"default","hook_event_name":"UserPromptSubmit","prompt":"Use the Bash tool to run: touch probe.txt"}
+draw  Claude stand-in|❯ Use the Bash tool to run: touch probe.txt||  ✻ Working…
+log {"parentUuid":"u-1","isSidechain":false,"message":{"model":"claude-haiku-5-5","id":"msg-1","type":"message","role":"assistant","content":[{"type":"tool_use","id":"toolu-1","name":"Bash","input":{"command":"touch probe.txt","description":"Create probe.txt"}}],"stop_reason":"tool_use","usage":{"input_tokens":2,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":9}},"type":"assistant","uuid":"a-1","timestamp":"2026-12-28T10:00:01.000Z","cwd":"@CWD@","sessionId":"@SID@"}
+hook {"session_id":"@SID@","transcript_path":"@TRANSCRIPT@","cwd":"@CWD@","prompt_id":"p-1","permission_mode":"default","hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"touch probe.txt","description":"Create probe.txt"},"tool_use_id":"toolu-1"}
+hook {"session_id":"@SID@","transcript_path":"@TRANSCRIPT@","cwd":"@CWD@","prompt_id":"p-1","permission_mode":"default","hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{"command":"touch probe.txt","description":"Create probe.txt"}}
+draw  Claude stand-in|❯ Use the Bash tool to run: touch probe.txt||────────────────| Bash command| touch probe.txt| Do you want to proceed?| ❯ 1. Yes|   2. Yes, and don’t ask again for: touch *|   3. No|| Esc to cancel · Tab to amend
+expect <enter>
+log {"parentUuid":"a-1","isSidechain":false,"promptId":"p-1","type":"user","message":{"role":"user","content":[{"type":"tool_result","content":"","is_error":false,"tool_use_id":"toolu-1"}]},"uuid":"r-1","timestamp":"2026-12-28T10:00:02.000Z","toolUseResult":{"stdout":"","stderr":"","interrupted":false},"cwd":"@CWD@","sessionId":"@SID@"}
+hook {"session_id":"@SID@","transcript_path":"@TRANSCRIPT@","cwd":"@CWD@","prompt_id":"p-1","permission_mode":"default","hook_event_name":"PostToolUse","tool_name":"Bash","tool_input":{"command":"touch probe.txt"},"tool_use_id":"toolu-1"}
+log {"parentUuid":"r-1","isSidechain":false,"message":{"model":"claude-haiku-5-5","id":"msg-2","type":"message","role":"assistant","content":[{"type":"text","text":"Created probe.txt."}],"stop_reason":"end_turn","usage":{"input_tokens":3,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":6}},"type":"assistant","uuid":"a-2","timestamp":"2026-12-28T10:00:03.000Z","cwd":"@CWD@","sessionId":"@SID@"}
+draw  Claude stand-in|● Created probe.txt.|────────────────|❯ |────────────────
+hook {"session_id":"@SID@","transcript_path":"@TRANSCRIPT@","cwd":"@CWD@","prompt_id":"p-1","permission_mode":"default","hook_event_name":"Stop","stop_hook_active":false,"last_assistant_message":"Created probe.txt."}
+expect /exit
+hook {"session_id":"@SID@","transcript_path":"@TRANSCRIPT@","cwd":"@CWD@","hook_event_name":"SessionEnd","reason":"prompt_input_exit"}
+exit 0

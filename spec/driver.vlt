@@ -1,0 +1,389 @@
+-- The vpilot Driver (DESIGN §2, §4): the `vpilot` binary run against a
+-- throwaway daemon of its own (its own sockets, graph port and directories
+-- under one scratch root), with stand-in `claude` and `vagent` binaries
+-- (spec/standin/) that play a script (spec/play/NAME.play). Nothing here
+-- starts claude or calls a model.
+--
+--   start NAME[+mesh]   the daemon, its claude playing spec/play/NAME.play;
+--                       with +mesh, also serving its API over a loopback mesh
+--   act (Cli ARGS)      `vpilot --socket … ARGS`: its stdout, or the failure
+--                       with its stderr. `start` binds $S (and $S1, $S2, …)
+--                       to the new session's id. In ARGS, $S…, $WORK (a
+--                       directory for sessions), $ROOT and $MESH (the mesh's
+--                       address) are replaced.
+--   query Output ARGS   the same, as a read
+--   query Facts WHAT    `vpilot graph WHAT`
+--   query Dump          what the stand-ins were typed and did, and the
+--                       daemon's log
+--   stop                the daemon interrupted (it stops its sessions), the
+--                       scratch root removed (kept with VPILOT_BDD_KEEP set)
+
+import std::collections::BTreeMap
+import std::sync::{Arc, Mutex}
+import std::time::Duration
+
+import id_effect::{Effect, HNil, Never, Schedule, fail, succeed, suspend}
+
+import crate::bdd::{Action, BddError, Driver, Query}
+
+-- The scratch root's state while a fixture runs.
+pub data Lab
+  pub root   String
+  pub mesh   bool
+  pub graph  String
+  pub daemon (Option std::process::Child)
+  pub vars   (BTreeMap String String)
+
+-- The Driver: the binary, and the fixture it is running.
+@derive Clone
+pub data Pilot
+  pub exe String
+  pub lab (Arc (Mutex Lab))
+
+pub pilot : String -> Pilot
+pilot exe = Pilot {
+  exe,
+  lab = Arc::new (Mutex::new (Lab {
+    root = String::new (),
+    mesh = false,
+    graph = String::new (),
+    daemon = None,
+    vars = BTreeMap::new (),
+  })),
+}
+
+-- How long the daemon gets to come up, and to go once interrupted.
+pub const READY_MS : u64 = 15000
+pub const GONE_MS : u64 = 10000
+
+-- A script, by fixture name (spec/play/NAME.play).
+pub play_of : &str -> Option String
+play_of name = rust
+  macro_rules! play {
+      ($p:literal) => {
+          include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/spec/play/", $p, ".play")).to_string()
+      };
+  }
+  match name {
+      "idle" => Some(play!("idle")),
+      "permission" => Some(play!("permission")),
+      "pending" => Some(play!("pending")),
+      _ => None,
+  }
+
+-- A stand-in, its first line pointing at `shell`.
+pub standin : &str -> &str -> String
+standin name shell = rust
+  let text = match name {
+      "claude" => include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/spec/standin/claude")),
+      _ => include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/spec/standin/vagent")),
+  };
+  let body = text.split_once('\n').map(|(_, rest)| rest).unwrap_or("");
+  format!("#!{shell}\n{body}")
+
+-- The bash on PATH (the stand-ins read keys one at a time), else /bin/sh.
+pub shell_on_path : String
+shell_on_path = rust
+  std::env::var_os("PATH")
+      .and_then(|p| std::env::split_paths(&p).map(|d| d.join("bash")).find(|b| b.is_file()))
+      .map(|b| b.to_string_lossy().to_string())
+      .unwrap_or_else(|| "/bin/sh".to_string())
+
+-- `args` with the variables replaced, the longest name first ($S12 before $S1).
+pub substituted : &BTreeMap String String -> &[String] -> Vec String
+substituted vars args = rust
+  let mut names: Vec<&String> = vars.keys().collect();
+  names.sort_by_key(|n| std::cmp::Reverse(n.len()));
+  args.iter()
+      .map(|a| names.iter().fold(a.clone(), |acc, n| acc.replace(&format!("${n}"), &vars[*n])))
+      .collect()
+
+-- A free loopback port: TCP for the graph, UDP for the mesh (QUIC).
+free_port : bool -> Result u16 String
+free_port udp = rust
+  if udp {
+      std::net::UdpSocket::bind("127.0.0.1:0").and_then(|s| s.local_addr()).map(|a| a.port()).map_err(|e| format!("a free UDP port: {e}"))
+  } else {
+      std::net::TcpListener::bind("127.0.0.1:0").and_then(|s| s.local_addr()).map(|a| a.port()).map_err(|e| format!("a free TCP port: {e}"))
+  }
+
+-- `vpilot ARGS`, run to its end: stdout, or the failure with stderr.
+pub ran : &str -> &[String] -> Result String String
+ran exe args = rust
+  let out = std::process::Command::new(exe)
+      .args(args)
+      .stdin(std::process::Stdio::null())
+      .output()
+      .map_err(|e| format!("running {exe}: {e}"))?;
+  let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+  if out.status.success() {
+      Ok(stdout)
+  } else {
+      Err(format!("vpilot {}: {}: {}{}", args.join(" "), out.status, String::from_utf8_lossy(&out.stderr).trim(), stdout))
+  }
+
+-- The scratch root made: the stand-ins, the script, the mesh's directories
+-- (each pinning both nodes, one cookie); the daemon started on it.
+started : &Pilot -> &str -> Result () String
+started p fixture = rust
+  use std::os::unix::fs::PermissionsExt;
+  let (name, mesh) = match fixture.split_once('+') {
+      Some((n, "mesh")) => (n, true),
+      Some((_, other)) => return Err(format!("fixture {fixture}: no option {other}")),
+      None => (fixture, false),
+  };
+  let play = play_of(name).ok_or_else(|| format!("no fixture {name} (spec/play/{name}.play)"))?;
+  let mut lab = p.lab.lock().map_err(|_| "the lab's lock".to_string())?;
+  static ROOTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+  let n = ROOTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+  let base = option_env!("CARGO_TARGET_TMPDIR").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
+  let root = base.join(format!("vpilot-bdd-{}-{n}", std::process::id()));
+  let _ = std::fs::remove_dir_all(&root);
+  let at = |rel: &str| root.join(rel).to_string_lossy().to_string();
+  if at("run/hook.sock").len() > 100 {
+      return Err(format!("{}: too long a path for a Unix socket; set TMPDIR shorter", at("run/hook.sock")));
+  }
+  for d in ["bin", "run", "state", "work", "play", "mesh-d", "mesh-c"] {
+      std::fs::create_dir_all(root.join(d)).map_err(|e| format!("{}: {e}", at(d)))?;
+  }
+  let shell = shell_on_path();
+  for b in ["claude", "vagent"] {
+      let path = root.join("bin").join(b);
+      std::fs::write(&path, standin(b, &shell)).map_err(|e| format!("{}: {e}", path.display()))?;
+      std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).map_err(|e| format!("{}: {e}", path.display()))?;
+  }
+  std::fs::write(root.join("play/script"), play).map_err(|e| format!("the script: {e}"))?;
+  std::fs::write(root.join("play/log"), "").map_err(|e| format!("the play log: {e}"))?;
+  let graph = format!("127.0.0.1:{}", free_port(false)?);
+  let mut args: Vec<String> = [
+      "daemon", "--socket", &at("run/api.sock"), "--hook-socket", &at("run/hook.sock"),
+      "--claude", &at("bin/claude"), "--vagent", &at("bin/vagent"),
+      "--state-dir", &at("state"), "--runtime-dir", &at("run"), "--facts", &at("state/facts.jsonl"),
+      "--graph", &at("state/graph"), "--graph-listen", &graph, "--graph-token", &at("run/graph.token"),
+      "--host", "bdd",
+  ].iter().map(|s| s.to_string()).collect();
+  let mut vars = BTreeMap::new();
+  if mesh {
+      let cookie = "a-bdd-cookie-of-thirty-two-bytes-or-more";
+      let mut pins = String::new();
+      for d in ["mesh-d", "mesh-c"] {
+          std::fs::write(root.join(d).join("cookie"), cookie).map_err(|e| format!("the cookie: {e}"))?;
+          std::fs::write(root.join(d).join("operators"), "").map_err(|e| format!("the operators: {e}"))?;
+          let id = ran(&p.exe, &["--mesh-dir".to_string(), at(d), "mesh-id".to_string()])?;
+          pins.push_str(&format!("{} {d}\n", id.split_whitespace().next().unwrap_or("")));
+      }
+      for d in ["mesh-d", "mesh-c"] {
+          std::fs::write(root.join(d).join("peers"), &pins).map_err(|e| format!("the peers: {e}"))?;
+      }
+      let addr = format!("127.0.0.1:{}", free_port(true)?);
+      args.extend(["--mesh-listen".to_string(), addr.clone(), "--mesh-dir".to_string(), at("mesh-d")]);
+      vars.insert("MESH".to_string(), addr);
+  }
+  let log = std::fs::File::create(root.join("daemon.log")).map_err(|e| format!("the daemon's log: {e}"))?;
+  let child = std::process::Command::new(&p.exe)
+      .args(&args)
+      .env("VPILOT_PLAY", at("play/script"))
+      .env("VPILOT_PLAY_LOG", at("play/log"))
+      .env("VPILOT_PLAY_DIR", at("play"))
+      .stdin(std::process::Stdio::null())
+      .stdout(log.try_clone().map_err(|e| format!("the daemon's log: {e}"))?)
+      .stderr(log)
+      .spawn()
+      .map_err(|e| format!("starting the daemon: {e}"))?;
+  vars.insert("ROOT".to_string(), at(""));
+  vars.insert("WORK".to_string(), at("work"));
+  lab.root = at("");
+  lab.mesh = mesh;
+  lab.graph = graph;
+  lab.daemon = Some(child);
+  lab.vars = vars;
+  Ok(())
+
+-- Whether the daemon is up: its socket answers, its graph's token is written
+-- (and, with a mesh, it says it serves it).
+ready : &Pilot -> Result () String
+ready p = rust
+  let mut lab = p.lab.lock().map_err(|_| "the lab's lock".to_string())?;
+  let root = std::path::PathBuf::from(&lab.root);
+  if let Some(child) = lab.daemon.as_mut() {
+      if let Ok(Some(status)) = child.try_wait() {
+          let log = std::fs::read_to_string(root.join("daemon.log")).unwrap_or_default();
+          return Err(format!("the daemon exited ({status}):\n{log}"));
+      }
+  }
+  std::os::unix::net::UnixStream::connect(root.join("run/api.sock")).map_err(|e| format!("the daemon's socket: {e}"))?;
+  let token = std::fs::read_to_string(root.join("run/graph.token")).unwrap_or_default();
+  if token.trim().is_empty() {
+      return Err("the graph's token is not written yet".to_string());
+  }
+  if lab.mesh {
+      let log = std::fs::read_to_string(root.join("daemon.log")).unwrap_or_default();
+      if !log.contains("mesh") {
+          return Err(format!("the mesh is not served yet:\n{log}"));
+      }
+  }
+  Ok(())
+
+-- The daemon interrupted (SIGINT: it stops its sessions and removes its
+-- sockets); Ok once it has gone.
+interrupted : &Pilot -> Result () String
+interrupted p = rust
+  let mut lab = p.lab.lock().map_err(|_| "the lab's lock".to_string())?;
+  match lab.daemon.as_mut() {
+      Some(child) => {
+          // SAFETY: kill(2) on our own child's pid.
+          unsafe { libc::kill(child.id() as i32, libc::SIGINT) };
+          Ok(())
+      }
+      None => Ok(()),
+  }
+
+gone : &Pilot -> Result () String
+gone p = rust
+  let mut lab = p.lab.lock().map_err(|_| "the lab's lock".to_string())?;
+  match lab.daemon.as_mut().map(|c| c.try_wait()) {
+      Some(Ok(None)) => Err("the daemon is still there".to_string()),
+      _ => Ok(()),
+  }
+
+-- Whatever is left: the daemon killed and reaped, the root removed.
+cleared : &Pilot -> Effect () Never HNil
+cleared p = rust
+  if let Ok(mut lab) = p.lab.lock() {
+      if let Some(mut child) = lab.daemon.take() {
+          if let Ok(None) = child.try_wait() {
+              let _ = child.kill();
+          }
+          let _ = child.wait();
+      }
+      if std::env::var_os("VPILOT_BDD_KEEP").is_none() && !lab.root.is_empty() {
+          let _ = std::fs::remove_dir_all(&lab.root);
+      }
+      lab.vars.clear();
+  }
+  succeed(())
+
+-- A command line for the daemon: the client's options first.
+pub client_args : &Pilot -> &[String] -> Result (Vec String) String
+client_args p args = rust
+  let lab = p.lab.lock().map_err(|_| "the lab's lock".to_string())?;
+  if lab.root.is_empty() {
+      return Err("no fixture is running".to_string());
+  }
+  let at = |rel: &str| format!("{}{rel}", lab.root);
+  let mut out: Vec<String> = vec!["--socket".into(), at("run/api.sock"), "--graph-listen".into(), lab.graph.clone(), "--graph-token".into(), at("run/graph.token")];
+  if args.iter().any(|a| a == "--remote") {
+      out.extend(["--mesh-dir".to_string(), at("mesh-c")]);
+  }
+  out.extend(substituted(&lab.vars, args));
+  Ok(out)
+
+-- A started session's id bound: $S, and $S1, $S2, … in order.
+bound : &Pilot -> &[String] -> &str -> ()
+bound p args out = rust
+  if args.first().map(String::as_str) != Some("start") {
+      return;
+  }
+  let id = serde_json::from_str::<serde_json::Value>(out.trim()).ok().and_then(|v| v["id"].as_str().map(str::to_string));
+  if let (Some(id), Ok(mut lab)) = (id, p.lab.lock()) {
+      let n = lab.vars.keys().filter(|k| k.starts_with('S')).count();
+      lab.vars.insert(format!("S{}", n.max(1)), id.clone());
+      lab.vars.insert("S".to_string(), id);
+  }
+
+-- `vpilot ARGS` against the fixture's daemon.
+pub called : &Pilot -> &[String] -> Result String String
+called p args =
+  full = (client_args p args)?
+  out = (ran (&p.exe) (&full))?
+  bound p args (&out)
+  Ok out
+
+-- What the stand-ins were typed and did, and the daemon's log.
+dump : &Pilot -> Result String String
+dump p = rust
+  let lab = p.lab.lock().map_err(|_| "the lab's lock".to_string())?;
+  let read = |rel: &str| std::fs::read_to_string(format!("{}{rel}", lab.root)).unwrap_or_default();
+  Ok(format!("--- play\n{}--- daemon\n{}", read("play/log"), read("daemon.log")))
+
+done : given <A: Send + 'static> Result A String -> Effect A BddError HNil
+done r =
+  | r is Ok a  = succeed a
+  | r is Err e = fail $ BddError::Failed e
+
+
+-- The daemon up, polled.
+up : Pilot -> Effect () BddError HNil
+up p = Effect::retry (move \-> ready_now (p.clone ())) ((Schedule::spaced (Duration::from_millis 100)).intersect (Schedule::recurs (READY_MS / 100)))
+
+ready_now : Pilot -> Effect () BddError HNil
+ready_now p = suspend $ move \-> done (ready (&p))
+
+-- The daemon gone, polled.
+down : Pilot -> Effect () BddError HNil
+down p = Effect::retry (move \-> gone_now (p.clone ())) ((Schedule::spaced (Duration::from_millis 100)).intersect (Schedule::recurs (GONE_MS / 100)))
+
+gone_now : Pilot -> Effect () BddError HNil
+gone_now p = suspend $ move \-> done (gone (&p))
+
+pilot_start : Pilot -> String -> Effect () BddError HNil
+pilot_start p fixture =
+  p2 = p.clone ()
+  (suspend $ move \-> done (started (&p) (&fixture))).flat_map (move \_ -> up (p2.clone ()))
+
+pilot_stop : Pilot -> Effect () Never HNil
+pilot_stop p =
+  p2 = p.clone ()
+  p3 = p.clone ()
+  waited = (suspend $ move \-> done (interrupted (&p))).flat_map (move \_ -> down (p2.clone ()))
+  (waited.catch (\_ -> succeed (()))).flat_map (move \_ -> suspend (move \-> cleared (&p3)))
+
+pilot_act : Pilot -> Action -> Effect String BddError HNil
+pilot_act p a = suspend $ move \->
+  | a is Action::Cli args = done (called (&p) (&args))
+  | _                     = fail $ BddError::Unsupported "{a | ?}: vpilot is driven by its command line"
+
+pilot_query : Pilot -> Query -> Effect String BddError HNil
+pilot_query p q = suspend $ move \->
+  | q is Query::Output args = done (called (&p) (&args))
+  | q is Query::Facts what  =
+    mut args = ["graph".to_string ()].to_vec ()
+    args.extend (what.iter ().cloned ())
+    done (called (&p) (&args))
+  | q is Query::Dump        = done (dump (&p))
+
+instance Driver Pilot
+  start : &Self -> String -> Effect () BddError HNil
+  start it fixture = pilot_start (it.clone ()) fixture
+
+  stop : &Self -> Effect () Never HNil
+  stop it = pilot_stop (it.clone ())
+
+  act : &Self -> Action -> Effect String BddError HNil
+  act it a = pilot_act (it.clone ()) a
+
+  query : &Self -> Query -> Effect String BddError HNil
+  query it q = pilot_query (it.clone ()) q
+
+  advance : &Self -> u64 -> Effect () BddError HNil
+  advance _it _ms = fail (BddError::Unsupported ("advance: vpilot runs on real time".to_string ()))
+
+  snapshot : &Self -> String -> Effect () BddError HNil
+  snapshot _it _path = fail (BddError::Unsupported ("snapshot: vpilot has no pixels; query its screen".to_string ()))
+
+test "variables: the longest name first, every occurrence"
+  mut vars = BTreeMap::new ()
+  vars.insert ("S".to_string ()) ("v1-1".to_string ())
+  vars.insert ("S1".to_string ()) ("v1-1".to_string ())
+  vars.insert ("S2".to_string ()) ("v1-2".to_string ())
+  got = substituted (&vars) (&["send".to_string (), "$S2".to_string (), "$S and $S1".to_string ()])
+  assert_eq! \-> got \-> ["send".to_string (), "v1-2".to_string (), "v1-1 and v1-1".to_string ()].to_vec ()
+
+test "a stand-in's first line is the shell given"
+  text = standin "claude" "/x/bash"
+  assert! \-> text.starts_with "#!/x/bash\n# A stand-in for `claude`"
+  assert! \-> (standin "vagent" "/bin/sh").contains "exit 255"
+
+test "every fixture has its script, and no other name does"
+  assert! \-> ["idle", "permission", "pending"].iter ().all (\n -> (play_of n).is_some ())
+  assert! \-> (play_of "nope").is_none ()

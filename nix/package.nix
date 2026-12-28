@@ -4,6 +4,7 @@
   lib,
   rustPlatform,
   aws-lc,
+  bash,
   pkg-config,
   # The git revision `vpilot --version` prints after the version ("": none).
   rev ? "",
@@ -15,7 +16,7 @@ in
     inherit (manifest) version;
     src = lib.fileset.toSource {
       root = ../.;
-      fileset = lib.fileset.unions [../Cargo.toml ../Cargo.lock ../build.rs ../src];
+      fileset = lib.fileset.unions [../Cargo.toml ../Cargo.lock ../build.rs ../src ../spec ../tests];
     };
     cargoLock = {
       lockFile = ../Cargo.lock;
@@ -29,8 +30,12 @@ in
     buildInputs = [aws-lc];
     # The tests are the Voltaic `test` blocks: the pure core against recorded
     # screens, hooks and transcripts, and whole sessions against a scripted
-    # terminal. Nothing starts claude.
+    # terminal; and the BDD tree (tests/bdd.rs, spec/): the interaction
+    # model's lint, and scenarios that run this binary's daemon with stand-in
+    # claude and vagent scripts (bash, which reads their keys one at a time).
+    # Nothing starts claude.
     doCheck = true;
+    nativeCheckInputs = [bash];
     env.VPILOT_GIT_REV = rev;
     meta = {
       inherit (manifest) description;
