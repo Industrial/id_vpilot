@@ -136,13 +136,18 @@ started p fixture = rust
   let mut lab = p.lab.lock().map_err(|_| "the lab's lock".to_string())?;
   static ROOTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
   let n = ROOTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-  let base = option_env!("CARGO_TARGET_TMPDIR").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
-  let root = base.join(format!("vpilot-bdd-{}-{n}", std::process::id()));
+  // The scratch root: cargo's temporary directory for this test, else
+  // $TMPDIR, else /tmp, whichever first keeps the sockets' paths within
+  // what a Unix socket takes (108 bytes).
+  let name = format!("vpilot-bdd-{}-{n}", std::process::id());
+  let bases: Vec<std::path::PathBuf> = option_env!("CARGO_TARGET_TMPDIR").map(std::path::PathBuf::from).into_iter().chain([std::env::temp_dir(), std::path::PathBuf::from("/tmp")]).collect();
+  let root = bases
+      .iter()
+      .map(|b| b.join(&name))
+      .find(|r| r.join("run/hook.sock").to_string_lossy().len() <= 100)
+      .ok_or_else(|| format!("no directory short enough for the daemon's sockets among {bases:?}"))?;
   let _ = std::fs::remove_dir_all(&root);
   let at = |rel: &str| root.join(rel).to_string_lossy().to_string();
-  if at("run/hook.sock").len() > 100 {
-      return Err(format!("{}: too long a path for a Unix socket; set TMPDIR shorter", at("run/hook.sock")));
-  }
   for d in ["bin", "run", "state", "work", "play", "mesh-d", "mesh-c"] {
       std::fs::create_dir_all(root.join(d)).map_err(|e| format!("{}: {e}", at(d)))?;
   }
