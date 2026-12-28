@@ -1,0 +1,50 @@
+-- Steps, briefly, for vpilot's scenarios (spec/features/*.vlt), over
+-- id_vbdd's tree. A model id is written `id`, or `id@state` for an entry with
+-- states (spec/model.vlt). Arguments go to `vpilot` through the Driver
+-- (spec/driver.vlt), which replaces $S, $WORK, $ROOT and $MESH in them.
+
+import id_vbdd::tree::{Expect, Hit, Step, dump, graph, hit, hit_in, run_cli, run_query, then, when_all}
+
+-- The prompt the permission scripts expect (spec/play/permission.play, pending.play).
+pub const PROMPT : &str = "Use the Bash tool to run: touch probe.txt"
+
+-- `id` or `id@state`, as hits.
+pub hits : &[&str] -> Vec Hit
+hits ids = (ids.iter ().map (\i -> hit_of i)).collect ()
+
+pub hit_of : &str -> Hit
+hit_of i =
+  (id, state) = (i.split_once '@').unwrap_or ((i, ""))
+  | state.is_empty () = hit id
+  | _                 = hit_in id state
+
+-- `vpilot ARGS`, which must succeed, exercising these model ids.
+pub act : &[&str] -> &[&str] -> Step
+act ids args = when_all (hits ids) (run_cli args)
+
+-- `vpilot ARGS`, which must fail (a refusal), exercising these model ids;
+-- `then output …` reads what it said.
+pub refused : &[&str] -> &[&str] -> Step
+refused ids args =
+  mut all = ["!"].to_vec ()
+  all.extend_from_slice args
+  when_all (hits ids) (run_cli (&all))
+
+-- `vpilot ARGS` run now, and what its output must satisfy.
+pub shows : &[&str] -> Expect -> Step
+shows args e = then (run_query args) e
+
+-- `vpilot graph WHAT`, and what it must satisfy.
+pub facts : &[&str] -> Expect -> Step
+facts what e = then (graph what) e
+
+-- What the stand-ins were typed and did, the facts the daemon wrote, and its log.
+pub played : Expect -> Step
+played e = then (dump ()) e
+
+test "ids with a state become hits in that state"
+  assert! \-> hits (&["api.send@idle", "cli.ls"]) == [hit_in "api.send" "idle", hit "cli.ls"].to_vec ()
+
+test "a refusal is the act's arguments after a bang"
+  st = refused (&["cli.stop"]) (&["stop", "nope"])
+  assert! \-> st == when_all ([hit "cli.stop"].to_vec ()) (run_cli (&["!", "stop", "nope"]))

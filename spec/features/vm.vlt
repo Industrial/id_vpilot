@@ -1,0 +1,23 @@
+-- Area: vm. Sessions in a vagent VM slot: started, failing, relayed hooks.
+
+import id_vbdd::tree::{Feature, Scenario, contains, feature, given_fixture, lacks, rule, scenario}
+
+import crate::steps::{act, played, shows}
+
+-- A VM session whose vagent never brings its VM up.
+vm_fails : Scenario
+vm_fails =
+  steps = [
+    given_fixture "idle",
+    act (&["cli.start", "api.start", "cli.flag.slot", "cli.flag.branch", "cli.flag.repo"]) (&["start", "--slot", "1", "--branch", "bdd-probe", "--repo", "https://example.invalid/r.git"]),
+    played (contains "vagent run --slot 1 --branch bdd-probe --repo https://example.invalid/r.git --tty"),
+    shows (&["ls"]) (lacks "\tstarting\t"),
+  ].to_vec ()
+  scenario "vagent-fails" "a VM session whose vagent fails ends, and vagent was asked for the slot and branch" steps
+
+pub area : Feature
+area =
+  rules = [
+    rule "start" "A VM session starts through vagent" ([vm_fails ()].to_vec ()),
+  ].to_vec ()
+  feature "vm" "Sessions in a vagent VM slot" rules

@@ -27,22 +27,74 @@ fn main() {
         }
     }
 
-    // The BDD tree (spec/*.vlt: the interaction model, its lint, the Driver,
-    // the scenarios), for tests/bdd.rs.
-    let spec = std::path::Path::new(&out).join("spec");
-    let _ = std::fs::create_dir_all(&spec);
-    match voltaic_driver::compile_dir("spec".as_ref(), &spec) {
+    // The BDD tree, for tests/bdd.rs and tests/vbdd.rs: spec/*.vlt (the
+    // interaction model, its lint, the Driver, the suite), one file per area
+    // in spec/features/, and the change files in changes/. Each of the last
+    // two gets a `mod.rs` of its modules, so an area or a change is a file.
+    let out = std::path::Path::new(&out);
+    compile_spec("spec", &out.join("spec"));
+    compile_spec("spec/features", &out.join("spec/features"));
+    compile_spec("changes", &out.join("changes"));
+    listed("spec/features", &out.join("spec/features"), "", None);
+    listed("changes", &out.join("changes"), "c_", Some("change"));
+}
+
+fn compile_spec(dir: &str, into: &std::path::Path) {
+    let _ = std::fs::create_dir_all(into);
+    println!("cargo::rerun-if-changed={dir}");
+    if !std::path::Path::new(dir).is_dir() {
+        return;
+    }
+    match voltaic_driver::compile_dir(dir.as_ref(), into) {
         Ok(compiled) => {
             for directive in compiled.rerun_directives() {
                 println!("{directive}");
             }
-            println!("cargo::rerun-if-changed=spec");
         }
         Err(diagnostics) => {
             eprint!("{}", voltaic_diag::render(&diagnostics, true));
             std::process::exit(1);
         }
     }
+}
+
+/// `into/mod.rs`: `pub mod PREFIXNAME { include!("NAME.rs"); }` for each
+/// `dir/NAME.vlt` (dashes as underscores), in name order; with `each`, also
+/// `pub fn all()`: every module's `each()`, in that order (the change files).
+fn listed(dir: &str, into: &std::path::Path, prefix: &str, each: Option<&str>) {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .filter_map(|e| e.ok())
+                .filter_map(|e| e.file_name().to_str().map(str::to_string))
+                .filter_map(|n| n.strip_suffix(".vlt").map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    let module = |n: &String| format!("{prefix}{}", n.replace('-', "_"));
+    let mut text: String = names
+        .iter()
+        .map(|n| {
+            let rs = into.join(format!("{n}.rs"));
+            format!(
+                "pub mod {} {{\n    include!({:?});\n}}\n",
+                module(n),
+                rs.display().to_string()
+            )
+        })
+        .collect();
+    if let Some(each) = each {
+        let calls: Vec<String> = names
+            .iter()
+            .map(|n| format!("{}::{each}()", module(n)))
+            .collect();
+        text.push_str(&format!(
+            "pub fn all() -> Vec<id_vbdd::change::Change> {{\n    vec![{}]\n}}\n",
+            calls.join(", ")
+        ));
+    }
+    std::fs::write(into.join("mod.rs"), text).expect("OUT_DIR is writable");
 }
 
 fn git_rev() -> Option<String> {

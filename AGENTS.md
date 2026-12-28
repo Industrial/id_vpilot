@@ -34,11 +34,14 @@ transcript. The other subcommands are clients of its Unix-socket API.
 | `src/fixtures/` | Screens, hook events and transcripts recorded from Claude Code 2.1.330 (paths anonymised) |
 | `spec/model.vlt` | The interaction model: every way into vpilot (subcommands, options, graph queries, API requests, hook events, graph facts, screens, mesh procedures), one entry each |
 | `spec/lint.vlt` | The model against the sources: a missing or stale entry fails the tests |
-| `spec/bdd.vlt` | The BDD types, Driver capability, runner and coverage (DESIGN §2), until id_vbdd v0.1.0 replaces them |
-| `spec/driver.vlt` | The vpilot Driver: the built binary against a throwaway daemon with stand-in `claude` and `vagent` |
+| `spec/driver.vlt` | The vpilot Driver, an implementation of id_vbdd's `Driver` (and its factory): the built binary against a throwaway daemon with stand-in `claude` and `vagent` |
 | `spec/standin/`, `spec/play/` | The stand-ins (shell), and the scripts they play |
-| `spec/scenarios.vlt` | The scenario tree, run with the Driver; prints e2e coverage |
-| `tests/bdd.rs` | `include!`s of the generated spec Rust (feature `graph` only) |
+| `spec/steps.vlt` | Step helpers over id_vbdd's tree: `act`, `refused`, `shows`, `facts`, `played`; `id@state` hits |
+| `spec/features/AREA.vlt` | The scenario tree, one file per area (lifecycle, permissions, stop, turns, branch, dialogs, facts, vm, remote, cli); each exports `area` |
+| `spec/suite.vlt` | The suite (model, areas, changes, drivers): one line per area; the runner's main |
+| `changes/` | Change files (`NNNN-slug.vlt`); build.rs compiles them all, no list to edit |
+| `tests/bdd.rs` | The spec's own tests: the lint, the Driver, the steps, the suite as written (feature `graph` only) |
+| `tests/vbdd.rs` | The scenario runner (harness = false): the whole tree, or `-- vbdd ARGS` (feature `graph` only) |
 | `src/lib.rs`, `src/main.rs` | `include!`s of the generated Rust, and the entry point |
 | `build.rs` | Compiles `src/*.vlt` into `OUT_DIR` with `voltaic-driver` |
 | `nix/package.nix`, `nix/module.nix`, `nix/test.nix` | The package (from `Cargo.lock` alone), the user service, its VM test |
@@ -53,7 +56,14 @@ devenv shell -- check       # fmt, clippy -D warnings, tests (under coverage), c
 devenv shell -- coverage    # the tests under cargo-llvm-cov: target/coverage/table.md, the gate
 devenv shell -- check-nix   # alejandra, nix flake check (package with tests, VM test)
 devenv test                 # both: the CI gate
+devenv shell -- bdd         # the scenarios (CI job `bdd`): report, coverage; fails on FAIL or XPASS
+devenv shell -- bdd ARGS    # id_vbdd's `vbdd ARGS`: run --filter ID, coverage, tree, change new SLUG
 ```
+
+The BDD tree is id_vbdd's ([Industrial/id_vbdd](https://github.com/Industrial/id_vbdd), a
+tag-pinned git dev-dependency in the graph block). A new area is a file in `spec/features/` and one
+line in `spec/suite.vlt`'s list; a new change is a file in `changes/`. Every `when` names the model
+ids it exercises. e2e coverage of the model is reported and not yet gated (Phase C gates it at 100%).
 
 Line coverage is gated (`bin/coverage`, the CI job `coverage`, feature
 `graph`): the gate is the last baseline rounded down, so it cannot drop; the

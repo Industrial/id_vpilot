@@ -1,0 +1,54 @@
+-- Area: permissions. A tool's permission prompt: offered, answered (allow,
+-- deny, always), and what the graph records of it.
+
+import id_vbdd::tree::{Feature, Scenario, contains, feature, given_fixture, lacks, rule, scenario}
+
+import crate::steps::{PROMPT, act, facts, played, shows}
+
+-- A session started, prompted, stopped at its permission prompt, the prompt
+-- allowed, the reply read, the session stopped.
+allowed : Scenario
+allowed =
+  steps = [
+    given_fixture "permission",
+    act (&["cli.start", "api.start", "cli.flag.socket", "hook.SessionStart", "screen.ready@starting", "graph.session_started"]) (&["start", "$WORK"]),
+    shows (&["ls"]) (contains "\tidle\t"),
+    act (&["cli.ls", "api.list"]) (&["ls"]),
+    facts (&["sessions"]) (contains "\"backend\":\"host\""),
+    facts (&["sessions"]) (contains "vpilot-bdd-"),
+    act (&["cli.send", "api.send@idle", "hook.UserPromptSubmit", "hook.PreToolUse", "hook.PermissionRequest", "screen.permission", "graph.turn_started", "graph.said", "graph.prompted", "graph.mode_set", "graph.model_set", "graph.permission_requested", "graph.permission_offered"]) (&["send", "$S", PROMPT]),
+    shows (&["ls"]) (contains "\tawaiting-permission\t"),
+    act (&["cli.screen", "api.screen"]) (&["screen", "$S"]),
+    shows (&["screen", "$S"]) (contains "Do you want to proceed?"),
+    facts (&["permissions", "$S"]) (contains "touch probe.txt"),
+    facts (&["permissions", "$S"]) (contains "touch *"),
+    act (&["cli.answer", "api.answer@awaiting-permission", "graph.permission_answered", "hook.PostToolUse", "hook.Stop", "screen.ready@running", "graph.turn_ended"]) (&["answer", "$S", "allow"]),
+    shows (&["ls"]) (contains "\tidle\t"),
+    act (&["cli.graph", "cli.graph.permissions", "cli.flag.graph-listen", "cli.flag.graph-token"]) (&["graph", "permissions", "$S"]),
+    facts (&["permissions", "$S"]) (contains "\"allowed\":true"),
+    act (&["cli.graph.turns"]) (&["graph", "turns", "$S"]),
+    facts (&["turns", "$S"]) (contains PROMPT),
+    facts (&["turns", "$S"]) (contains "Created probe.txt."),
+    act (&["cli.graph.sessions"]) (&["graph", "sessions"]),
+    facts (&["sessions"]) (contains "\"permission_mode\":\"default\""),
+    facts (&["sessions"]) (contains "\"model\":\"claude-haiku-5-5\""),
+    act (&["cli.graph.messages"]) (&["graph", "messages", "$S"]),
+    facts (&["messages", "$S"]) (contains "\"role\":\"user\""),
+    facts (&["messages", "$S"]) (contains "\"text\":\"Created probe.txt.\""),
+    facts (&["turns", "$S"]) (contains "\"turn\":\"u-1\""),
+    played (contains "got Use the Bash tool"),
+    played (contains "got <enter>"),
+    played (lacks "mismatch"),
+    act (&["cli.stop", "api.stop@idle", "hook.SessionEnd", "graph.session_ended"]) (&["stop", "$S"]),
+    played (contains "got /exit"),
+    played (contains "exit 0"),
+    facts (&["sessions"]) (contains "\"ended\":\"prompt_input_exit\""),
+  ].to_vec ()
+  scenario "allow" "a permission prompt allowed: the tool runs, the turn ends with its reply" steps
+
+pub area : Feature
+area =
+  rules = [
+    rule "answer" "An answer to a permission prompt reaches claude and the graph" ([allowed ()].to_vec ()),
+  ].to_vec ()
+  feature "permissions" "A tool's permission prompt, offered and answered" rules

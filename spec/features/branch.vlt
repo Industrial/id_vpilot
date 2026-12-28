@@ -1,0 +1,8 @@
+-- Area: branch. Branching a session: fork, resume, retry and edit.
+-- No scenarios yet: the Phase B session for this area writes them (the
+-- uncovered pairs listed under "branch" in the B0 report are its work list).
+
+import id_vbdd::tree::{Feature, feature}
+
+pub area : Feature
+area = feature "branch" "Fork, resume, retry and edit" (Vec::new ())

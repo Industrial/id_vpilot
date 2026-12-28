@@ -12,7 +12,7 @@ set -euo pipefail
 root=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
 work=$(mktemp -d "${TMPDIR:-/tmp}/id_vpilot-crates-io.XXXXXX")
 trap 'rm -rf "$work"' EXIT
-cp -r "$root/src" "$root/spec" "$root/tests" "$root/build.rs" "$root/Cargo.lock" "$root/README.md" "$root/LICENSE" "$root/CHANGELOG.md" "$work/"
+cp -r "$root/src" "$root/spec" "$root/changes" "$root/tests" "$root/build.rs" "$root/Cargo.lock" "$root/README.md" "$root/LICENSE" "$root/CHANGELOG.md" "$work/"
 sed '/^# >>> graph/,/^# <<< graph/d' "$root/Cargo.toml" >"$work/Cargo.toml"
 if grep -q 'git = ' "$work/Cargo.toml"; then
   echo "bin/crates-io: a git dependency outside the graph block" >&2

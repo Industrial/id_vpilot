@@ -1,0 +1,34 @@
+-- Area: stop. Stopping and interrupting a session in each state it can be in.
+
+import id_vbdd::tree::{Feature, Scenario, contains, feature, given_fixture, lacks, rule, scenario}
+
+import crate::steps::{PROMPT, act, facts, played, shows}
+
+-- #45: a stop at a pending permission prompt interrupts first (Esc) and
+-- never answers it; the request is left abandoned.
+abandoned : Scenario
+abandoned =
+  steps = [
+    given_fixture "pending",
+    act (&["cli.start", "api.start"]) (&["start", "$WORK"]),
+    shows (&["ls"]) (contains "\tidle\t"),
+    act (&["cli.send", "api.send@idle", "hook.PermissionRequest"]) (&["send", "$S", PROMPT]),
+    shows (&["ls"]) (contains "\tawaiting-permission\t"),
+    act (&["cli.stop", "api.stop@awaiting-permission", "graph.session_ended", "graph.turn_interrupted"]) (&["stop", "$S"]),
+    played (contains "got <esc>"),
+    played (contains "got /exit"),
+    played (lacks "got <enter>"),
+    played (lacks "mismatch"),
+    facts (&["permissions", "$S"]) (contains "\"status\":\"abandoned\""),
+    facts (&["permissions", "$S"]) (contains "\"allowed\":null"),
+    facts (&["turns", "$S"]) (contains "\"outcome\":\"interrupted\""),
+    shows (&["ls"]) (lacks "awaiting-permission"),
+  ].to_vec ()
+  scenario "pending-prompt" "a stop at a pending permission prompt is Esc first, and the prompt is abandoned" steps
+
+pub area : Feature
+area =
+  rules = [
+    rule "permission" "A stop at a permission prompt never answers it" ([abandoned ()].to_vec ()),
+  ].to_vec ()
+  feature "stop" "Stopping and interrupting a session" rules

@@ -1,0 +1,8 @@
+-- Area: cli. The command line itself: help, version, hook, mesh-id, the daemon's options.
+-- No scenarios yet: the Phase B session for this area writes them (the
+-- uncovered pairs listed under "cli" in the B0 report are its work list).
+
+import id_vbdd::tree::{Feature, feature}
+
+pub area : Feature
+area = feature "cli" "The command line" (Vec::new ())

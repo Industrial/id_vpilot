@@ -1,0 +1,27 @@
+-- Area: remote. Another host's daemon over id_effect's mesh: reads, signed
+-- acts, queries and watches.
+
+import id_vbdd::tree::{Feature, Scenario, contains, feature, given_fixture, rule, scenario}
+
+import crate::steps::{act, shows}
+
+-- `ls` on another host's daemon over the mesh (loopback, pinned nodes, one
+-- cookie): a read needs no signature.
+remote_ls : Scenario
+remote_ls =
+  steps = [
+    given_fixture "idle+mesh",
+    act (&["cli.start", "api.start"]) (&["start", "$WORK"]),
+    shows (&["ls"]) (contains "\tidle\t"),
+    shows (&["--remote", "$MESH", "ls"]) (contains "bdd/v"),
+    shows (&["--remote", "$MESH", "ls"]) (contains "\tidle\t"),
+    act (&["cli.flag.remote", "cli.flag.mesh-dir", "cli.ls", "mesh.hello", "mesh.read", "api.list"]) (&["--remote", "$MESH", "ls"]),
+  ].to_vec ()
+  scenario "remote-ls" "ls over a loopback mesh lists the daemon's sessions by HOST/ID" steps
+
+pub area : Feature
+area =
+  rules = [
+    rule "read" "A read over the mesh needs no signature" ([remote_ls ()].to_vec ()),
+  ].to_vec ()
+  feature "remote" "Another host's daemon over the mesh" rules
