@@ -597,6 +597,61 @@ remote_graph r what =
     mode = (what.first ().cloned ()).unwrap_or_default ()
     (remote_rows r qs).map (move \all -> crate::store::graph_printed (&mode) (&all))
 
+-- The first `n` changes the remote daemon's `Pilot.watch` gives for `vpilot
+-- graph WHAT`'s (first) query, one JSON line each; a change slower than
+-- WATCH_SECS fails it. The CLI has no watch over the mesh (vatlas is its
+-- client): this is the BDD Driver's.
+pub remote_watched : Remote -> Vec String -> usize -> Effect (Vec String) VpilotError HNil
+remote_watched r what n =
+  | crate::store::graph_queries (&what) is Err e = fail $ Usage e
+  | crate::store::graph_queries (&what) is Ok qs =
+    | (qs.first ()).cloned () is Some q = (connected r).flat_map (move \got -> watched_over got q n)
+    | _                                 = fail $ Usage ("watch: no query".to_string ())
+
+pub const WATCH_SECS : u64 = 10
+
+watched_over : (Node, Arc id_effect_node::SessionPump, String) -> id_effect_graph::Query -> usize -> Effect (Vec String) VpilotError HNil
+watched_over got q n = rust
+  let (node, pump, host) = got;
+  let payload = match serde_json::to_string(&q) {
+      Ok(p) => p,
+      Err(e) => return fail(Usage(format!("a query that is not JSON: {e}"))),
+  };
+  let (n2, h2) = (node.clone(), host.clone());
+  hello(node, host.clone())
+      .flat_map(move |_| {
+          let h3 = h2.clone();
+          n2.rpc
+              .client(service_of(&h2))
+              .subscribe::<String, String, HNil>("Pilot.watch", &payload, None)
+              .map_err(move |e| Io(format!("Pilot.watch on {h3}: {e}")))
+      })
+      .flat_map(move |stream| {
+          let held = Arc::new(tokio::sync::Mutex::new(stream));
+          let h4 = host.clone();
+          id_effect::Stream::unfold_effect((), move |()| {
+              let (held, host) = (held.clone(), h4.clone());
+              id_effect::from_async(move || async move {
+                  match tokio::time::timeout(std::time::Duration::from_secs(WATCH_SECS), held.lock().await.recv()).await {
+                      Err(_) => Err(Io(format!("Pilot.watch on {host}: no change in {WATCH_SECS} s"))),
+                      Ok(None) => Ok(None),
+                      Ok(Some(Err(e))) => Err(Io(format!("Pilot.watch on {host}: {e}"))),
+                      Ok(Some(Ok(s))) => Ok(Some((s, ()))),
+                  }
+              })
+          })
+          .take(n)
+          .run_collect()
+          .flat_map(move |out: Vec<String>| {
+              drop(pump);
+              if out.len() < n {
+                  fail(Io(format!("Pilot.watch on {host}: ended after {} of {n} changes", out.len())))
+              } else {
+                  succeed(out)
+              }
+          })
+      })
+
 -- Each query's rows from the remote daemon's graph, in order.
 pub remote_rows : Remote -> Vec id_effect_graph::Query -> Effect (Vec id_effect_graph::Rows) VpilotError HNil
 remote_rows r qs = (connected r).flat_map (move \got -> rows_over got qs)
@@ -808,8 +863,12 @@ over_the_mesh = rust
       let acted = run(sent(n.clone(), host.clone(), "Pilot.act", act.clone(), true)).await?;
       let again = run(sent(n.clone(), host.clone(), "Pilot.act", act, true)).await?;
       let uid = id_effect_graph::Query::find([id_effect_graph::v("u")]).when(id_effect_graph::edge(id_effect_graph::v("_s"), "uid", id_effect_graph::v("u")));
-      let rows = run(rows_over((n.clone(), pump.clone(), host.clone()), vec![uid])).await?;
-      let uids: Vec<String> = rows[0].rows.iter().map(|r| r.0[0].to_string()).collect();
+      let rows = run(rows_over((n.clone(), pump.clone(), host.clone()), vec![uid.clone()])).await?;
+      let mut uids: Vec<String> = rows[0].rows.iter().map(|r| r.0[0].to_string()).collect();
+      // Pilot.watch of the same query: its first change holds the session.
+      let first = run(watched_over((n.clone(), pump.clone(), host.clone()), uid, 1)).await?;
+      uids.push(format!("watched {}", first.len()));
+      uids.extend(first.into_iter().filter(|c| c.contains("drakkar/v1")).map(|_| "a change with drakkar/v1".to_string()));
       drop(pump);
       let other_cookie = run(connected(Remote { at: addr.clone(), dir: c.clone(), key: String::new() })).await.is_ok();
       let unpinned = run(connected(Remote { at: addr.clone(), dir: e.clone(), key: String::new() })).await.is_ok();
@@ -818,9 +877,9 @@ over_the_mesh = rust
   let _ = std::fs::remove_dir_all(&root);
   got.expect("over the mesh")
 
-test "over the mesh: a pinned node with the cookie reads; only an operator's signed act acts, once; others never get in"
+test "over the mesh: a pinned node with the cookie reads and watches; only an operator's signed act acts, once; others never get in"
   (hi, listed, refused, acted, again, other_cookie, unpinned, uids) = over_the_mesh ()
-  assert_eq! \-> uids \-> ["\"drakkar/v1\"".to_string ()].to_vec ()
+  assert_eq! \-> uids \-> ["\"drakkar/v1\"".to_string (), "watched 1".to_string (), "a change with drakkar/v1".to_string ()].to_vec ()
   assert_eq! \-> hi \-> json!({"host": "drakkar", "node": "vpilot@drakkar"})
   assert_eq! \-> listed \-> json!({"ok": true, "host": "drakkar", "sessions": []})
   assert_eq! \-> refused["ok"] \-> json!(false)

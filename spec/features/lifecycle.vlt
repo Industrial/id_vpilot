@@ -21,9 +21,42 @@ idle =
   ].to_vec ()
   scenario "idle" "a session started, listed idle, and stopped with /exit" steps
 
+-- The daemon started by the scenario with every one of its options, each
+-- then seen at work: the stand-ins it runs, the sockets, directories and
+-- files it is told, the host it names its sessions by.
+options : Scenario
+options =
+  steps = [
+    given_fixture "idle+bare",
+    act (&["cli.daemon", "cli.flag.socket", "cli.flag.hook-socket", "cli.flag.claude", "cli.flag.vagent", "cli.flag.state-dir", "cli.flag.runtime-dir", "cli.flag.facts", "cli.flag.graph", "cli.flag.graph-listen", "cli.flag.graph-token", "cli.flag.host"]) (&["daemon", "--socket", "$ROOT/run/api.sock", "--hook-socket", "$ROOT/run/hook.sock", "--claude", "$ROOT/bin/claude", "--vagent", "$ROOT/bin/vagent", "--state-dir", "$ROOT/state", "--runtime-dir", "$ROOT/run", "--facts", "$ROOT/state/facts.jsonl", "--graph", "$ROOT/state/graph", "--graph-listen", "$GRAPH", "--graph-token", "$ROOT/run/graph.token", "--host", "lab"]),
+    -- --socket: the client reaches it there; --backend host is the default made explicit.
+    act (&["cli.start", "api.start", "cli.flag.backend"]) (&["start", "$WORK", "--backend", "host"]),
+    shows (&["ls"]) (contains "\tidle\thost\t"),
+    -- --claude: the stand-in at that path ran.
+    played (contains "hook SessionStart"),
+    -- --host: the graph (in --graph, served on --graph-listen to the bearer of --graph-token) names the session lab/….
+    facts (&["sessions"]) (contains "\"uid\":\"lab/v"),
+    -- --runtime-dir: the session's settings; --facts: the facts' JSONL; --graph: the store.
+    played (contains "run/sessions/v"),
+    played (contains "/settings.json"),
+    played (contains "\"kind\":\"session_started\""),
+    played (contains "state/graph/graph.jsonl"),
+    -- --vagent: a VM session runs the stand-in at that path.
+    act (&["cli.start", "api.start", "cli.flag.slot", "cli.flag.branch", "cli.flag.repo"]) (&["start", "--slot", "2", "--branch", "bdd-options", "--repo", "https://example.invalid/r.git"]),
+    played (contains "vagent run --slot 2 --branch bdd-options"),
+    act (&["cli.stop", "api.stop@idle"]) (&["stop", "$S1"]),
+    played (contains "got /exit"),
+    -- --hook-socket: the stand-in's SessionEnd hook reached the daemon there;
+    -- --state-dir: the ended session's origin, kept for a resume.
+    facts (&["sessions"]) (contains "\"ended\":\"prompt_input_exit\""),
+    played (contains "state/origins/v"),
+  ].to_vec ()
+  scenario "options" "a daemon started with every option uses each: stand-ins, sockets, directories, facts, graph, host" steps
+
 pub area : Feature
 area =
   rules = [
     rule "start-stop" "A started session can be listed and stopped" ([idle ()].to_vec ()),
+    rule "daemon" "The daemon does what its options say" ([options ()].to_vec ()),
   ].to_vec ()
   feature "lifecycle" "A session's life: started, listed, stopped" rules

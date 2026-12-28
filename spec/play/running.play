@@ -1,0 +1,14 @@
+# A turn that runs until it is interrupted (Esc): no tool, no prompt, no
+# Stop hook (Claude Code sends none for an interrupted turn); then /exit.
+draw  Claude stand-in|────────────────|❯ |────────────────
+hook {"session_id":"@SID@","transcript_path":"@TRANSCRIPT@","cwd":"@CWD@","hook_event_name":"SessionStart","source":"startup","model":"claude-haiku-5-5"}
+expect Count slowly to a million
+log {"parentUuid":null,"isSidechain":false,"promptId":"p-1","type":"user","message":{"role":"user","content":"Count slowly to a million"},"uuid":"u-1","timestamp":"2026-12-28T10:00:00.000Z","cwd":"@CWD@","sessionId":"@SID@"}
+hook {"session_id":"@SID@","transcript_path":"@TRANSCRIPT@","cwd":"@CWD@","prompt_id":"p-1","permission_mode":"default","hook_event_name":"UserPromptSubmit","prompt":"Count slowly to a million"}
+draw  Claude stand-in|❯ Count slowly to a million||  ✻ Working…
+expect <esc>
+log {"parentUuid":"u-1","isSidechain":false,"promptId":"p-1","type":"user","message":{"role":"user","content":[{"type":"text","text":"[Request interrupted by user]"}]},"uuid":"i-1","timestamp":"2026-12-28T10:00:02.000Z","cwd":"@CWD@","sessionId":"@SID@"}
+draw  Claude stand-in|  ⎿  Interrupted · What should Claude do instead?|────────────────|❯ |────────────────
+expect /exit
+hook {"session_id":"@SID@","transcript_path":"@TRANSCRIPT@","cwd":"@CWD@","hook_event_name":"SessionEnd","reason":"prompt_input_exit"}
+exit 0

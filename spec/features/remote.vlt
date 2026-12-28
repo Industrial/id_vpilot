@@ -1,9 +1,9 @@
 -- Area: remote. Another host's daemon over id_effect's mesh: reads, signed
 -- acts, queries and watches.
 
-import id_vbdd::tree::{Feature, Scenario, contains, feature, given_fixture, rule, scenario}
+import id_vbdd::tree::{Feature, Scenario, contains, feature, given_fixture, lacks, output, rule, scenario, then}
 
-import crate::steps::{act, shows}
+import crate::steps::{act, played, refused, shows}
 
 -- `ls` on another host's daemon over the mesh (loopback, pinned nodes, one
 -- cookie): a read needs no signature.
@@ -19,9 +19,48 @@ remote_ls =
   ].to_vec ()
   scenario "remote-ls" "ls over a loopback mesh lists the daemon's sessions by HOST/ID" steps
 
+-- The daemon's mesh options: where it listens, its directory, and the file
+-- of operators' keys (not MESH_DIR/operators, which is empty here). The
+-- graph read over the mesh, as a query and as a watch.
+graph_over_mesh : Scenario
+graph_over_mesh =
+  steps = [
+    given_fixture "idle+mesh+bare",
+    act (&["cli.daemon", "cli.flag.mesh-listen", "cli.flag.mesh-dir", "cli.flag.operators"]) (&["daemon", "--socket", "$ROOT/run/api.sock", "--hook-socket", "$ROOT/run/hook.sock", "--claude", "$ROOT/bin/claude", "--vagent", "$ROOT/bin/vagent", "--state-dir", "$ROOT/state", "--runtime-dir", "$ROOT/run", "--facts", "$ROOT/state/facts.jsonl", "--graph", "$ROOT/state/graph", "--graph-listen", "$GRAPH", "--graph-token", "$ROOT/run/graph.token", "--host", "bdd", "--mesh-listen", "$MESH", "--mesh-dir", "$ROOT/mesh-d", "--operators", "$ROOT/operators"]),
+    played (contains "(1 operator keys)"),
+    act (&["cli.start", "api.start"]) (&["start", "$WORK"]),
+    shows (&["ls"]) (contains "\tidle\t"),
+    act (&["cli.flag.remote", "cli.flag.mesh-dir", "cli.graph", "cli.graph.sessions", "mesh.hello", "mesh.query"]) (&["--remote", "$MESH", "graph", "sessions"]),
+    then (output ()) (contains "\"uid\":\"bdd/v"),
+    act (&["mesh.watch"]) (&["@watch", "1", "sessions"]),
+    then (output ()) (contains "\"entity\":\"vpilot.bdd@"),
+    then (output ()) (contains "\"added\":[["),
+  ].to_vec ()
+  scenario "graph" "a daemon's graph over the mesh: queried and watched by a pinned peer" steps
+
+-- An act over the mesh is signed: a stranger's key is refused, an operator's
+-- (listed in --operators) acts.
+signed_acts : Scenario
+signed_acts =
+  steps = [
+    given_fixture "idle+mesh+bare",
+    act (&["cli.daemon", "cli.flag.mesh-listen", "cli.flag.mesh-dir", "cli.flag.operators"]) (&["daemon", "--socket", "$ROOT/run/api.sock", "--hook-socket", "$ROOT/run/hook.sock", "--claude", "$ROOT/bin/claude", "--vagent", "$ROOT/bin/vagent", "--state-dir", "$ROOT/state", "--runtime-dir", "$ROOT/run", "--facts", "$ROOT/state/facts.jsonl", "--graph", "$ROOT/state/graph", "--graph-listen", "$GRAPH", "--graph-token", "$ROOT/run/graph.token", "--host", "bdd", "--mesh-listen", "$MESH", "--mesh-dir", "$ROOT/mesh-d", "--operators", "$ROOT/operators"]),
+    act (&["cli.start", "api.start"]) (&["start", "$WORK"]),
+    shows (&["ls"]) (contains "\tidle\t"),
+    refused (&["cli.flag.remote", "cli.flag.mesh-dir", "cli.flag.key", "cli.stop", "mesh.act"]) (&["--remote", "$MESH", "--key", "$ROOT/stranger", "stop", "bdd/$S"]),
+    then (output ()) (contains "not by an operator's key"),
+    shows (&["ls"]) (contains "\tidle\t"),
+    played (lacks "got /exit"),
+    act (&["cli.flag.remote", "cli.flag.mesh-dir", "cli.flag.key", "cli.stop", "mesh.act", "api.stop@idle"]) (&["--remote", "$MESH", "--key", "$ROOT/key", "stop", "bdd/$S"]),
+    played (contains "got /exit"),
+    shows (&["ls"]) (lacks "\tidle\t"),
+  ].to_vec ()
+  scenario "signed-acts" "an act over the mesh needs an operator's key: a stranger's is refused, the operator's stops the session" steps
+
 pub area : Feature
 area =
   rules = [
-    rule "read" "A read over the mesh needs no signature" ([remote_ls ()].to_vec ()),
+    rule "read" "A read over the mesh needs no signature" ([remote_ls (), graph_over_mesh ()].to_vec ()),
+    rule "act" "An act over the mesh needs an operator's signature" ([signed_acts ()].to_vec ()),
   ].to_vec ()
   feature "remote" "Another host's daemon over the mesh" rules

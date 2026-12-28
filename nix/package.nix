@@ -5,6 +5,7 @@
   rustPlatform,
   aws-lc,
   bash,
+  openssh,
   pkg-config,
   # The git revision `vpilot --version` prints after the version ("": none).
   rev ? "",
@@ -32,10 +33,11 @@ in
     # screens, hooks and transcripts, and whole sessions against a scripted
     # terminal; and the BDD tree (tests/bdd.rs, spec/): the interaction
     # model's lint, and scenarios that run this binary's daemon with stand-in
-    # claude and vagent scripts (bash, which reads their keys one at a time).
+    # claude and vagent scripts (bash, which reads their keys one at a time;
+    # ssh-keygen, for the mesh operators' keys and their signed acts).
     # Nothing starts claude.
     doCheck = true;
-    nativeCheckInputs = [bash];
+    nativeCheckInputs = [bash openssh];
     env.VPILOT_GIT_REV = rev;
     meta = {
       inherit (manifest) description;
