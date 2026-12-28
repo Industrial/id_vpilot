@@ -14,8 +14,11 @@
 
 import serde_json::Value
 
--- A prompt line: a user line with text (not a tool result), in the main
--- conversation, with its chain entry's uuid.
+import crate::transcript::interruption
+
+-- A prompt line: a user line with text (not a tool result, not Claude
+-- Code's interrupt line), in the main conversation, with its chain entry's
+-- uuid.
 prompt_uuid_of : &str -> Option String
 prompt_uuid_of line =
   v = (((serde_json::from_str line) : Result Value serde_json::Error).ok ())?
@@ -29,8 +32,8 @@ prompt_uuid_of line =
 
 text_in : Option Value -> bool
 text_in content =
-  | content.as_ref ().and_then (\c -> c.as_str ()) is Some s = !s.is_empty ()
-  | content.as_ref ().and_then (\c -> c.as_array ()) is Some parts = parts.iter ().any (\p -> (p.get "type").and_then (\t -> t.as_str ()) == Some "text")
+  | content.as_ref ().and_then (\c -> c.as_str ()) is Some s = !s.is_empty () && !interruption s
+  | content.as_ref ().and_then (\c -> c.as_array ()) is Some parts = parts.iter ().any (\p -> (p.get "type").and_then (\t -> t.as_str ()) == Some "text" && !interruption (((p.get "text").and_then (\t -> t.as_str ())).unwrap_or ""))
   | _ = false
 
 -- Whether a line is an entry of the conversation's chain (it has a uuid).
@@ -253,6 +256,11 @@ test "a fork keeps its turn and the ones before it; a redo the ones before"
   assert_eq! \-> kept_before (&t) "u1" \-> Some ((0, String::new ()))
   assert_eq! \-> kept_through (&t) "nope" \-> None
   assert_eq! \-> prompt_text (&t) "u2" \-> Some ("say BANANA".to_string ())
+
+test "#41: Claude Code's interrupt line is no turn to branch at"
+  mut t = two_turns ()
+  t.push (serde_json::json!({"type": "user", "uuid": "i2", "message": {"content": [{"type": "text", "text": "[Request interrupted by user for tool use]"}]}}).to_string ())
+  assert_eq! \-> prompts_of (&t) \-> [(1, "u1".to_string ()), (5, "u2".to_string ())].to_vec ()
 
 test "a branch's claude arguments: the operator's, its own resume instead of theirs"
   old = (["--model", "haiku", "--resume", "x", "--fork-session", "-c"].map (\a -> a.to_string ())).to_vec ()

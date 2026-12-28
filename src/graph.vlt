@@ -54,8 +54,9 @@
 -- `s:ID/runs_on`, `s:ID/runs_in`, `s:ID/working_on`, `s:ID/waits_for`.
 -- `s:ID/mode`, `s:ID/model`, `s:ID/effort` the session's open values.
 -- `s:ID/tool:T` is a tool call (the hooks and the transcript both name it),
--- `s:ID/last` the last turn the hooks started, `s:ID/tt` the turn the
--- transcript is in (set by each prompt line), `s:ID/item` a statement's
+-- `s:ID/last` the last turn the hooks started (`s:ID/last/uuid` once its
+-- prompt uuid is said), `s:ID/tt` the turn the transcript is in (set by
+-- each prompt line), `…/perm/rule` the request's open `always_rule`, `s:ID/item` a statement's
 -- subject made and dropped in one plan. `file:P`, `cmd:C`, `url:U`,
 -- `commit:SHA`, `pr:URL` are this host's, across sessions.
 
@@ -347,6 +348,7 @@ turn_started known me prompt =
   ops.push (say (&turn) "part_of" (to me))
   ops.push (say (&turn) "prompt" (text prompt))
   ops.push (named (&"{me}/working_on") me "working_on" (to (&turn)))
+  ops.push (Op::Forget "{me}/last")
   ops.push (Op::Alias "{me}/last" (turn.clone ()))
   ops.extend (redone known me (&turn))
   ops
@@ -366,11 +368,16 @@ redone known me turn =
   ops
 
 -- A prompt line's uuid: the transcript's turn is `turn:UUID` from now on.
+-- A turn has one: a second prompt line read into the same turn (the next
+-- prompt read before its hook started the turn) names nothing. The
+-- transcript's turn is always the hooks' last one, so `s:ID/last/uuid`
+-- marks it as named until the next turn starts.
 prompted : &BTreeSet String -> &str -> &str -> Vec Op
 prompted known me uuid =
   tt = "{me}/tt"
-  | known.contains (&tt) = [say (&tt) "prompt_uuid" (text uuid), Op::Alias "turn:{uuid}" tt].to_vec ()
-  | _                    = Vec::new ()
+  named_already = "{me}/last/uuid"
+  | !known.contains (&tt) || known.contains (&named_already) = Vec::new ()
+  | _ = [say (&tt) "prompt_uuid" (text uuid), Op::Alias "turn:{uuid}" (tt.clone ()), Op::Alias named_already tt].to_vec ()
 
 -- Where a session was started from: the turn it forked at (else the
 -- session), or the session it resumes; an edit or retry also marks the turn
@@ -426,6 +433,7 @@ asked known me tool what =
   up = owner known me
   key = "{up}/perm"
   mut ops = closed known (&"{me}/waits_for")
+  ops.push (Op::Forget (key.clone ()))
   ops.push (make (&key) "PermissionRequest")
   ops.push (say (&key) "part_of" (to (&up)))
   ops.push (say (&key) "session" (to me))
@@ -443,10 +451,12 @@ pending known me =
   | known.contains (&bare)    = Some bare
   | _                         = None
 
--- The rule the pending request's always option offers (none pending: nothing).
+-- The rule the pending request's always option offers (none pending:
+-- nothing). The screen can draw it again, changed (a redraw, a rule drawn
+-- in part first): the last one drawn holds.
 offered : &BTreeSet String -> &str -> &str -> Vec Op
 offered known me rule =
-  | pending known me is Some key = [say (&key) "always_rule" (text rule)].to_vec ()
+  | pending known me is Some key = replaced known (&"{key}/rule") (&key) "always_rule" (text rule)
   | _                            = Vec::new ()
 
 answered : &BTreeSet String -> &str -> bool -> bool -> &str -> Vec Op
@@ -800,14 +810,17 @@ test "the rule a prompt's always option offers is said of the pending request, f
     at 2 (Fact::PermissionOffered ("ls *".to_string ())),
     at 3 (Fact::TurnStarted ("hi".to_string ())),
     at 4 (Fact::PermissionRequested ("Bash".to_string ()) ("cargo test".to_string ())),
+    at 5 (Fact::PermissionOffered ("cargo test".to_string ())),
     at 5 (Fact::PermissionOffered ("cargo test *".to_string ())),
     at 6 (Fact::PermissionAnswered true true (String::new ())),
   ].to_vec ()
   (plans, _) = replay facts
   -- No request pending: nothing to say it of.
   assert! \-> plans[1].is_empty ()
-  assert_eq! \-> plans[4] \-> [say "s:v1/turn/perm" "always_rule" (text "cargo test *")].to_vec ()
-  assert! \-> plans[5].contains (&say "s:v1/turn/perm" "always" (Obj::Flag true))
+  assert_eq! \-> plans[4] \-> [named "s:v1/turn/perm/rule" "s:v1/turn/perm" "always_rule" (text "cargo test")].to_vec ()
+  -- Drawn again, changed (#41): the open rule ends, the last one drawn holds.
+  assert_eq! \-> plans[5] \-> [Op::End ("s:v1/turn/perm/rule".to_string ()), Op::Forget ("s:v1/turn/perm/rule".to_string ()), named "s:v1/turn/perm/rule" "s:v1/turn/perm" "always_rule" (text "cargo test *")].to_vec ()
+  assert! \-> plans[6].contains (&say "s:v1/turn/perm" "always" (Obj::Flag true))
   assert! \-> (predicates ()).iter ().any (\p -> p.name == "always_rule" && p.domain == "PermissionRequest" && p.range == "str" && p.one)
 
 test "a turn an API error ended keeps the error; a new turn over an open one interrupts it"
@@ -959,6 +972,27 @@ test "a VM session's files are its repository's: the same File a host session of
   assert! \-> !host.contains (&make "file:/src/thing/Cargo.toml" "File")
   assert_eq! \-> host_path (&known) "s:v2" "/work/repo/x" \-> "/work/repo/x"
 
+test "#41: a turn's prompt uuid is said once; a second prompt line in the same turn names nothing, the next turn's is said"
+  facts = [
+    at 1 (Fact::SessionStarted ("/w".to_string ()) ("host".to_string ()) None None None),
+    at 2 (Fact::TurnStarted ("a".to_string ())),
+    at 3 (Fact::Said ("user".to_string ()) ("a".to_string ())),
+    at 3 (Fact::Prompted ("u1".to_string ())),
+    at 4 (Fact::TurnEnded ("A".to_string ())),
+    -- The next prompt line, read before its hook started the turn: the
+    -- transcript is still in the last turn, which has its uuid.
+    at 5 (Fact::Said ("user".to_string ()) ("b".to_string ())),
+    at 5 (Fact::Prompted ("u2".to_string ())),
+    at 6 (Fact::TurnStarted ("b".to_string ())),
+    at 7 (Fact::Said ("user".to_string ()) ("c".to_string ())),
+    at 7 (Fact::Prompted ("u3".to_string ())),
+  ].to_vec ()
+  (plans, known) = replay facts
+  assert! \-> plans[3].contains (&say "s:v1/tt" "prompt_uuid" (text "u1"))
+  assert! \-> plans[6].is_empty ()
+  assert! \-> plans[9].contains (&say "s:v1/tt" "prompt_uuid" (text "u3"))
+  assert! \-> known.contains "turn:u1" && !known.contains "turn:u2" && known.contains "turn:u3"
+
 test "a fork hangs off the turn it forked at; an edit's first turn edits the old one"
   old = [
     at 1 (Fact::SessionStarted ("/w".to_string ()) ("host".to_string ()) None None None),
@@ -973,7 +1007,7 @@ test "a fork hangs off the turn it forked at; an edit's first turn edits the old
   ].to_vec ()
   (plans, known) = replay old
   assert! \-> plans[0].contains (&Op::Alias ("session:v1".to_string ()) ("s:v1".to_string ()))
-  assert_eq! \-> plans[3] \-> [say "s:v1/tt" "prompt_uuid" (text "u1"), Op::Alias ("turn:u1".to_string ()) ("s:v1/tt".to_string ())].to_vec ()
+  assert_eq! \-> plans[3] \-> [say "s:v1/tt" "prompt_uuid" (text "u1"), Op::Alias ("turn:u1".to_string ()) ("s:v1/tt".to_string ()), Op::Alias ("s:v1/last/uuid".to_string ()) ("s:v1/tt".to_string ())].to_vec ()
   assert! \-> known.contains "turn:u1" && known.contains "turn:u2" && known.contains "session:v1"
   -- v2 edits turn u2: forked after u1, its first turn edits u2.
   mut k = known.clone ()

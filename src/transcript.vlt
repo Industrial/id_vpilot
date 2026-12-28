@@ -263,6 +263,12 @@ parts_of content =
   | content.as_array () is Some a = a.clone ()
   | _                             = Vec::new ()
 
+-- The user line Claude Code writes when a turn is interrupted (Esc, a
+-- permission prompt refused or left): `[Request interrupted by user]`, `…
+-- for tool use]`. Said, but not a prompt: it is part of the turn it stops.
+pub interruption : &str -> bool
+interruption said = said.starts_with "[Request interrupted by user"
+
 user_line : Tally -> &Value -> &Value -> u64 -> (Tally, Vec (u64, Fact))
 user_line tally v content at =
   mut t = tally
@@ -273,9 +279,10 @@ user_line tally v content at =
   mut out = Vec::new ()
   | results.is_empty () && !prompt.is_empty () =
     out.extend (flushed (&mut t) at)
-    out.push ((at, Fact::Said ("user".to_string ()) (prompt.join "\n")))
-    | !(str_at v "uuid").is_empty () = out.push ((at, Fact::Prompted (str_at v "uuid")))
-    | _                              = ()
+    said = prompt.join "\n"
+    out.push ((at, Fact::Said ("user".to_string ()) (said.clone ())))
+    | !(str_at v "uuid").is_empty () && !interruption (&said) = out.push ((at, Fact::Prompted (str_at v "uuid")))
+    | _                                                    = ()
   | _ = ()
   mut it = results.iter ()
   loop
@@ -385,6 +392,12 @@ test "a real session: the prompt, a Read and a Bash call with their output, the 
   assert_eq! \-> facts[9] \-> Fact::Used ("claude-haiku-5-5".to_string ()) 4 198 63056 19500 (Some 4630)
   assert_eq! \-> facts.len () \-> 10
   assert_eq! \-> said[1].0 \-> 1798379215396
+
+test "#41: Claude Code's interrupt line is said, but it is not a prompt line"
+  tool_use = serde_json::json!({"type": "user", "uuid": "i1", "message": {"role": "user", "content": [{"type": "text", "text": "[Request interrupted by user for tool use]"}]}}).to_string ()
+  plain = serde_json::json!({"type": "user", "uuid": "i2", "message": {"role": "user", "content": "[Request interrupted by user]"}}).to_string ()
+  facts = facts_in ([tool_use, plain].to_vec ())
+  assert_eq! \-> facts \-> [Fact::Said ("user".to_string ()) ("[Request interrupted by user for tool use]".to_string ()), Fact::Said ("user".to_string ()) ("[Request interrupted by user]".to_string ())].to_vec ()
 
 test "times are the line's own"
   assert_eq! \-> at_of "1970-01-01T00:00:01.5Z" \-> Some 1500
