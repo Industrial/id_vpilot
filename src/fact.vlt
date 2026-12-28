@@ -39,6 +39,7 @@ pub data Fact
   | ModelSet String String
   | Prompted String
   | Forked String String String String
+  | DialogAnswered String String String
 
 -- SessionStarted: the directory it runs in, the backend, the repository it
 -- was started from (a directory or a URL), the branch and the slot, where known. TurnStarted: the prompt.
@@ -69,6 +70,9 @@ pub data Fact
 -- Forked: a session started from another (its vpilot id), at a prompt
 -- (the last turn it keeps, by its prompt uuid; "" for all of it), how
 -- (fork, resume, edit, retry) and, for edit and retry, the turn it redoes.
+-- DialogAnswered: a start-up dialog answered (trust, mcp, imports), how
+-- (accepted, rejected, declined) and by whom (policy: vpilot's start-up
+-- policy, by itself; operator: `vpilot answer` / `reject-mcp`).
 
 -- A fact about one vpilot session, at a time (milliseconds since the epoch).
 @derive Debug Clone PartialEq Eq
@@ -108,6 +112,7 @@ kind_of f =
   | f is Fact::ModelSet _ _            = "model_set"
   | f is Fact::Prompted _              = "prompted"
   | f is Fact::Forked _ _ _ _          = "forked"
+  | f is Fact::DialogAnswered _ _ _    = "dialog_answered"
 
 fields_of : &Fact -> serde_json::Value
 fields_of f =
@@ -137,6 +142,7 @@ fields_of f =
   | f is Fact::ModelSet model effort        = serde_json::json!({"model": model, "effort": effort})
   | f is Fact::Prompted uuid                = serde_json::json!({"prompt_uuid": uuid})
   | f is Fact::Forked from at how turn      = serde_json::json!({"from": from, "at": at, "how": how, "turn": turn})
+  | f is Fact::DialogAnswered dialog how by = serde_json::json!({"dialog": dialog, "answer": how, "by": by})
 
 -- A fact as one JSON object: `{"session", "at_ms", "kind", ...fields}`.
 pub fact_json : &Stamped -> serde_json::Value

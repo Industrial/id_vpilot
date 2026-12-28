@@ -4,6 +4,14 @@
 fn main() {
     let out = std::env::var("OUT_DIR").expect("cargo sets OUT_DIR for a build script");
 
+    // `vpilot --version`'s git revision: VPILOT_GIT_REV when the builder sets
+    // it (the flake does), else this checkout's HEAD when the crate is the
+    // top of a git work tree (not a crates.io download inside another repository).
+    println!("cargo::rerun-if-env-changed=VPILOT_GIT_REV");
+    if let Some(rev) = git_rev() {
+        println!("cargo::rustc-env=VPILOT_GIT_REV={rev}");
+    }
+
     match voltaic_driver::compile_dir("src".as_ref(), out.as_ref()) {
         Ok(compiled) => {
             for directive in compiled.rerun_directives() {
@@ -18,4 +26,32 @@ fn main() {
             std::process::exit(1);
         }
     }
+}
+
+fn git_rev() -> Option<String> {
+    if let Ok(rev) = std::env::var("VPILOT_GIT_REV") {
+        return Some(rev).filter(|r| !r.is_empty());
+    }
+    let dir = std::env::var("CARGO_MANIFEST_DIR").ok()?;
+    let git = |args: &[&str]| -> Option<String> {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+    };
+    let top = git(&["rev-parse", "--show-toplevel"])?;
+    if std::fs::canonicalize(&top).ok()? != std::fs::canonicalize(&dir).ok()? {
+        return None;
+    }
+    if let Some(head) = git(&["rev-parse", "--git-path", "HEAD"]) {
+        println!(
+            "cargo::rerun-if-changed={}",
+            std::path::Path::new(&dir).join(head).display()
+        );
+    }
+    git(&["rev-parse", "--short=12", "HEAD"]).filter(|r| !r.is_empty())
 }

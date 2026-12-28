@@ -6,8 +6,11 @@
 --               However vagent ends it tears the VM down; hang-up interrupts
 --               it (SIGINT) and gives it time to.
 --   hooks       the guest has no vpilot and no socket to the host: each hook
---               appends its event, one JSON line, to /work/.vpilot/hooks.jsonl
---               on the guest's share, and the daemon reads that file.
+--               appends its event, one JSON line, to
+--               /work/.vpilot/hooks-ID.jsonl (ID: vpilot's session id) on the
+--               guest's share, and the daemon reads that file. One file per
+--               session: what the slot's previous session left on the share
+--               is never read as this one's (#33).
 --   transcript  hook events name guest paths (/work/home/.claude/…); they are
 --               read from the share's host directory, `work` in vagent's
 --               --info file.
@@ -30,8 +33,13 @@ import crate::common::VpilotError::{Io, Usage}
 import crate::common::lifted
 import crate::launch::{Guest, Launch, settings_line, shell_quote, valid_branch}
 
--- Where the hooks write in the guest, and what they write to.
-pub const RELAY_FILE : &str = "/work/.vpilot/hooks.jsonl"
+-- The relay file's name for a session: hooks-ID.jsonl in /work/.vpilot.
+pub relay_name : &str -> String
+relay_name id = "hooks-{id}.jsonl"
+
+-- A session id the relay can name a file by: letters, digits and dashes.
+plain_id : &str -> bool
+plain_id id = !id.is_empty () && id.chars ().all (\c -> c.is_ascii_alphanumeric () || c == '-')
 
 -- The only part of the share a transcript path may name.
 pub const TRANSCRIPTS_PREFIX : &str = "/work/home/.claude/"
@@ -50,12 +58,12 @@ pub const INFO_MAX : u64 = 65536
 -- every hook does it again, so a transcript made later is covered too), then
 -- appends the event as one line (under flock where the guest has it, else one
 -- O_APPEND write), prints nothing to stdout and always exits 0.
-pub relay_command : String
-relay_command = relay_in "/work"
+pub relay_command : &str -> String
+relay_command id = relay_in "/work" id
 
--- The relay for a share mounted at `work` (the guest's is /work).
-pub relay_in : &str -> String
-relay_in work = "mkdir -p {work}/.vpilot 2>/dev/null; e=$(cat); t=$(printf \"%s\n\" \"$e\" | jq -r .transcript_path 2>/dev/null); case \"$t\" in {work}/home/.claude/*) chmod g+r -- \"$t\" \"$\u{7b}t%.jsonl\u{7d}\"/subagents/*.jsonl 2>/dev/null;; esac; \u{7b} command -v flock >/dev/null 2>&1 && flock 9; printf \"%s\n\" \"$e\" | jq -c . >> {work}/.vpilot/hooks.jsonl; \u{7d} 9>>{work}/.vpilot/hooks.lock >/dev/null 2>&1; exit 0"
+-- The relay for a share mounted at `work` (the guest's is /work), for session `id`.
+pub relay_in : &str -> &str -> String
+relay_in work id ="mkdir -p {work}/.vpilot 2>/dev/null; e=$(cat); t=$(printf \"%s\n\" \"$e\" | jq -r .transcript_path 2>/dev/null); case \"$t\" in {work}/home/.claude/*) chmod g+r -- \"$t\" \"$\u{7b}t%.jsonl\u{7d}\"/subagents/*.jsonl 2>/dev/null;; esac; \u{7b} command -v flock >/dev/null 2>&1 && flock 9; printf \"%s\n\" \"$e\" | jq -c . >> {work}/.vpilot/{relay_name id}; \u{7d} 9>>{work}/.vpilot/hooks.lock >/dev/null 2>&1; exit 0"
 
 -- What vagent runs in the guest: claude in the session's clone, with the
 -- operator's arguments and vpilot's settings. The settings go on the command
@@ -196,6 +204,8 @@ prepared_vm l =
     return Err $ "an exported vm session needs the host repository (dir)".to_string ()
   | !l.dir.is_empty () && !(std::path::Path::new (&l.dir)).is_dir () =
     return Err "{l.dir} is not a directory"
+  | !plain_id (&l.id) =
+    return Err "{l.id}: not a session id the relay can name a file by"
   | _ = ()
   mut out = l.clone ()
   -- The guest clones the host repository's origin (in its https form) unless told otherwise.
@@ -208,9 +218,12 @@ prepared_vm l =
         repo = Some r,
         export = g.export,
       }
-    | _ = ()
+    -- No remote to clone: refused, never vagent's default repository (#52).
+    -- --export does not help: the guest still clones from a remote.
+    | _ =
+      return Err "a VM session needs a repo the guest can clone: {l.dir} has no remote (an https or ssh origin); pass --repo URL"
   | _ = ()
-  out.hook_command := relay_command ()
+  out.hook_command := relay_command (&l.id)
   (written_settings $ &out)?
   Ok out
 
@@ -326,8 +339,8 @@ share_lines l parts offset max =
     | opened is Some file = capped_lines file offset max
     | _                   = Ok (Vec::new (), offset)
 
-relay_parts : Vec String
-relay_parts = [".vpilot".to_string (), "hooks.jsonl".to_string ()].to_vec ()
+relay_parts : &str -> Vec String
+relay_parts id = [".vpilot".to_string (), relay_name id].to_vec ()
 
 -- vagent's microVMs.
 @derive Debug Clone
@@ -353,7 +366,7 @@ vm_transcript l path offset =
   share_lines (&l) parts offset TRANSCRIPT_LINE_MAX
 
 vm_hooks : Launch -> usize -> Result (Option (Vec String, usize)) String
-vm_hooks l offset = (share_lines (&l) (relay_parts ()) offset HOOK_LINE_MAX).map (\got -> Some got)
+vm_hooks l offset = (share_lines (&l) (relay_parts (&l.id)) offset HOOK_LINE_MAX).map (\got -> Some got)
 
 instance Backend Vm
   name : &Self -> String
@@ -417,8 +430,8 @@ test "vagent runs claude in the clone with the operator's arguments and vpilot's
   assert! \-> !argv.contains (&"--input".to_string ())
 
 test "the relay is a quiet POSIX sh line that appends one JSON line"
-  c = relay_command ()
-  assert! \-> c.contains "jq -c . >> /work/.vpilot/hooks.jsonl"
+  c = relay_command "v1-1"
+  assert! \-> c.contains "jq -c . >> /work/.vpilot/hooks-v1-1.jsonl"
   assert! \-> c.ends_with "exit 0"
   assert! \-> c.contains ">/dev/null 2>&1"
   assert! \-> c.contains "case \"$t\" in /work/home/.claude/*) chmod g+r"
@@ -437,14 +450,14 @@ test "the relay, run, makes the transcript group-readable and appends the event"
   has_jq = (((std::process::Command::new "jq").arg "--version").output ()).is_ok_and (\o -> o.status.success ())
   | has_jq =
     event = serde_json::json!({"hook_event_name": "Stop", "transcript_path": t.to_string_lossy ()}).to_string ()
-    mut child = (((((std::process::Command::new "sh").arg "-c").arg (relay_in (&work))).stdin (std::process::Stdio::piped ())).spawn ()).expect "sh"
+    mut child = (((((std::process::Command::new "sh").arg "-c").arg (relay_in (&work) "v1-1")).stdin (std::process::Stdio::piped ())).spawn ()).expect "sh"
     (((child.stdin.take ()).expect "stdin").write_all (event.as_bytes ())).expect "event"
     (child.wait ()).expect "wait"
     mode = std::os::unix::fs::PermissionsExt::mode (&((fs::metadata (&t)).expect "meta").permissions ())
     assert_eq! \-> mode & 0o777 \-> 0o640
     sub_mode = std::os::unix::fs::PermissionsExt::mode (&((fs::metadata (&sub)).expect "meta").permissions ())
     assert_eq! \-> sub_mode & 0o777 \-> 0o640
-    line = (fs::read_to_string (d.join ".vpilot/hooks.jsonl")).expect "relayed"
+    line = (fs::read_to_string (d.join ".vpilot/hooks-v1-1.jsonl")).expect "relayed"
     assert! \-> line.contains "\"hook_event_name\":\"Stop\""
   | _ = ()
   (fs::remove_dir_all $ &d).ok ()
@@ -454,7 +467,7 @@ test "a vm launch needs a slot and a branch, and gets the relay as its hooks"
   l = sample $ (d.join "s").to_string_lossy ().to_string ()
   out = (prepared_vm (l.clone ())).expect "prepared"
   text = (fs::read_to_string $ &out.settings).expect "settings"
-  assert! \-> text.contains "hooks.jsonl"
+  assert! \-> text.contains "hooks-v1-1.jsonl"
   assert! \-> !text.contains "vpilot hook"
   mut nobranch = l.clone ()
   nobranch.branch := None
@@ -483,9 +496,9 @@ test "the share is read without following links, only regular files, in capped l
   (fs::create_dir_all (d.join "secret")).expect "mkdir"
   (fs::write (d.join "secret/hooks.jsonl") "\u{7b}\"stolen\":1\u{7d}\n").expect "write"
   w = work.to_string_lossy ().to_string ()
-  parts = relay_parts ()
+  parts = relay_parts "v1-1"
   assert! \-> ((opened_beneath (&w) (&parts)).expect "no error").is_none ()
-  (fs::write (work.join ".vpilot/hooks.jsonl") "\u{7b}\"a\":1\u{7d}\n\u{7b}\"b\":").expect "write"
+  (fs::write (work.join ".vpilot/hooks-v1-1.jsonl") "\u{7b}\"a\":1\u{7d}\n\u{7b}\"b\":").expect "write"
   f = ((opened_beneath (&w) (&parts)).expect "open").expect "there"
   (lines, at) = (capped_lines f 0 HOOK_LINE_MAX).expect "read"
   assert_eq! \-> lines \-> ["\u{7b}\"a\":1\u{7d}".to_string ()].to_vec ()
@@ -495,7 +508,7 @@ test "the share is read without following links, only regular files, in capped l
   assert! \-> (opened_beneath (&w) (&parts)).is_err ()
   (fs::remove_file (work.join ".vpilot")).expect "rm"
   (fs::create_dir_all (work.join ".vpilot")).expect "mkdir"
-  (std::os::unix::fs::symlink (d.join "secret/hooks.jsonl") (work.join ".vpilot/hooks.jsonl")).expect "symlink"
+  (std::os::unix::fs::symlink (d.join "secret/hooks.jsonl") (work.join ".vpilot/hooks-v1-1.jsonl")).expect "symlink"
   assert! \-> (opened_beneath (&w) (&parts)).is_err ()
   (fs::remove_dir_all $ &d).ok ()
 
@@ -570,3 +583,71 @@ test "a branch's transcript goes in as an input and into Claude Code's project d
   assert! \-> (guest_command (&l)).starts_with "mkdir -p /work/home/.claude/projects/-work-repo && cp /work/.session/vpilot-branch.jsonl /work/home/.claude/projects/-work-repo/0b1c-2d.jsonl && cd /work/repo && exec claude"
   l.restore := Some (("a;rm".to_string (), "/f".to_string ()))
   assert! \-> (guest_command (&l)).starts_with "cd /work/repo"
+
+test "#33: a session reads its own relay file, not the one the slot's previous session left on the share"
+  d = scratch "stale"
+  work = d.join "work"
+  (fs::create_dir_all (work.join ".vpilot")).expect "mkdir"
+  stale = "\u{7b}\"session_id\":\"old\",\"hook_event_name\":\"SessionStart\",\"transcript_path\":\"/work/home/.claude/projects/-work-repo/old.jsonl\"\u{7d}\n"
+  (fs::write (work.join ".vpilot/hooks.jsonl") stale).expect "the old shared file"
+  (fs::write (work.join ".vpilot/hooks-v0-9.jsonl") stale).expect "another session's file"
+  l = sample $ (d.join "s").to_string_lossy ().to_string ()
+  (fs::create_dir_all (d.join "s")).expect "session dir"
+  (fs::write (d.join "s/info.json") (serde_json::json!({"work": work.to_string_lossy ()}).to_string ())).expect "info"
+  got = (vm_hooks (l.clone ()) 0).expect "read"
+  assert_eq! \-> got \-> Some ((Vec::new (), 0))
+  (fs::write (work.join ".vpilot/hooks-v1-1.jsonl") "\u{7b}\"session_id\":\"new\"\u{7d}\n").expect "this session's file"
+  mine = (vm_hooks l 0).expect "read"
+  assert_eq! \-> mine \-> Some ((["\u{7b}\"session_id\":\"new\"\u{7d}".to_string ()].to_vec (), 21))
+  (fs::remove_dir_all $ &d).ok ()
+
+test "a session id the relay cannot name a file by is refused"
+  d = scratch "odd-id"
+  mut l = sample $ (d.join "s").to_string_lossy ().to_string ()
+  l.id := "../v1".to_string ()
+  assert! \-> (prepared_vm l).is_err ()
+  (fs::remove_dir_all $ &d).ok ()
+
+test "#52: a HOST_REPO with no remote the guest can clone is refused, never cloned as vagent's default"
+  d = scratch "no-remote"
+  (fs::create_dir_all (d.join ".git")).expect "git dir"
+  (fs::write (d.join ".git/config") "[core]\n\tbare = false\n").expect "config"
+  mut l = sample $ (d.join "s").to_string_lossy ().to_string ()
+  l.dir := d.to_string_lossy ().to_string ()
+  l.vm := Some $ Guest {
+    slot = 1,
+    base = None,
+    repo = None,
+    export = true,
+  }
+  e = (prepared_vm (l.clone ())).expect_err "a repository with no remote"
+  assert! \-> e.starts_with "a VM session needs a repo the guest can clone: " && e.contains "has no remote" && e.contains "pass --repo URL"
+  (fs::write (d.join ".git/config") "[remote \"origin\"]\n\turl = /srv/git/r\n").expect "config"
+  assert! \-> (prepared_vm (l.clone ())).is_err ()
+  l.vm := Some $ Guest {
+    slot = 1,
+    base = None,
+    repo = Some $ "https://github.com/o/r".to_string (),
+    export = true,
+  }
+  assert! \-> (prepared_vm l).is_ok ()
+  (fs::remove_dir_all $ &d).ok ()
+
+test "#52: --repo given is what vagent clones; HOST_REPO's origin is used only without it"
+  d = scratch "repo-given"
+  (fs::create_dir_all (d.join ".git")).expect "git dir"
+  (fs::write (d.join ".git/config") "[remote \"origin\"]\n\turl = git@github.com:o/origin.git\n").expect "config"
+  mut l = sample $ (d.join "s").to_string_lossy ().to_string ()
+  l.dir := d.to_string_lossy ().to_string ()
+  l.vm := Some $ Guest {
+    slot = 1,
+    base = None,
+    repo = Some $ "https://github.com/o/given".to_string (),
+    export = false,
+  }
+  out = (prepared_vm l).expect "prepared"
+  g = (out.vm.clone ()).expect "vm"
+  argv = vagent_argv "vagent" (&out) (&g)
+  assert! \-> (argv.windows 2).any (\w -> w[0] == "--repo" && w[1] == "https://github.com/o/given")
+  assert! \-> !(argv.iter ()).any (\a -> a.contains "origin.git")
+  (fs::remove_dir_all $ &d).ok ()

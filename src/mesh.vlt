@@ -404,7 +404,7 @@ pub mesh_id : String -> Effect () VpilotError HNil
 mesh_id dir = suspend $ move \->
   | identity_in (&dir) is Err e = fail $ Usage e
   | identity_in (&dir) is Ok c  =
-    println! \-> "{hex_of (&c.cert_sha256 ())}"
+    (crate::common::stdout_line (&hex_of (&c.cert_sha256 ()))).ok ()
     succeed (())
 
 -- A node of the mesh: its id, its mesh with the RPC layer on it, the cookie.

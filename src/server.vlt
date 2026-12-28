@@ -210,10 +210,29 @@ next_answer c =
 as_json : &str -> Value
 as_json line = (((serde_json::from_str line) : Result Value serde_json::Error).ok ()).unwrap_or (Value::String (line.to_string ()))
 
+-- Why a client's output ended: its reader went away (EPIPE).
+pub const READER_GONE : &str = "stdout's reader has gone"
+
+-- An event on stdout; a reader that has gone ends the stream (`READER_GONE`).
 printed : Value -> Effect () VpilotError HNil
-printed v = suspend $ move \->
-  println! \-> "{v}"
-  succeed (())
+printed v = suspend $ move \-> printed_line (&v.to_string ())
+
+pub printed_line : &str -> Effect () VpilotError HNil
+printed_line text = written_or_gone $ crate::common::stdout_line text
+
+-- What a written line means for the client: go on, stop (the reader has
+-- gone), or fail.
+pub written_or_gone : Result bool String -> Effect () VpilotError HNil
+written_or_gone r =
+  | r is Ok true  = succeed (())
+  | r is Ok false = fail $ Closed $ READER_GONE.to_string ()
+  | r is Err e    = fail $ Io e
+
+-- A watch whose reader went away ends quietly: nothing more to show anyone.
+pub quiet_end : given <A: Send + 'static> VpilotError -> A -> Effect A VpilotError HNil
+quiet_end e empty =
+  | e == Closed (READER_GONE.to_string ()) = succeed empty
+  | _                                      = fail e
 
 -- The client: one request; the one answer, or for `watch` every event
 -- printed as it comes (and nothing returned).
@@ -227,5 +246,15 @@ asked : Conn -> Value -> bool -> Effect (Vec Value) VpilotError HNil
 asked c line watching =
   c2 = c.clone ()
   sent = write_line c line
-  | watching = sent.flat_map (move \_ -> ((answers c2).run_for_each (\v -> printed v)).map (\_ -> Vec::new ()))
+  | watching = sent.flat_map (move \_ -> (((answers c2).run_for_each (\v -> printed v)).map (\_ -> Vec::new ())).catch (\e -> quiet_end e (Vec::new ())))
   | _        = sent.flat_map (move \_ -> ((answers c2).take 1).run_collect ())
+
+test "#48: a client whose stdout's reader has gone ends quietly; other failures still fail"
+  gone = id_effect::testing::run_test (((written_or_gone (Ok false)).map (\_ -> 1)).catch (\e -> quiet_end e 0))
+  assert! \-> matches!(gone, id_effect::Exit::Success(0))
+  ok = id_effect::testing::run_test (((written_or_gone (Ok true)).map (\_ -> 1)).catch (\e -> quiet_end e 0))
+  assert! \-> matches!(ok, id_effect::Exit::Success(1))
+  e = id_effect::testing::expect_exit_failure $ id_effect::testing::run_test ((written_or_gone (Err ("disk full".to_string ()))).catch (\e -> quiet_end e (())))
+  assert_eq! \-> e.to_string () \-> "disk full"
+  other = id_effect::testing::expect_exit_failure $ id_effect::testing::run_test ((fail (Closed ("the terminal closed".to_string ())) : Effect () VpilotError HNil).catch (\e -> quiet_end e (())))
+  assert_eq! \-> other.to_string () \-> "the terminal closed"

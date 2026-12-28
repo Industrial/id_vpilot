@@ -10,17 +10,19 @@
     self,
     nixpkgs,
   }: let
+    # `vpilot --version`'s git revision (empty for a tree with none).
+    rev = self.shortRev or self.dirtyShortRev or "";
     # PTYs, Unix sockets and systemd user services: Linux only.
     systems = ["x86_64-linux" "aarch64-linux"];
     forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
   in {
     packages = forAllSystems (pkgs: rec {
-      id_vpilot = pkgs.callPackage ./nix/package.nix {};
+      id_vpilot = pkgs.callPackage ./nix/package.nix {inherit rev;};
       default = id_vpilot;
     });
 
     overlays.default = final: _prev: {
-      id_vpilot = final.callPackage ./nix/package.nix {};
+      id_vpilot = final.callPackage ./nix/package.nix {inherit rev;};
     };
 
     nixosModules.default = import ./nix/module.nix self;
