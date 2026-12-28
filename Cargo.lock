@@ -1699,7 +1699,7 @@ dependencies = [
 [[package]]
 name = "id_vbdd"
 version = "0.2.0"
-source = "git+https://github.com/Industrial/id_vbdd?rev=6e413dfd4344aee5d46a2ec98779dd347c78e4aa#6e413dfd4344aee5d46a2ec98779dd347c78e4aa"
+source = "git+https://github.com/Industrial/id_vbdd?tag=v0.2.0#6e413dfd4344aee5d46a2ec98779dd347c78e4aa"
 dependencies = [
  "id_effect",
  "id_effect_cli",

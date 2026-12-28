@@ -78,8 +78,8 @@ id_effect_cli = { git = "https://github.com/Industrial/id_effect", rev = "69ed69
 # daemon's graph and mesh, so it is in this block too.
 [dev-dependencies.id_vbdd]
 git = "https://github.com/Industrial/id_vbdd"
-# 0.2.0 (a factory's patience). Its tag v0.2.0 is not pushed yet: the release commit, by rev.
-rev = "6e413dfd4344aee5d46a2ec98779dd347c78e4aa"
+# 0.2.0: a factory's patience.
+tag = "v0.2.0"
 
 # The scenario runner, `cargo test --test vbdd [-- vbdd ARGS]` (spec/suite.vlt): its own main.
 [[test]]
