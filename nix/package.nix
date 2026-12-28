@@ -5,6 +5,8 @@
   rustPlatform,
   aws-lc,
   pkg-config,
+  # The git revision `vpilot --version` prints after the version ("": none).
+  rev ? "",
 }: let
   manifest = (lib.importTOML ../Cargo.toml).package;
 in
@@ -29,6 +31,7 @@ in
     # screens, hooks and transcripts, and whole sessions against a scripted
     # terminal. Nothing starts claude.
     doCheck = true;
+    env.VPILOT_GIT_REV = rev;
     meta = {
       inherit (manifest) description;
       homepage = manifest.repository;

@@ -163,9 +163,7 @@ shown table answers = suspend $ move \-> printed $ output_of table $ &answers
 printed : Result (Option String) String -> Effect () VpilotError HNil
 printed r =
   | r is Err e          = fail $ Usage e
-  | r is Ok (Some text) =
-    println! \-> "{text}"
-    succeed (())
+  | r is Ok (Some text) = (crate::server::printed_line (&text)).catch (\e -> crate::server::quiet_end e (()))
   | _                   = succeed (())
 
 -- A client request.
@@ -186,6 +184,7 @@ program parsed =
   exe = ((std::env::current_exe ().ok ()).map (\p -> p.to_string_lossy ().to_string ())).unwrap_or ("vpilot".to_string ())
   | parsed is Err why                         = fail $ Usage "{why}\n{USAGE}"
   | parsed is Ok (Command::Help)              = succeed (())
+  | parsed is Ok (Command::Version)           = succeed (())
   | parsed is Ok (Command::Daemon o)          = daemon_with_graph (o.clone ()) exe
   | parsed is Ok (Command::Hook socket id)    = (hooked socket id).widen ()
   | parsed is Ok (Command::Client socket r)   = client socket r
@@ -211,9 +210,12 @@ main_code =
   base   = defaults ((std::env::var "XDG_RUNTIME_DIR").ok ()) ((std::env::var "XDG_STATE_HOME").ok ()) ((std::env::var "HOME").ok ())
   parsed = parse_args (&args) base
   | parsed == Ok Command::Help =
-    println! \-> "{USAGE}"
+    (crate::common::stdout_line USAGE).ok ()
     std::process::ExitCode::SUCCESS
-  | _                          = id_effect_cli::run_main (supervised $ program parsed) HNil (id_effect_cli::RunMainConfig::default ())
+  | parsed == Ok Command::Version =
+    (crate::common::stdout_line (&crate::cli::version_text ())).ok ()
+    std::process::ExitCode::SUCCESS
+  | _                         = id_effect_cli::run_main (supervised $ program parsed) HNil (id_effect_cli::RunMainConfig::default ())
 
 test "ls prints a table"
   v = serde_json::json!({"ok": true, "sessions": [{"id": "v1", "state": "idle", "backend": "host", "dir": "/w"}]})

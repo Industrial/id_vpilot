@@ -18,7 +18,17 @@ import serde_json::{Value, json}
 import crate::api::{Request, start_of}
 import crate::screen::Choice
 
-pub const USAGE : &str = "usage: vpilot daemon [--socket P] [--hook-socket P] [--claude PROG] [--vagent PROG] [--state-dir D] [--runtime-dir D] [--facts FILE]\n                     [--graph DIR|off] [--graph-listen ADDR|off] [--graph-token FILE]\n                     [--host NAME] [--mesh-listen IP:PORT|off] [--mesh-dir D] [--operators FILE]\n       vpilot [--socket P] ls\n       vpilot [--socket P] start DIR [--branch B] [--backend host] [-- CLAUDE_ARGS...]\n       vpilot [--socket P] start [HOST_REPO] --slot N --branch B [--base REF] [--repo URL] [--export] [-- CLAUDE_ARGS...]\n       vpilot [--socket P] send ID TEXT... [--attach PATH]...   (queued while a turn runs)\n       vpilot [--socket P] interrupt ID   (Esc: the running turn ends)\n       vpilot [--socket P] answer ID allow|always|deny [REASON...]   (a permission prompt, or the MCP dialog; deny REASON: no, and why)\n       vpilot [--socket P] keys ID KEY...   (enter, esc, up, down, tab, space, backspace, or text; no backslash escapes)\n       vpilot [--socket P] reject-mcp ID    (the MCP dialog: Esc, reject every server; answer ID allow takes them)\n       vpilot [--socket P] screen ID\n       vpilot [--socket P] watch ID [--screen]\n       vpilot [--socket P] stop ID\n       vpilot [--socket P] turns ID   (its turns: prompt uuid, prompt)\n       vpilot [--socket P] fork ID [TURN] | resume ID | retry ID TURN | edit ID TURN TEXT... [--slot N] [--branch B]   (a new session from ID's conversation; a VM one's in slot N on branch B)\n       vpilot hook --socket P --session ID  (what Claude Code's hooks run)\n       vpilot [--graph-listen ADDR] [--graph-token FILE] graph sessions | turns ID | messages ID | permissions ID\n       vpilot --remote HOST[:PORT] [--mesh-dir D] [--key SSH_KEY] ls | start | send | answer | ... (every client command but watch)\n       vpilot [--mesh-dir D] mesh-id   (this node's certificate fingerprint, for the other hosts' MESH_DIR/peers)\n  daemon  drive claude sessions; serve the API on --socket ($XDG_RUNTIME_DIR/vpilot/api.sock);\n          keep the sessions' facts as a graph in --graph (STATE_DIR/graph), served read-only over\n          WebSocket on --graph-listen (127.0.0.1:7817) to the bearer of --graph-token (RUNTIME_DIR/graph.token);\n          with --mesh-listen (loopback or tailnet only; off by default), the API and the graph to other\n          hosts over id_effect's mesh: pinned certificates and the cookie in --mesh-dir (STATE_DIR/mesh),\n          reads for any peer, acts only signed by a key in --operators (MESH_DIR/operators)\n  --remote  the command to HOST's daemon over the mesh; acts are signed with --key (~/.ssh/id_ed25519)\n  ls      the sessions and their states\n  start   claude in DIR (or a new worktree of DIR on --branch), typed for and read by the daemon;\n          with --slot, in vagent's microVM N on a new branch B (--export pushes it from HOST_REPO)\n  send    a prompt; answer  the pending permission prompt; keys  raw keys\n  screen  the terminal as it is; watch  the session's events as JSON lines; stop  /exit, then hang up\n  fork    a new session with ID's conversation, all of it or up to and including TURN; resume  ID's own\n          Claude Code session, ended, again; retry, edit  a fork up to the turn before TURN, its prompt\n          typed again or TEXT instead\n  graph   the daemon's graph, as its reader (the token file's bearer) sees it: JSON lines"
+pub const USAGE : &str = "usage: vpilot daemon [--socket P] [--hook-socket P] [--claude PROG] [--vagent PROG] [--state-dir D] [--runtime-dir D] [--facts FILE]\n                     [--graph DIR|off] [--graph-listen ADDR|off] [--graph-token FILE]\n                     [--host NAME] [--mesh-listen IP:PORT|off] [--mesh-dir D] [--operators FILE]\n       vpilot [--socket P] ls\n       vpilot [--socket P] start DIR [--branch B] [--backend host] [-- CLAUDE_ARGS...]\n       vpilot [--socket P] start [HOST_REPO] --slot N --branch B [--base REF] [--repo URL] [--export] [-- CLAUDE_ARGS...]\n       vpilot [--socket P] send ID TEXT... [--attach PATH]...   (queued while a turn runs)\n       vpilot [--socket P] interrupt ID   (Esc: the running turn ends)\n       vpilot [--socket P] answer ID allow|always|deny [REASON...]   (a permission prompt, or the MCP dialog; deny REASON: no, and why)\n       vpilot [--socket P] keys ID KEY...   (enter, esc, up, down, tab, space, backspace, or text; no backslash escapes)\n       vpilot [--socket P] reject-mcp ID    (the MCP dialog: Esc, reject every server; answer ID allow takes them)\n       vpilot [--socket P] screen ID\n       vpilot [--socket P] watch ID [--screen]\n       vpilot [--socket P] stop ID\n       vpilot [--socket P] turns ID   (its turns: prompt uuid, prompt)\n       vpilot [--socket P] fork ID [TURN] | resume ID | retry ID TURN | edit ID TURN TEXT... [--slot N] [--branch B]   (a new session from ID's conversation; a VM one's in slot N on branch B)\n       vpilot hook --socket P --session ID  (what Claude Code's hooks run)\n       vpilot [--graph-listen ADDR] [--graph-token FILE] graph sessions | turns ID | messages ID | permissions ID\n       vpilot --remote HOST[:PORT] [--mesh-dir D] [--key SSH_KEY] ls | start | send | answer | ... (every client command but watch)\n       vpilot [--mesh-dir D] mesh-id   (this node's certificate fingerprint, for the other hosts' MESH_DIR/peers)\n       vpilot --version | -V | version   (the version, and the git revision it was built from when known)\n  daemon  drive claude sessions; serve the API on --socket ($XDG_RUNTIME_DIR/vpilot/api.sock);\n          keep the sessions' facts as a graph in --graph (STATE_DIR/graph), served read-only over\n          WebSocket on --graph-listen (127.0.0.1:7817) to the bearer of --graph-token (RUNTIME_DIR/graph.token);\n          with --mesh-listen (loopback or tailnet only; off by default), the API and the graph to other\n          hosts over id_effect's mesh: pinned certificates and the cookie in --mesh-dir (STATE_DIR/mesh),\n          reads for any peer, acts only signed by a key in --operators (MESH_DIR/operators)\n  --remote  the command to HOST's daemon over the mesh; acts are signed with --key (~/.ssh/id_ed25519)\n  ls      the sessions and their states\n  start   claude in DIR (or a new worktree of DIR on --branch), typed for and read by the daemon;\n          with --slot, in vagent's microVM N on a new branch B (--export pushes it from HOST_REPO)\n  send    a prompt; answer  the pending permission prompt; keys  raw keys\n  screen  the terminal as it is; watch  the session's events as JSON lines; stop  /exit, then hang up\n  fork    a new session with ID's conversation, all of it or up to and including TURN; resume  ID's own\n          Claude Code session, ended, again; retry, edit  a fork up to the turn before TURN, its prompt\n          typed again or TEXT instead\n  graph   the daemon's graph, as its reader (the token file's bearer) sees it: JSON lines"
+
+-- What `vpilot --version` prints: the crate's version, and the git revision
+-- it was built from when the build knew it (build.rs: VPILOT_GIT_REV).
+pub version_text : String
+version_text = version_of (env!("CARGO_PKG_VERSION")) (option_env!("VPILOT_GIT_REV"))
+
+pub version_of : &str -> Option (&str) -> String
+version_of version rev =
+  | rev is Some r && !r.is_empty () = "vpilot {version} ({r})"
+  | _                               = "vpilot {version}"
 
 @derive Debug Clone PartialEq Eq
 pub data DaemonOptions
@@ -47,6 +57,7 @@ pub data DaemonOptions
 @derive Debug Clone PartialEq Eq
 pub data Command
   = Help
+  | Version
   | Daemon DaemonOptions
   | Hook String String
   | Client String Request
@@ -189,6 +200,10 @@ parse_args args base =
     | a.as_str () is "--"           = rest := true
     | a.as_str () is "-h"           =
       return Ok Command::Help
+    | a.as_str () is "--version"    =
+      return Ok Command::Version
+    | a.as_str () is "-V"           =
+      return Ok Command::Version
     | a.as_str () is "--help"       =
       return Ok Command::Help
     | a.as_str () is "--socket"     = o.socket := (value (it.next ()) "--socket")?
@@ -228,6 +243,7 @@ parse_args args base =
     key = o.key.clone (),
   })
   client = \r -> client_of (&socket) (&remote) r
+  | verb == "version" = Ok Command::Version
   | verb == "daemon" = Ok $ Command::Daemon o
   | verb == "mesh-id" = Ok $ Command::MeshId (mesh_dir_of (&o))
   | verb == "graph"  =
@@ -400,6 +416,16 @@ test "usage errors"
   assert! \-> (parse_args (&strs (&["--bogus"])) (opts ())).is_err ()
   assert! \-> (parse_args (&Vec::new ()) (opts ())).is_err ()
   assert_eq! \-> parse_args (&strs (&["--help"])) (opts ()) \-> Ok Command::Help
+
+test "#44: --version, -V and version print the crate's version, and the build's git revision when known"
+  assert_eq! \-> parse_args (&strs (&["--version"])) (opts ()) \-> Ok Command::Version
+  assert_eq! \-> parse_args (&strs (&["-V"])) (opts ()) \-> Ok Command::Version
+  assert_eq! \-> parse_args (&strs (&["version"])) (opts ()) \-> Ok Command::Version
+  assert_eq! \-> parse_args (&strs (&["--socket", "/s", "--version"])) (opts ()) \-> Ok Command::Version
+  assert_eq! \-> version_of "0.8.4" (Some "1a2b3c4d5e6f") \-> "vpilot 0.8.4 (1a2b3c4d5e6f)"
+  assert_eq! \-> version_of "0.8.4" (Some "") \-> "vpilot 0.8.4"
+  assert_eq! \-> version_of "0.8.4" None \-> "vpilot 0.8.4"
+  assert! \-> (version_text ()).starts_with (&"vpilot {env!("CARGO_PKG_VERSION")}")
 
 test "the graph's defaults follow the state and runtime directories; off is off"
   o = defaults (Some $ "/run/user/1".to_string ()) None (Some $ "/h".to_string ())
