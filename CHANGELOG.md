@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.8.0 (2026-12-28)
+
+- The mesh: `--mesh-listen IP:PORT` (off by default; loopback or tailnet
+  only) serves the API and the graph to other hosts over id_effect's process
+  mesh, as service `vpilot.HOST` (`Pilot.hello`, `read`, `act`, `query`,
+  `watch`). It uses QUIC with mutual TLS: each peer's certificate is pinned
+  in `MESH_DIR/peers` (from `vpilot mesh-id`), and the cluster cookie is
+  `MESH_DIR/cookie`. Every pinned peer reads. Acting needs a request signed
+  (SSHSIG, namespace `vpilot`) by a key in `--operators`, within 2 minutes
+  and once per nonce (id_effect_authz roles `reader` and `operator`).
+- Client: `vpilot --remote HOST[:PORT] ls|start|send|answer|…|graph …`.
+  Acts are signed with `--key` (default `~/.ssh/id_ed25519`).
+- Host identity: `--host NAME` (default: the hostname). In the graph, a
+  `Session` has `uid` (`HOST/ID`) and `part_of` → Host. `ls` lists sessions
+  as `HOST/ID`, and every command takes `ID` or `HOST/ID`.
+- NixOS module: `host`, `mesh.listen`, `mesh.dir`, `mesh.operators`.
+
 ## 0.7.1 (2026-12-27)
 
 - VM sessions can be branched: `fork`, `resume`, `retry` and `edit` of a VM
