@@ -588,7 +588,7 @@ sent n host tag payload acting = rust
   };
   call.map(|s| serde_json::from_str(&s).unwrap_or(Value::String(s))).map_err(move |e| Io(format!("{tag} on {host}: {e}")))
 
--- `vpilot --remote HOST graph sessions | turns ID | messages ID`: the
+-- `vpilot --remote HOST graph sessions | turns ID | messages ID | permissions ID`: the
 -- remote daemon's graph, through Pilot.query, printed as `vpilot graph` does.
 pub remote_graph : Remote -> Vec String -> Effect () VpilotError HNil
 remote_graph r what =

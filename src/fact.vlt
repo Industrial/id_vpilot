@@ -20,6 +20,7 @@ pub data Fact
   | ToolCall String String
   | PermissionRequested String String
   | PermissionAnswered bool bool String
+  | PermissionOffered String
   | SessionEnded String
   | TurnInterrupted
   | Said String String
@@ -43,7 +44,7 @@ pub data Fact
 -- was started from (a directory or a URL), the branch and the slot, where known. TurnStarted: the prompt.
 -- TurnEnded: the last assistant message. TurnFailed: the API error that
 -- ended the turn instead. ToolCall: the tool and its
--- tool_use_id. PermissionRequested: the tool and what it asks. PermissionAnswered: allowed, always (the prompt's always-allow option), and the reason given with a no ("" for none). SessionEnded:
+-- tool_use_id. PermissionRequested: the tool and what it asks. PermissionAnswered: allowed, always (the prompt's always-allow option), and the reason given with a no ("" for none). PermissionOffered: the rule the pending prompt's always option offers, as drawn (`cargo test *`). SessionEnded:
 -- why.
 --
 -- From the transcript (`src/transcript.vlt`), stamped with the line's own
@@ -88,6 +89,7 @@ kind_of f =
   | f is Fact::ToolCall _ _            = "tool_call"
   | f is Fact::PermissionRequested _ _ = "permission_requested"
   | f is Fact::PermissionAnswered _ _ _ = "permission_answered"
+  | f is Fact::PermissionOffered _     = "permission_offered"
   | f is Fact::SessionEnded _          = "session_ended"
   | f is Fact::TurnInterrupted         = "turn_interrupted"
   | f is Fact::Said _ _                = "said"
@@ -116,6 +118,7 @@ fields_of f =
   | f is Fact::ToolCall tool id             = serde_json::json!({"tool": tool, "tool_use_id": id})
   | f is Fact::PermissionRequested tool what = serde_json::json!({"tool": tool, "what": what})
   | f is Fact::PermissionAnswered allow always reason = serde_json::json!({"allow": allow, "always": always, "reason": reason})
+  | f is Fact::PermissionOffered rule = serde_json::json!({"always_rule": rule})
   | f is Fact::SessionEnded reason          = serde_json::json!({"reason": reason})
   | f is Fact::TurnInterrupted               = serde_json::json!({})
   | f is Fact::Said role text               = serde_json::json!({"role": role, "text": text})

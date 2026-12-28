@@ -638,6 +638,45 @@ test "a session's facts become its statements: turns, tools, the permission it w
     assert_eq! \-> r[9] \-> ["\"v1\"".to_string ()].to_vec ()
   | got is other = panic! \-> "the session in the graph: {other | ?}"
 
+-- `vpilot graph permissions v1`'s queries over a session whose prompt
+-- offered `cargo test *` and was answered always: each query's rows, but
+-- the request's own key.
+@cfg test
+permissions_listed : Effect (Vec (Vec String)) VpilotError HNil
+permissions_listed = rust
+  in_memory().flat_map(|g| {
+      let graph = g.graph.clone();
+      let facts = vec![
+          stamped("v1", 1000, Fact::SessionStarted("/w".to_string(), "host".to_string(), None, None, None)),
+          stamped("v1", 1010, Fact::TurnStarted("run the tests".to_string())),
+          stamped("v1", 1020, Fact::PermissionRequested("Bash".to_string(), "cargo test".to_string())),
+          stamped("v1", 1021, Fact::PermissionOffered("cargo test *".to_string())),
+          stamped("v1", 1030, Fact::PermissionAnswered(true, true, String::new())),
+      ];
+      published(g, facts).widen().flat_map(move |_| {
+          let queries = graph_queries(&["permissions".to_string(), "v1".to_string()]).expect("queries");
+          let mut eff: Effect<Vec<Vec<String>>, VpilotError, HNil> = succeed(Vec::new());
+          for q in queries {
+              let graph = graph.clone();
+              eff = eff.flat_map(move |mut acc| rows_of(graph, q).map(move |r| {
+                  acc.push(r.iter().map(|row| row.split_once(' ').map(|p| p.1.to_string()).unwrap_or_default()).collect());
+                  acc
+              }));
+          }
+          eff
+      })
+  })
+
+test "vpilot graph permissions: the request, the rule its always option offered, the answer"
+  got = id_effect::testing::run_test permissions_listed
+  | got is id_effect::Exit::Success r =
+    assert_eq! \-> r[0] \-> ["\"Bash\" \"cargo test\"".to_string ()].to_vec ()
+    assert_eq! \-> r[1] \-> ["\"cargo test *\"".to_string ()].to_vec ()
+    assert_eq! \-> r[2] \-> ["true".to_string ()].to_vec ()
+    assert_eq! \-> r[3] \-> ["true".to_string ()].to_vec ()
+    assert! \-> r[4].is_empty ()
+  | got is other = panic! \-> "the permissions in the graph: {other | ?}"
+
 -- A killed daemon's graph, opened again: the host found, the session it
 -- left running ended, its open edges closed.
 @cfg test
@@ -740,7 +779,7 @@ test "Atlas, with the token, queries and watches the sessions over WebSocket, an
   assert_eq! \-> seen \-> ["\"v1\"".to_string (), "\"v2\"".to_string ()].to_vec ()
   assert_eq! \-> after \-> ["\"v3\"".to_string ()].to_vec ()
 
--- `vpilot graph sessions`, `vpilot graph turns ID`: the daemon's graph as
+-- `vpilot graph sessions`, `vpilot graph turns ID`, `vpilot graph permissions ID`: the daemon's graph as
 -- its reader sees it, over the Graph service, one JSON object per line.
 pub graph_query : String -> String -> Vec String -> Effect () VpilotError HNil
 graph_query at token_file what = rust
@@ -775,7 +814,7 @@ graph_query at token_file what = rust
       eff.map(move |all| graph_printed(&mode, &all))
   })
 
--- The queries behind `vpilot graph sessions | turns ID | messages ID` (the
+-- The queries behind `vpilot graph sessions | turns ID | messages ID | permissions ID` (the
 -- same over the Graph service and over the mesh). A session is named by its
 -- `id`, or by its `uid` (HOST/ID).
 pub graph_queries : &[String] -> Result (Vec id_effect_graph::Query) String
@@ -827,7 +866,21 @@ graph_queries what = rust
               mine(Query::find([v("m"), v("said")]).when(edge(v("m"), "text_ref", v("said")))),
           ]
       }
-      _ => return Err("graph needs `sessions`, `turns ID` or `messages ID`".to_string()),
+      ["permissions", id] => {
+          let mine = |q: Query| {
+              q.when(kind(v("p"), "PermissionRequest"))
+                  .when(edge(v("p"), "session", v("s")))
+                  .when(edge(v("s"), by_id(id), id.to_string()))
+          };
+          vec![
+              mine(Query::find([v("p"), v("tool"), v("what")]).when(edge(v("p"), "tool", v("tool"))).when(edge(v("p"), "what", v("what")))),
+              mine(Query::find([v("p"), v("x")]).when(edge(v("p"), "always_rule", v("x")))),
+              mine(Query::find([v("p"), v("x")]).when(edge(v("p"), "allowed", v("x")))),
+              mine(Query::find([v("p"), v("x")]).when(edge(v("p"), "always", v("x")))),
+              mine(Query::find([v("p"), v("x")]).when(edge(v("p"), "reason", v("x")))),
+          ]
+      }
+      _ => return Err("graph needs `sessions`, `turns ID`, `messages ID` or `permissions ID`".to_string()),
   };
   Ok(queries)
 
@@ -857,6 +910,14 @@ graph_printed mode all = rust
                           "at": cols[0], "role": cols[1],
                           "text": rest[0].get(k).map(|c| c[0].clone()),
                           "text_ref": rest[1].get(k).map(|c| c[0].clone()),
+                      })
+                  } else if mode == "permissions" {
+                      serde_json::json!({
+                          "request": k, "tool": cols[0], "what": cols[1],
+                          "always_rule": rest[0].get(k).map(|c| c[0].clone()),
+                          "allowed": rest[1].get(k).map(|c| c[0].clone()),
+                          "always": rest[2].get(k).map(|c| c[0].clone()),
+                          "reason": rest[3].get(k).map(|c| c[0].clone()),
                       })
                   } else if mode == "sessions" {
                       serde_json::json!({

@@ -27,7 +27,7 @@ import crate::event::{Hook, HookEvent, name_of, parse_entry, replies_of}
 import crate::fact::{Fact, Facts, Stamped}
 import crate::fsm::{Action, Input, State, awaiting, starting, state_name, step}
 import crate::launch::{COLS, Guest, Launch, ROWS, hook_command, session_id}
-import crate::screen::{Choice, Policy, Screen, api_errors, choice_keys, mcp_keys, partial_of, permission_options, prompt_keys, recognise, replies}
+import crate::screen::{Choice, Policy, Screen, always_rule, api_errors, choice_keys, mcp_keys, partial_of, permission_options, prompt_keys, recognise, replies}
 import crate::branch::{Plan, plan_args, planned, prompt_text, prompts_of, resumed_args, uncopied, uuid_of}
 import crate::transcript::{Tally, agent_path, facts_of, opening_of, task_of}
 
@@ -97,6 +97,9 @@ pub data Live
   -- The permission prompt up is a background subagent's, raised while the
   -- session was idle (answered, it is idle again).
   pub idle_prompt    bool
+  -- The rule the pending prompt's always option offers, once recorded ("" for
+  -- none yet).
+  pub offered        String
 
 -- A subagent of the session: its id, how far its transcript is read, its
 -- tally, and the Task/Agent call it answers ("" until known).
@@ -601,6 +604,8 @@ output_now d c bytes =
     snap_text = text.clone ()
     shown = api_errors $ &text
     partial = partial_of $ &text
+    rule = always_rule $ &text
+    offer = (with_live (&c) (move \l -> offer_noted l rule)).flatten ()
     noticed = (with_live (&c) (move \l -> noticed_in l screen text now shown)).unwrap_or ((false, false, None))
     fresh = (with_live (&c) (move \l -> partial_in l partial now)).flatten ()
     d2 = d.clone ()
@@ -621,7 +626,39 @@ output_now d c bytes =
       if let Some(t) = fresh {
           ~publish(d2, c2, Event::Partial(t, String::new(), false));
       }
+      if let Some(r) = offer {
+          ~record(d.clone(), c.launch.id.clone(), Fact::PermissionOffered(r));
+      }
       ()
+
+-- The rule the pending prompt's always option offers, the first time it is
+-- drawn once the hook has named the request (so the graph has its node):
+-- Some to record, else None. Forgotten when no prompt is pending.
+offer_noted : &mut Live -> Option String -> Option String
+offer_noted l rule =
+  named = awaiting_named $ &l.state
+  | !named =
+    l.offered := String::new ()
+    None
+  | rule is Some r && r != l.offered =
+    l.offered := r.clone ()
+    Some r
+  | _ = None
+
+awaiting_named : &State -> bool
+awaiting_named s =
+  | s is State::AwaitingPermission tool _ = !tool.is_empty ()
+  | _                                     = false
+
+-- The pending prompt's rule, when the screen drew it before the hook named
+-- the request.
+-- Lazy: nothing happens until the effect runs.
+offer_seen : Daemon -> Cell -> Effect () Never HNil
+offer_seen d c = suspend $ move \->
+  rule = always_rule $ &text_now (&c)
+  offer = (with_live (&c) (move \l -> offer_noted l rule)).flatten ()
+  | offer is Some r = record d (c.launch.id.clone ()) (Fact::PermissionOffered r)
+  | _               = succeed (())
 
 -- One read of the terminal; its end as `Closed`.
 pump : Daemon -> Cell -> Effect () VpilotError HNil
@@ -750,6 +787,7 @@ fresh_live = Live {
   skipping = false,
   copy = String::new (),
   idle_prompt = false,
+  offered = String::new (),
 }
 
 -- A spawned session, registered and running on its own fiber.
@@ -861,6 +899,7 @@ answer d id choice =
 prompt_noted : &mut Live -> bool -> ()
 prompt_noted l inside =
   l.idle_prompt := inside && l.state == State::Idle
+  l.offered := String::new ()
   ()
 
 idle_taken : &mut Live -> bool
@@ -909,6 +948,7 @@ with_options pending shown =
   labels = (permission_options shown).0
   | v.as_object_mut () is Some o =
     o.insert ("options".to_string ()) (Value::from labels)
+    o.insert ("always_rule".to_string ()) (Value::from (always_rule shown))
     ()
   | _ = ()
   v
@@ -1084,7 +1124,9 @@ hooked_other d c ev =
   told = publish (d.clone ()) (c.clone ()) (Event::Hooked (name_of (&ev.hook)) (detail_of (&ev.hook)))
   d2 = d.clone ()
   input = hook_input inside ev.hook
-  (told.widen ()).flat_map (move \_ -> apply d2 c input)
+  d3 = d.clone ()
+  c3 = c.clone ()
+  ((told.widen ()).flat_map (move \_ -> apply d2 c input)).flat_map (move \_ -> (offer_seen d3 c3).widen ())
 
 hook_input : bool -> Hook -> Input
 hook_input inside h =
@@ -1981,6 +2023,55 @@ test "a background subagent's permission prompt, allowed while the session is id
   exit = id_effect::testing::run_test (idle_prompt_scenario (sc.clone ()) d)
   | exit is id_effect::Exit::Success seen =
     assert_eq! \-> seen \-> (["idle", "awaiting-permission", "idle"].map (\s -> s.to_string ())).to_vec ()
+  | exit is other = panic! \-> "the prompt: {other | ?}"
+
+-- Claude Code 2.1.330's "don’t ask again for: cargo test *" prompt, drawn
+-- before its hook arrives and drawn again after it (#38).
+@cfg test
+offer_scenario : Scripted -> Daemon -> Effect (Value, Value) VpilotError HNil
+offer_scenario sc d =
+  out = sc.term.output.clone ()
+  start_req = Start {
+    dir = "/w".to_string (),
+    branch = None,
+    vm = None,
+    backend = "scripted".to_string (),
+    args = Vec::new (),
+  }
+  ask = serde_json::json!({"session_id": "b5cdeb76-4d9e-4846-afd7-a25c76684d86", "transcript_path": "/t.jsonl", "hook_event_name": "PermissionRequest", "tool_name": "Bash", "tool_input": {"command": "cargo test"}}).to_string ()
+  effect!
+    let tick = || sleep::<VpilotError, HNil>(Duration::from_millis(20));
+    let started = ~start(d.clone(), start_req);
+    let id = started["id"].as_str().unwrap_or_default().to_string();
+    ~out.offer::<VpilotError, HNil>(frame("idle"));
+    ~tick();
+    ~ingest(d.clone(), hook_line(&id, "permission-UserPromptSubmit"));
+    ~out.offer::<VpilotError, HNil>(frame("permission-ask-again"));
+    ~tick();
+    ~ingest(d.clone(), crate::event::envelope(&id, &ask));
+    ~out.offer::<VpilotError, HNil>(frame("permission-ask-again"));
+    ~tick();
+    let listed = ~list(d.clone());
+    let answered = ~answer(d.clone(), id.clone(), Choice::Always);
+    ~out.offer::<VpilotError, HNil>(None);
+    ~tick();
+    (listed, answered)
+
+test "the \"don’t ask again for:\" prompt: always is taken, and its rule recorded once and listed"
+  sc = scripted ()
+  rec = Recorded::default ()
+  d = world (sc.clone ()) (rec.clone ())
+  exit = id_effect::testing::run_test (offer_scenario (sc.clone ()) d)
+  | exit is id_effect::Exit::Success (listed, answered) =
+    assert_eq! \-> answered["always"] \-> true
+    assert_eq! \-> listed["sessions"][0]["permission"]["always_rule"] \-> "cargo test *"
+    typed = typed_of $ &sc.term
+    assert! \-> (typed.windows 2).any (\w -> w == [DOWN.to_string (), ENTER.to_string ()].as_slice ())
+    facts = recorded_of $ &rec
+    offers = ((facts.iter ().filter (\f -> kind_of (&f.fact) == "permission_offered")).map (\f -> f.fact.clone ())).collect () : Vec Fact
+    assert_eq! \-> offers \-> [Fact::PermissionOffered ("cargo test *".to_string ())].to_vec ()
+    kinds = ((facts.iter ().map (\f -> (kind_of (&f.fact)).to_string ())).filter (\k -> k.starts_with "permission_")).collect () : Vec String
+    assert_eq! \-> kinds \-> (["permission_requested", "permission_offered", "permission_answered"].map (\k -> k.to_string ())).to_vec ()
   | exit is other = panic! \-> "the prompt: {other | ?}"
 
 @cfg test
