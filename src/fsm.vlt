@@ -73,11 +73,31 @@ keys_for p s =
   | dialog_keys p s is Some k = [Action::Keys k].to_vec ()
   | _                         = Vec::new ()
 
+-- How the policy answers a start-up dialog, for the graph: accepted,
+-- rejected or declined; None when it leaves the dialog to the operator.
+pub policy_answer : Policy -> Screen -> Option String
+policy_answer p s =
+  | (dialog_keys p s).is_none ()                         = None
+  | matches!(s, Screen::Trust(_)) || (matches!(s, Screen::Mcp | Screen::McpCleared) && p.mcp) = Some $ "accepted".to_string ()
+  | matches!(s, Screen::Mcp | Screen::McpCleared)       = Some $ "rejected".to_string ()
+  | _                                                   = Some $ "declined".to_string ()
+
+-- A start-up dialog: the state, its keys, and, the first time the policy
+-- answers it, a DialogAnswered fact (by: policy). A dialog redrawn while it
+-- is answered (trust's two steps, MCP's Esc then Enter) is recorded once.
+dialog_seen : Policy -> State -> Screen -> &str -> (State, Vec Action)
+dialog_seen p s screen name =
+  next = State::Dialog (name.to_string ())
+  mut acts = keys_for p screen
+  | s != next && policy_answer p screen is Some how = acts.push (Action::Record (Fact::DialogAnswered (name.to_string ()) how ("policy".to_string ())))
+  | _ = ()
+  (next, acts)
+
 seen : Policy -> State -> Screen -> (State, Vec Action)
 seen p s screen =
-  | starting (&s) && matches!(screen, Screen::Trust(_)) = (State::Dialog ("trust".to_string ()), keys_for p screen)
-  | starting (&s) && matches!(screen, Screen::Mcp | Screen::McpCleared) = (State::Dialog ("mcp".to_string ()), keys_for p screen)
-  | starting (&s) && matches!(screen, Screen::Imports(_)) = (State::Dialog ("imports".to_string ()), keys_for p screen)
+  | starting (&s) && matches!(screen, Screen::Trust(_)) = dialog_seen p s screen "trust"
+  | starting (&s) && matches!(screen, Screen::Mcp | Screen::McpCleared) = dialog_seen p s screen "mcp"
+  | starting (&s) && matches!(screen, Screen::Imports(_)) = dialog_seen p s screen "imports"
   | starting (&s) && screen == Screen::Ready       = (State::Idle, Vec::new ())
   | s == State::Running && screen == Screen::Permission = (State::AwaitingPermission (String::new ()) (String::new ()), Vec::new ())
   | _                                              = (s, Vec::new ())
@@ -134,8 +154,13 @@ answered s choice keys idle =
   reason = reason_of $ &choice
   | s is State::AwaitingPermission _ _ && choice == Choice::Deny = (State::Idle, [Action::Type keys, Action::Record (Fact::PermissionAnswered false false (String::new ()))].to_vec ())
   | s is State::AwaitingPermission _ _ = (after_allow idle, [Action::Type keys, Action::Record (Fact::PermissionAnswered allow always reason)].to_vec ())
-  | s == State::Dialog ("mcp".to_string ()) = (s, [Action::Type keys].to_vec ())
+  | s == State::Dialog ("mcp".to_string ()) = (s, [Action::Type keys, Action::Record (Fact::DialogAnswered ("mcp".to_string ()) (mcp_answer allow) ("operator".to_string ()))].to_vec ())
   | _ = (s, Vec::new ())
+
+mcp_answer : bool -> String
+mcp_answer allow =
+  | allow = "accepted".to_string ()
+  | _     = "rejected".to_string ()
 
 after_allow : bool -> State
 after_allow idle =
@@ -200,12 +225,13 @@ run inputs =
 test "start-up: trust accepted in two keys, MCP servers rejected, then idle"
   (s, acts) = run $ [Input::Seen (Screen::Trust false), Input::Seen (Screen::Trust true), Input::Seen Screen::Mcp, Input::Seen Screen::Ready].to_vec ()
   assert_eq! \-> s \-> State::Idle
-  assert_eq! \-> acts \-> [Action::Keys (DOWN.to_string ()), Action::Keys (ENTER.to_string ()), Action::Keys (ESC.to_string ())].to_vec ()
+  assert_eq! \-> acts \-> [Action::Keys (DOWN.to_string ()), answered_by "trust" "accepted" "policy", Action::Keys (ENTER.to_string ()), Action::Keys (ESC.to_string ()), answered_by "mcp" "rejected" "policy"].to_vec ()
 
 test "after the MCP dialog, the external-imports one: declined, then idle"
   (s, acts) = run $ [Input::Seen Screen::Mcp, Input::Seen (Screen::Imports true), Input::Seen Screen::McpCleared, Input::Seen Screen::Ready].to_vec ()
   assert_eq! \-> s \-> State::Idle
-  assert_eq! \-> acts \-> [Action::Keys (ESC.to_string ()), Action::Keys (ENTER.to_string ()), Action::Keys (ENTER.to_string ())].to_vec ()
+  assert_eq! \-> keys_in (&acts) \-> [Action::Keys (ESC.to_string ()), Action::Keys (ENTER.to_string ()), Action::Keys (ENTER.to_string ())].to_vec ()
+  assert! \-> acts.contains (&answered_by "imports" "declined" "policy")
 
 test "a turn: prompt, tool call, stop"
   (s, acts) = run $ [Input::Seen Screen::Ready, Input::Hooked (Hook::UserPromptSubmit ("hi".to_string ())), Input::Hooked (Hook::PreToolUse ("Bash".to_string ()) ("t1".to_string ())), Input::Hooked (Hook::Stop ("OK".to_string ()))].to_vec ()
@@ -275,11 +301,13 @@ test "the MCP dialog is answered like a prompt: allow Enter, deny Esc"
   deny.push (Input::Answered Choice::Deny (esc ()) false)
   (s2, a2) = run deny
   assert_eq! \-> s2 \-> State::Dialog ("mcp".to_string ())
-  assert_eq! \-> a2.last () \-> Some (&Action::Type (esc ()))
+  assert! \-> a2.contains (&Action::Type (esc ()))
+  assert_eq! \-> a2.last () \-> Some (&answered_by "mcp" "rejected" "operator")
   mut allow = dialog.clone ()
   allow.push (Input::Answered Choice::Allow (enter ()) false)
   (_, a3) = run allow
-  assert_eq! \-> a3.last () \-> Some (&Action::Type (enter ()))
+  assert! \-> a3.contains (&Action::Type (enter ()))
+  assert_eq! \-> a3.last () \-> Some (&answered_by "mcp" "accepted" "operator")
   assert! \-> !awaiting (&State::Idle)
 
 test "an interrupt sends Esc and ends the turn; with no turn running it does nothing"
@@ -318,3 +346,28 @@ test "a background subagent's prompt, raised while idle: answered, the session i
   assert! \-> acts.contains (&Action::Record (Fact::PermissionAnswered true false (String::new ())))
   (s2, _) = step (default_policy ()) waiting (Input::Answered Choice::Deny (esc ()) true)
   assert_eq! \-> s2 \-> State::Idle
+
+@cfg test
+answered_by : &str -> &str -> &str -> Action
+answered_by dialog how by = Action::Record (Fact::DialogAnswered (dialog.to_string ()) (how.to_string ()) (by.to_string ()))
+
+@cfg test
+keys_in : &[Action] -> Vec Action
+keys_in acts = ((acts.iter ().filter (\a -> matches!(a, Action::Keys(_)))).cloned ()).collect ()
+
+test "#49: the start-up policy's answers are facts, once per dialog, by policy; a dialog left to the operator is none"
+  (_, acts) = run $ [Input::Seen Screen::Mcp, Input::Seen Screen::McpCleared, Input::Seen Screen::Ready].to_vec ()
+  assert_eq! \-> acts \-> [Action::Keys (ESC.to_string ()), answered_by "mcp" "rejected" "policy", Action::Keys (ENTER.to_string ())].to_vec ()
+  take = Policy {
+    trust = true,
+    mcp = true,
+  }
+  (_, taken) = step take State::Starting (Input::Seen Screen::Mcp)
+  assert_eq! \-> taken \-> [Action::Keys (ENTER.to_string ()), answered_by "mcp" "accepted" "policy"].to_vec ()
+  ask = Policy {
+    trust = false,
+    mcp = false,
+  }
+  (s, none) = step ask State::Starting (Input::Seen (Screen::Trust false))
+  assert_eq! \-> s \-> State::Dialog ("trust".to_string ())
+  assert! \-> none.is_empty ()

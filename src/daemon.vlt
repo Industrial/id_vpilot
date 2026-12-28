@@ -725,6 +725,17 @@ ended_ok e =
   | e is Closed _ = succeed (())
   | _             = fail e
 
+-- A session's life on the daemon's stderr (the journal): started, ended,
+-- removed from the list, and every session stopped at the daemon's end. So
+-- the journal says why a session left `vpilot ls` (#50).
+pub life_line : &str -> &str -> String
+life_line id what = "vpilot: {id}: {what}"
+
+journal : &str -> ()
+journal line =
+  eprintln! \-> "{line}"
+  ()
+
 -- However the use ended: hang up, the end published and recorded, the
 -- settings removed, waiters told.
 released : Daemon -> Cell -> Effect () Never HNil
@@ -733,6 +744,7 @@ released d c = effect!
   ~apply(d.clone(), c.clone(), Input::Exited(why.clone())).catch(|_| id_effect::succeed(()));
   let reason = with_live(&c, |l| match &l.state { State::Stopped(r) if !r.is_empty() => r.clone(), _ => why.clone() }).unwrap_or(why);
   ~publish(d.clone(), c.clone(), Event::Ended(reason.clone()));
+  journal(&life_line(&c.launch.id, &format!("ended ({reason})")));
   ~record(d.clone(), c.launch.id.clone(), Fact::SessionEnded(reason));
   ~kept_origin(d.clone(), c.clone());
   ~c.backend.0.release(c.launch.clone());
@@ -813,6 +825,7 @@ began d b repo l t =
   session = acquire_use_release (succeed (c.clone ())) (move \cell -> used (d2.clone ()) cell) (move \cell _kind -> released (d3.clone ()) cell)
   effect!
     registered_in(&d, c.clone());
+    journal(&life_line(&l.id, &format!("started ({} in {})", l.backend, l.dir)));
     ~record(d.clone(), l.id.clone(), Fact::SessionStarted(l.dir.clone(), l.backend.clone(), repo, l.branch.clone(), l.vm.as_ref().map(|g| g.slot)));
     ~publish(d.clone(), c2.clone(), Event::StateIs(state_name(&State::Starting)));
     let handle = ~session.fork_daemon();
@@ -1027,6 +1040,7 @@ stop_now d id =
           }
       }
       removed(&d, &gone);
+      journal(&life_line(&gone, "stopped by request, removed from the list"));
       ok_with(json!({"id": id, "stopped": true}))
 
 -- Every session stopped, for the daemon's own release.
@@ -1037,6 +1051,8 @@ stop_all d = suspend $ move \-> stop_all_now d
 stop_all_now : Daemon -> Effect () Never HNil
 stop_all_now d =
   ids = ((d.sessions.lock ().ok ()).map (\m -> m.keys ().cloned ().collect ())).unwrap_or_default () : Vec String
+  | !ids.is_empty () = journal (&"vpilot: the daemon is ending: stopping {ids.len ()} session(s): {ids.join ", "}")
+  | _                = ()
   steps = (ids.into_iter ().map (\id -> ((stop (d.clone ()) id).map (\_ -> ())).catch (\_ -> succeed (())))).collect () : Vec (Effect () Never HNil)
   (all steps Concurrency::Unbounded).map (\_ -> ())
 
@@ -1610,7 +1626,8 @@ test "a whole session against a scripted terminal: dialogs, a turn, a permission
     kinds = ((recorded_of (&rec)).iter ().map (\f -> (kind_of (&f.fact)).to_string ())).collect () : Vec String
     assert! \-> kinds.contains (&"said".to_string ()) && kinds.contains (&"usage".to_string ()) && kinds.contains (&"mode_set".to_string ())
     hooks = ((kinds.iter ().filter (\k -> !matches!(k.as_str (), "said" | "usage" | "mode_set" | "model_set" | "prompted"))).cloned ()).collect () : Vec String
-    assert_eq! \-> hooks \-> (["session_started", "turn_started", "turn_ended", "permission_requested", "permission_answered", "session_ended"].map (\k -> k.to_string ())).to_vec ()
+    assert_eq! \-> hooks \-> (["session_started", "dialog_answered", "dialog_answered", "turn_started", "turn_ended", "permission_requested", "permission_answered", "session_ended"].map (\k -> k.to_string ())).to_vec ()
+    assert! \-> (recorded_of (&rec)).iter ().any (\f -> f.fact == Fact::DialogAnswered ("mcp".to_string ()) ("rejected".to_string ()) ("policy".to_string ()))
     launched = crate::backend::launched_of $ &sc
     assert_eq! \-> launched[0].settings \-> "/run/v/sessions/v5-1/settings.json"
     assert_eq! \-> launched[0].hook_command \-> "'/bin/vpilot' hook --socket '/run/v/hook.sock' --session 'v5-1'"
@@ -2238,3 +2255,7 @@ test "an ended VM session's branches: free slots, new branches from its base, it
     assert! \-> (crate::backend::launched_of (&sc)).iter ().all (\l -> (l.restore.clone ()).is_none_or (\r -> !(std::path::Path::new (&r.1)).exists ()))
   | exit is other = panic! \-> "the VM branches: {other | ?}"
   (std::fs::remove_dir_all $ &dir).ok ()
+
+test "#50: a session's start, end and removal are journal lines naming it"
+  assert_eq! \-> life_line "v1-1" "started (host in /w)" \-> "vpilot: v1-1: started (host in /w)"
+  assert_eq! \-> life_line "v1-1" "stopped by request, removed from the list" \-> "vpilot: v1-1: stopped by request, removed from the list"

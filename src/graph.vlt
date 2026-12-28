@@ -11,6 +11,7 @@
 --   Session            id (vpilot's session id), uid (HOST/ID: unique across hosts),
 --                      part_of Host (for good), dir, backend, ended (the reason)
 --                      permission_mode, model, effort (from the transcript; one open each)
+--                      dialog (a start-up dialog answered: `mcp: rejected by policy`; one per dialog)
 --                      runs_on Host     (open while the session lives; `via`: the backend)
 --                      runs_in Slot     (a VM session; open while it lives)
 --                      on_branch Branch
@@ -170,6 +171,7 @@ predicates = [
   spec "resumed_from" "Session" "kind:Session" true,
   spec "edits" "Turn" "kind:Turn" true,
   spec "retries" "Turn" "kind:Turn" true,
+  spec "dialog" "Session" "str" false,
 ].to_vec ()
 
 -- What a statement points at: something with a key, or a value.
@@ -289,6 +291,7 @@ plan_in known host s =
   | f is Fact::Dequeued n                    = dequeued known (&me) (*n)
   | f is Fact::Prompted uuid                  = prompted known (&me) uuid
   | f is Fact::Forked from at how turn        = forked known (&me) from at how turn
+  | f is Fact::DialogAnswered name how by     = dialog_answered known (&me) name how by
   | f is Fact::ModeSet mode                   = replaced known (&"{me}/mode") (&me) "permission_mode" (text mode)
   | f is Fact::ModelSet model effort          = [replaced known (&"{me}/model") (&me) "model" (text model), replaced known (&"{me}/effort") (&me) "effort" (text effort)].concat ()
   | _                                        = Vec::new ()
@@ -699,6 +702,14 @@ spawned known me id agent =
 -- A one-valued statement that changes: the open one ended, the new one said.
 replaced : &BTreeSet String -> &str -> &str -> &str -> Obj -> Vec Op
 replaced known st subject pred o = [closed known st, [named st subject pred o].to_vec ()].concat ()
+
+-- A start-up dialog answered (#49): `NAME: HOW by BY` on the Session, once
+-- per dialog (a dialog answered again, as MCP's after the imports one is, says nothing new).
+dialog_answered : &BTreeSet String -> &str -> &str -> &str -> &str -> Vec Op
+dialog_answered known me name how by =
+  key = "{me}/dialog:{name}"
+  | known.contains (&key) = Vec::new ()
+  | _                     = [named (&key) me "dialog" (text (&"{name}: {how} by {by}"))].to_vec ()
 
 todos : &BTreeSet String -> &str -> &str -> u64 -> u64 -> Vec Op
 todos known me items done total =
@@ -1182,3 +1193,16 @@ test "#45: a plan's End of a statement already ended, or never open, is dropped"
   -- A statement said again under the key can be ended again.
   again = [Op::End ("s:v1/waits_for".to_string ()), named "s:v1/waits_for" "s:v1" "waits_for" (to "s:v1"), Op::End ("s:v1/waits_for".to_string ())].to_vec ()
   assert_eq! \-> settled (&known) (again.clone ()) \-> again
+
+test "#49: a start-up dialog's answer is said of the session once, with who answered it"
+  facts = [
+    at 1 (Fact::SessionStarted ("/w".to_string ()) ("vm".to_string ()) None None (Some 1)),
+    at 2 (Fact::DialogAnswered ("mcp".to_string ()) ("rejected".to_string ()) ("policy".to_string ())),
+    at 3 (Fact::DialogAnswered ("imports".to_string ()) ("declined".to_string ()) ("policy".to_string ())),
+    at 4 (Fact::DialogAnswered ("mcp".to_string ()) ("rejected".to_string ()) ("policy".to_string ())),
+  ].to_vec ()
+  (plans, _) = replay facts
+  assert_eq! \-> plans[1] \-> [named "s:v1/dialog:mcp" "s:v1" "dialog" (text "mcp: rejected by policy")].to_vec ()
+  assert_eq! \-> plans[2] \-> [named "s:v1/dialog:imports" "s:v1" "dialog" (text "imports: declined by policy")].to_vec ()
+  assert! \-> plans[3].is_empty ()
+  assert! \-> (predicates ()).iter ().any (\p -> p.name == "dialog" && p.domain == "Session" && !p.one)

@@ -695,6 +695,37 @@ test "vpilot graph permissions: the request, the rule its always option offered,
     assert! \-> r[6].is_empty ()
   | got is other = panic! \-> "the permissions in the graph: {other | ?}"
 
+-- `vpilot graph sessions`' dialog query over a session whose start-up
+-- dialogs vpilot's policy answered (the MCP one twice): its rows.
+@cfg test
+dialogs_listed : Effect (Vec String) VpilotError HNil
+dialogs_listed = rust
+  in_memory().flat_map(|g| {
+      let graph = g.graph.clone();
+      let answered = |at: u64, d: &str, how: &str| stamped("v1", at, Fact::DialogAnswered(d.to_string(), how.to_string(), "policy".to_string()));
+      let facts = vec![
+          stamped("v1", 1000, Fact::SessionStarted("/w".to_string(), "vm".to_string(), None, None, Some(1))),
+          answered(1010, "mcp", "rejected"),
+          answered(1020, "imports", "declined"),
+          answered(1030, "mcp", "rejected"),
+      ];
+      published(g, facts).widen().flat_map(move |_| {
+          let queries = graph_queries(&["sessions".to_string()]).expect("queries");
+          let q = queries.last().cloned().expect("the dialog query");
+          rows_of(graph, q).map(|r| {
+              let mut said: Vec<String> = r.iter().map(|row| row.split_once(' ').map(|p| p.1.to_string()).unwrap_or_default()).collect();
+              said.sort();
+              said
+          })
+      })
+  })
+
+test "#49: vpilot graph sessions lists who answered each start-up dialog, once each"
+  got = id_effect::testing::run_test dialogs_listed
+  | got is id_effect::Exit::Success r =
+    assert_eq! \-> r \-> ["\"imports: declined by policy\"".to_string (), "\"mcp: rejected by policy\"".to_string ()].to_vec ()
+  | got is other = panic! \-> "the dialogs in the graph: {other | ?}"
+
 -- Every fact transacted in order: what refused each one, if anything did.
 @cfg test
 refusals : Vec Stamped -> Effect (Vec String) VpilotError HNil
@@ -1002,6 +1033,7 @@ graph_queries what = rust
           Query::find([v("s"), v("i")]).when(edge(v("s"), "forked_from", v("x"))).when(edge(v("x"), "id", v("i"))),
           Query::find([v("s"), v("i")]).when(edge(v("s"), "resumed_from", v("x"))).when(edge(v("x"), "id", v("i"))),
           Query::find([v("s"), v("u")]).when(edge(v("s"), "uid", v("u"))),
+          Query::find([v("s"), v("d")]).when(kind(v("s"), "Session")).when(edge(v("s"), "dialog", v("d"))),
       ],
       ["turns", id] => {
           let mine = |q: Query| q.when(kind(v("t"), "Turn")).when(edge(v("t"), "part_of", v("s"))).when(edge(v("s"), by_id(id), id.to_string()));
@@ -1066,6 +1098,18 @@ graph_printed mode all = rust
   {
           let first = keyed(&all[0].rows);
           let rest: Vec<HashMap<String, Vec<serde_json::Value>>> = all[1..].iter().map(|r| keyed(&r.rows)).collect();
+          // A session's start-up dialogs and who answered them (#49): every row, not one.
+          let mut dialogs: HashMap<String, Vec<serde_json::Value>> = HashMap::new();
+          if mode == "sessions" {
+              if let Some(rows) = all.get(11) {
+                  for r in &rows.rows {
+                      dialogs.entry(r.0[0].to_string()).or_default().push(text(&r.0[1]));
+                  }
+              }
+              for d in dialogs.values_mut() {
+                  d.sort_by_key(|x| x.to_string());
+              }
+          }
           let mut lines: Vec<serde_json::Value> = first
               .iter()
               .map(|(k, cols)| {
@@ -1097,6 +1141,7 @@ graph_printed mode all = rust
                           "forked_from": rest[6].get(k).or(rest[7].get(k)).map(|c| c[0].clone()),
                           "resumed_from": rest[8].get(k).map(|c| c[0].clone()),
                           "uid": rest[9].get(k).map(|c| c[0].clone()),
+                          "dialogs": dialogs.get(k).cloned().unwrap_or_default(),
                       })
                   } else {
                       serde_json::json!({
@@ -1112,8 +1157,12 @@ graph_printed mode all = rust
               })
               .collect();
           lines.sort_by_key(|l| (l["at"].as_i64().unwrap_or(0), l.to_string()));
+          // A reader that has gone (`… | head`) ends the output quietly (#48).
+          let mut out = std::io::stdout().lock();
           for l in lines {
-              println!("{l}");
+              if !matches!(crate::common::line_to(&mut out, &l.to_string()), Ok(true)) {
+                  break;
+              }
           }
   }
 
