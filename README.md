@@ -102,7 +102,7 @@ line back, or, for `watch`, one line per event until the session ends.
 | `{"op":"keys","id":I,"keys":K}` | `{"ok":true,"id"}`: `K` is written as it is (the CLI turns the names below into bytes) |
 | `{"op":"screen","id":I}` | `{"ok":true,"id","screen":TEXT}` |
 | `{"op":"watch","id":I,"screen":false?}` | a stream of events (the history first) |
-| `{"op":"stop","id":I}` | `{"ok":true,"id","stopped":true}` |
+| `{"op":"stop","id":I}` | `{"ok":true,"id","stopped":true}` (a running turn or a pending prompt is interrupted first, Esc: the prompt is never answered by the stop; 0.8.3) |
 | `{"op":"turns","id":I}` | `{"ok":true,"id","turns":[{"turn","prompt"}]}`: a session's turns (running or ended), oldest first, `turn` the prompt's transcript uuid (0.7) |
 | `{"op":"fork","id":I,"turn":T?,"slot":N?,"branch":B?}` | `{"ok":true,"id","from","how","at","redoes"}`: a new session (`id`) with session `I`'s conversation, all of it or up to and including turn `T` (0.7); a VM session's in slot `N` on branch `B` (0.7.1; both chosen when absent); see *Branches* |
 | `{"op":"retry","id":I,"turn":T}`, `{"op":"edit","id":I,"turn":T,"text":X}` | as `fork`, up to the turn before `T`; `T`'s prompt (retry) or `X` (edit) is queued and typed once the new session is idle |
@@ -216,10 +216,10 @@ valid interval, so `AsOf::valid_at(t)` answers "what was true at t"):
 | `Slot` | `number` (int), `part_of` → Host |
 | `Repository` | `path` (str: the directory a session was started from, or the guest's clone URL), `part_of` → Host |
 | `Branch` | `name` (str), `part_of` → Repository |
-| `Session` | `id` (str: vpilot's session id), `uid` (str: `HOST/ID`, as in `vpilot ls`, unique across hosts; 0.8), `part_of` → Host (for good; 0.8), `dir`, `backend` (str); from the transcript (0.6): `permission_mode` (`default`, `acceptEdits`, `plan`, `auto`, …), `model`, `effort` (str; one open value each, replaced when it changes); `runs_on` → Host (open while the session lives; property `via`: the backend); `runs_in` → Slot (VM sessions, open while it lives); `on_branch` → Branch; `working_on` → Turn (open while the turn runs); `waits_for` → PermissionRequest (open until answered; property `answered`: bool); `forked_from` → Turn (the last turn it keeps), or → Session (a branch with no turn of it kept, or of a session older than 0.7); `resumed_from` → Session (0.7: see *Branches*); `ended` (str: the reason; `daemon_stopped` for a session a killed daemon left) |
+| `Session` | `id` (str: vpilot's session id), `uid` (str: `HOST/ID`, as in `vpilot ls`, unique across hosts; 0.8), `part_of` → Host (for good; 0.8), `dir`, `backend` (str); from the transcript (0.6): `permission_mode` (`default`, `acceptEdits`, `plan`, `auto`, …), `model`, `effort` (str; one open value each, replaced when it changes); `runs_on` → Host (open while the session lives; property `via`: the backend); `runs_in` → Slot (VM sessions, open while it lives); `on_branch` → Branch; `working_on` → Turn (open while the turn runs); `waits_for` → PermissionRequest (open until answered or given up: the turn or the session over; property `answered`: bool); `forked_from` → Turn (the last turn it keeps), or → Session (a branch with no turn of it kept, or of a session older than 0.7); `resumed_from` → Session (0.7: see *Branches*); `ended` (str: the reason; `daemon_stopped` for a session a killed daemon left) |
 | `Turn` | `part_of` → Session, `prompt`, `reply` or `error` (str), `outcome` (`ended`, `failed`, `interrupted`); `prompt_uuid` (str: its prompt line's transcript uuid, 0.7); `edits` / `retries` → Turn (a branch's first turn: the turn it redoes, 0.7) |
 | `ToolCall` | `part_of` → Turn (or Session), `tool`, `tool_use_id` (str); from the transcript: `input` or `input_ref` (its JSON), `output` or `output_ref`, `status` (`ok`, `error`, `interrupted`), `exit` (int, Bash); `read` / `edited` → File, `ran` → Command, `fetched` → URL, `spawned` → Subagent |
-| `PermissionRequest` | `session` → Session, `part_of` → Turn (or Session), `tool`, `what` (str), `allowed` (bool), `always` (bool, true: the "always allow" option; 0.6), `reason` (str: what a no with a reason told Claude; 0.6), `always_rule` (str: the rule the prompt's always option offers, exactly as Claude Code draws it, e.g. `cargo test *` from "Yes, and don’t ask again for: cargo test *": the label for an always button; said while the request is pending, once the option is drawn; absent when the option names none; 0.8.1) |
+| `PermissionRequest` | `session` → Session, `part_of` → Turn (or Session), `tool`, `what` (str), `allowed` (bool), `always` (bool, true: the "always allow" option; 0.6), `reason` (str: what a no with a reason told Claude; 0.6), `always_rule` (str: the rule the prompt's always option offers, exactly as Claude Code draws it, e.g. `cargo test *` from "Yes, and don’t ask again for: cargo test *": the label for an always button; said while the request is pending, once the option is drawn; absent when the option names none; 0.8.1), `status` (str: `abandoned`, given up unanswered: its turn interrupted or over, a new request, or the session ended; 0.8.3) |
 
 From the transcript (0.5): the daemon reads each session's Claude Code
 transcript (the path the SessionStart hook names; a VM session's from the
@@ -239,7 +239,7 @@ end, and writes the whole conversation in:
 | `URL` | `url` |
 | `Commit` | `sha`, `subject`; `Session` `committed` / `pushed` → Commit (read off `git commit` / `git push` output) |
 | `PullRequest` | `url`, `number`; `Session` `opened` → PullRequest (read off `gh pr create` output) |
-| `Pending` | `part_of` → Session, `text` or `text_ref`, `status` (`sent`); `Session` `queued` → Pending, open until it is sent |
+| `Pending` | `part_of` → Session, `text` or `text_ref`, `status` (`sent`; `unsent`: the session ended first, 0.8.3); `Session` `queued` → Pending, open until it is sent or the session ends |
 
 `at` is milliseconds since the epoch, the transcript line's own time (and
 the statements' valid time). `File`, `Command`, `URL`, `Commit` and
@@ -298,7 +298,8 @@ slot's share is the next session's), and its branches read that.
 `vpilot graph sessions` prints each session's `forked_from` (a session id),
 `forked_at` (a turn) and `resumed_from`; `vpilot graph turns ID` each turn's
 `turn`, `edits` and `retries`. `vpilot graph permissions ID` prints each of a session's
-permission requests: `request`, `tool`, `what`, `always_rule`, `allowed`, `always`, `reason`.
+permission requests: `request`, `tool`, `what`, `always_rule`, `allowed`, `always`, `reason`,
+`status` and `waiting` (true while the session waits for it; 0.8.3).
 
 Text over 1024 bytes is not in the graph: it is kept beside it,
 content-addressed, in `blobs/` next to the graph's directory

@@ -64,6 +64,10 @@ pub const PARTIAL_MS : u64 = 100
 -- How long `stop` waits for claude to exit after `/exit` before hanging up.
 pub const STOP_GRACE_SECS : u64 = 10
 
+-- How long `stop` lets claude take the Esc that interrupts a turn before
+-- `/exit` is typed (keys right after Esc would read as Alt-key).
+pub const STOP_ESC_MS : u64 = 500
+
 -- What a session's fibers and requests share, behind one lock.
 pub data Live
   pub state          State
@@ -1001,12 +1005,19 @@ stop_now d id =
   | cell_of (&d) (&id) is Err e = fail e
   | cell_of (&d) (&id) is Ok c  =
     finished = matches!(state_of (&c), State::Stopped(_))
+    in_turn = matches!(state_of (&c), State::Running | State::AwaitingPermission(_, _))
     t = c.term.clone ()
     waited = (c.done.wait ()).timeout (Duration::from_secs STOP_GRACE_SECS)
     handle = taken $ &c
     gone = id.clone ()
     effect!
       if !finished {
+          // A running turn or a pending prompt is interrupted first (Esc):
+          // `/exit`'s Enter would answer the prompt's highlighted Yes (#45).
+          if in_turn {
+              ~apply(d.clone(), c.clone(), Input::Interrupted).catch(|_| id_effect::succeed(()));
+              ~sleep::<VpilotError, HNil>(Duration::from_millis(STOP_ESC_MS));
+          }
           ~typed(t, prompt_keys("/exit")).catch(|_| id_effect::succeed(()));
           let exited = ~waited;
           if exited.is_none() {
@@ -1604,6 +1615,51 @@ test "a whole session against a scripted terminal: dialogs, a turn, a permission
     assert_eq! \-> launched[0].settings \-> "/run/v/sessions/v5-1/settings.json"
     assert_eq! \-> launched[0].hook_command \-> "'/bin/vpilot' hook --socket '/run/v/hook.sock' --session 'v5-1'"
   | exit is other = panic! \-> "the session failed: {other | ?}"
+
+-- A session stopped at its permission prompt: claude exits a moment after
+-- the stop (the output closes), while `stop` waits.
+@cfg test
+stopped_at_prompt : Scripted -> Daemon -> Effect (Vec String, String) VpilotError HNil
+stopped_at_prompt sc d =
+  out = sc.term.output.clone ()
+  start_req = Start {
+    dir = "/w".to_string (),
+    branch = None,
+    vm = None,
+    backend = "scripted".to_string (),
+    args = Vec::new (),
+  }
+  effect!
+    let tick = || sleep::<VpilotError, HNil>(Duration::from_millis(20));
+    let started = ~start(d.clone(), start_req);
+    let id = started["id"].as_str().unwrap_or_default().to_string();
+    ~out.offer::<VpilotError, HNil>(frame("idle"));
+    ~tick();
+    ~ingest(d.clone(), hook_line(&id, "ok-SessionStart"));
+    ~send(d.clone(), id.clone(), "edit a".to_string());
+    ~ingest(d.clone(), hook_line(&id, "ok-UserPromptSubmit"));
+    ~ingest(d.clone(), hook_line(&id, "permission-PermissionRequest"));
+    let at_prompt = state_now(&d, &id);
+    let closing = out.clone();
+    let _exits = ~sleep::<VpilotError, HNil>(Duration::from_millis(1000)).flat_map(move |_| closing.offer::<VpilotError, HNil>(None)).fork_daemon();
+    ~stop(d.clone(), id.clone());
+    (vec![at_prompt], id)
+
+test "#45: stop at a pending permission prompt is Esc first: the prompt is not answered by /exit's Enter, the turn is interrupted"
+  sc = scripted ()
+  rec = Recorded::default ()
+  d = world (sc.clone ()) (rec.clone ())
+  exit = id_effect::testing::run_test (stopped_at_prompt (sc.clone ()) d)
+  | exit is id_effect::Exit::Success (seen, _) =
+    assert_eq! \-> seen \-> ["awaiting-permission".to_string ()].to_vec ()
+    typed = typed_of $ &sc.term
+    n = typed.len ()
+    assert! \-> n >= 4 \-> "typed: {typed | ?}"
+    assert_eq! \-> typed.get (std::ops::RangeFrom { start = n - 4 }) \-> Some ([ESC.to_string (), "\u{15}".to_string (), "/exit".to_string (), ENTER.to_string ()].as_slice ())
+    kinds = ((recorded_of (&rec)).iter ().map (\f -> (kind_of (&f.fact)).to_string ())).collect () : Vec String
+    hooks = ((kinds.iter ().filter (\k -> !matches!(k.as_str (), "said" | "usage" | "mode_set" | "model_set" | "prompted"))).cloned ()).collect () : Vec String
+    assert_eq! \-> hooks \-> (["session_started", "turn_started", "permission_requested", "turn_interrupted", "session_ended"].map (\k -> k.to_string ())).to_vec ()
+  | exit is other = panic! \-> "the stopped session failed: {other | ?}"
 
 test "a session that does not spawn is not listed, and its settings are released"
   mut sc = scripted ()

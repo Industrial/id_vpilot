@@ -109,7 +109,8 @@ draft_of known ops at_ms = rust
   let mut temps: HashMap<String, Temp> = HashMap::new();
   let mut made: Vec<(String, Temp)> = Vec::new();
   let mut aliased: Vec<(String, Ref)> = Vec::new();
-  let node = |temps: &HashMap<String, Temp>, aliased: &[(String, Ref)], k: &str| -> Option<Node> {
+  let mut retracted: std::collections::HashSet<id_effect_graph::Id> = std::collections::HashSet::new();
+  let node =|temps: &HashMap<String, Temp>, aliased: &[(String, Ref)], k: &str| -> Option<Node> {
       temps
           .get(k)
           .map(|t| Node::from(*t))
@@ -141,8 +142,12 @@ draft_of known ops at_ms = rust
               }
           }
           Op::End(k) => {
+              // A statement is retracted once: the graph refuses a whole
+              // transaction that retracts one twice (#45).
               if let Some(r) = known.get(k) {
-                  d.retract(r.id().clone());
+                  if retracted.insert(r.id().clone()) {
+                      d.retract(r.id().clone());
+                  }
               }
           }
           Op::Alias(k, old) => {
@@ -685,6 +690,9 @@ test "vpilot graph permissions: the request, the rule its always option offered,
     assert_eq! \-> r[2] \-> ["true".to_string ()].to_vec ()
     assert_eq! \-> r[3] \-> ["true".to_string ()].to_vec ()
     assert! \-> r[4].is_empty ()
+    -- Answered: no status, nothing waits for it.
+    assert! \-> r[5].is_empty ()
+    assert! \-> r[6].is_empty ()
   | got is other = panic! \-> "the permissions in the graph: {other | ?}"
 
 -- Every fact transacted in order: what refused each one, if anything did.
@@ -740,6 +748,96 @@ test "#41: a turn stopped at its prompt, the session stopped, another started an
   got = id_effect::testing::run_test (refusals stopped_then_another)
   | got is id_effect::Exit::Success r = assert_eq! \-> r \-> (Vec::new () : Vec String)
   | got is other = panic! \-> "the refusals: {other | ?}"
+
+-- #45 as muninn recorded it: a session stopped (`{"op":"stop"}`) while its
+-- Edit prompt was pending, so the end came with the turn and the request
+-- open; then the other ways a stop meets a session: during a running turn
+-- with a prompt queued, twice, after an answer, after an interrupt.
+@cfg test
+stopped_sessions : Vec Stamped
+stopped_sessions =
+  start = Fact::SessionStarted ("/w".to_string ()) ("host".to_string ()) None None None
+  stop = Fact::SessionEnded ("stopped".to_string ())
+  [
+    stamped "v1" 1000 (start.clone ()),
+    stamped "v1" 1010 (Fact::TurnStarted ("edit a".to_string ())),
+    stamped "v1" 1011 (Fact::Said ("user".to_string ()) ("edit a".to_string ())),
+    stamped "v1" 1011 (Fact::Prompted ("u1".to_string ())),
+    stamped "v1" 1020 (Fact::ToolCall ("Edit".to_string ()) ("t1".to_string ())),
+    stamped "v1" 1021 (Fact::PermissionRequested ("Edit".to_string ()) ("a.txt".to_string ())),
+    stamped "v1" 1022 (Fact::PermissionOffered ("Edit".to_string ())),
+    stamped "v1" 1030 (stop.clone ()),
+    stamped "v2" 2000 (start.clone ()),
+    stamped "v2" 2010 (Fact::TurnStarted ("run".to_string ())),
+    stamped "v2" 2015 (Fact::Queued 1 ("next".to_string ())),
+    stamped "v2" 2020 (stop.clone ()),
+    stamped "v3" 3000 (start.clone ()),
+    stamped "v3" 3010 (Fact::TurnStarted ("run".to_string ())),
+    stamped "v3" 3020 (Fact::PermissionRequested ("Bash".to_string ()) ("ls3".to_string ())),
+    stamped "v3" 3030 (stop.clone ()),
+    stamped "v3" 3031 (stop.clone ()),
+    stamped "v4" 4000 (start.clone ()),
+    stamped "v4" 4010 (Fact::TurnStarted ("run".to_string ())),
+    stamped "v4" 4020 (Fact::PermissionRequested ("Bash".to_string ()) ("ls4".to_string ())),
+    stamped "v4" 4030 (Fact::PermissionAnswered true false (String::new ())),
+    stamped "v4" 4040 (stop.clone ()),
+    stamped "v5" 5000 (start.clone ()),
+    stamped "v5" 5010 (Fact::TurnStarted ("run".to_string ())),
+    stamped "v5" 5020 (Fact::PermissionRequested ("Bash".to_string ()) ("ls5".to_string ())),
+    stamped "v5" 5030 (Fact::TurnInterrupted),
+    stamped "v5" 5040 (stop.clone ()),
+  ].to_vec ()
+
+-- The stopped sessions through one graph: what refused a fact, then what is
+-- still open of any session (running, working, waiting, queued) and the
+-- sessions that ended.
+@cfg test
+stopped_graph : Effect (Vec String, Vec (Vec String)) VpilotError HNil
+stopped_graph = rust
+  use id_effect_graph::{Query, edge, kind, v};
+  in_memory().flat_map(|g| {
+      let graph = g.graph.clone();
+      let mut eff: Effect<Vec<String>, Never, HNil> = succeed(Vec::new());
+      for f in stopped_sessions() {
+          let g = g.clone();
+          eff = eff.flat_map(move |mut acc| refusal(g, f).map(move |e| {
+              acc.extend(e);
+              acc
+          }));
+      }
+      eff.widen().flat_map(move |refused| {
+          let open = |p: &str| Query::find([v("id")]).when(kind(v("s"), "Session")).when(edge(v("s"), "id", v("id"))).when(edge(v("s"), p, v("_x")));
+          let queries = vec![
+              open("runs_on"),
+              open("working_on"),
+              open("waits_for"),
+              open("queued"),
+              Query::find([v("id"), v("why")]).when(edge(v("s"), "id", v("id"))).when(edge(v("s"), "ended", v("why"))),
+              Query::find([v("w"), v("st")]).when(kind(v("p"), "PermissionRequest")).when(edge(v("p"), "what", v("w"))).when(edge(v("p"), "status", v("st"))),
+          ];
+          let mut eff: Effect<Vec<Vec<String>>, VpilotError, HNil> = succeed(Vec::new());
+          for q in queries {
+              let graph = graph.clone();
+              eff = eff.flat_map(move |mut acc| rows_of(graph, q).map(move |r| {
+                  acc.push(r);
+                  acc
+              }));
+          }
+          eff.map(move |rows| (refused, rows))
+      })
+  })
+
+test "#45: a session stopped at its permission prompt, in a turn, twice, after an answer: the graph refuses nothing and nothing stays open"
+  got = id_effect::testing::run_test stopped_graph
+  | got is id_effect::Exit::Success (refused, r) =
+    assert_eq! \-> refused \-> (Vec::new () : Vec String)
+    assert! \-> r[0].is_empty () \-> "running: {r[0] | ?}"
+    assert! \-> r[1].is_empty () \-> "working: {r[1] | ?}"
+    assert! \-> r[2].is_empty () \-> "waiting: {r[2] | ?}"
+    assert! \-> r[3].is_empty () \-> "queued: {r[3] | ?}"
+    assert_eq! \-> r[4] \-> (["\"v1\" \"stopped\"", "\"v2\" \"stopped\"", "\"v3\" \"stopped\"", "\"v4\" \"stopped\"", "\"v5\" \"stopped\""].map (\s -> s.to_string ())).to_vec ()
+    assert_eq! \-> r[5] \-> ["\"a.txt\" \"abandoned\"".to_string (), "\"ls3\" \"abandoned\"".to_string (), "\"ls5\" \"abandoned\"".to_string ()].to_vec ()
+  | got is other = panic! \-> "the stopped sessions in the graph: {other | ?}"
 
 -- A killed daemon's graph, opened again: the host found, the session it
 -- left running ended, its open edges closed.
@@ -942,6 +1040,8 @@ graph_queries what = rust
               mine(Query::find([v("p"), v("x")]).when(edge(v("p"), "allowed", v("x")))),
               mine(Query::find([v("p"), v("x")]).when(edge(v("p"), "always", v("x")))),
               mine(Query::find([v("p"), v("x")]).when(edge(v("p"), "reason", v("x")))),
+              mine(Query::find([v("p"), v("x")]).when(edge(v("p"), "status", v("x")))),
+              mine(Query::find([v("p"), v("x")]).when(edge(v("x"), "waits_for", v("p")))),
           ]
       }
       _ => return Err("graph needs `sessions`, `turns ID`, `messages ID` or `permissions ID`".to_string()),
@@ -982,6 +1082,8 @@ graph_printed mode all = rust
                           "allowed": rest[1].get(k).map(|c| c[0].clone()),
                           "always": rest[2].get(k).map(|c| c[0].clone()),
                           "reason": rest[3].get(k).map(|c| c[0].clone()),
+                          "status": rest[4].get(k).map(|c| c[0].clone()),
+                          "waiting": rest[5].contains_key(k),
                       })
                   } else if mode == "sessions" {
                       serde_json::json!({
