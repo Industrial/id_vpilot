@@ -2,6 +2,7 @@
 #
 #   devenv shell          a shell with the toolchain; installs the git hooks, runs none
 #   devenv shell -- CMD   one command with the toolchain, no interactive shell
+#   devenv shell -- coverage   the tests under coverage, a table per .vlt, the gate
 #   devenv test           the gate CI runs: `check`, then `check-nix`
 #
 # The gate is split so a quick loop needs no VM: `check` is cargo only,
@@ -13,19 +14,36 @@
     pkgs.alejandra
     pkgs.gitleaks
     pkgs.gh
+    # Line coverage (`coverage`): nixpkgs' rustc has the profiler runtime, and
+    # llvm-cov/llvm-profdata must come from its own LLVM.
+    pkgs.cargo-llvm-cov
   ];
+
+  env.LLVM_COV = "${pkgs.rustc.llvm}/bin/llvm-cov";
+  env.LLVM_PROFDATA = "${pkgs.rustc.llvm}/bin/llvm-profdata";
 
   scripts = {
     check.exec = ''
       set -euo pipefail
       cargo fmt --check
       cargo clippy --locked --all-targets -- -D warnings
-      cargo test --locked
+      # The tests, run once: under coverage with its gate (bin/coverage), or
+      # plain with CHECK_COVERAGE=0 (CI, where the coverage job is the gate).
+      if [ "''${CHECK_COVERAGE:-1}" = 0 ]; then
+        cargo test --locked
+      else
+        coverage
+      fi
       # crates.io gets the crate without the graph (its git dependencies):
       # the same gate on that manifest, then the package.
       bin/crates-io cargo clippy --all-targets -- -D warnings
       bin/crates-io cargo test
       bin/crates-io cargo package --allow-dirty --quiet
+    '';
+    # Line coverage per .vlt (target/coverage/table.md); fails under the gate.
+    coverage.exec = ''
+      cd "$DEVENV_ROOT"
+      exec bin/coverage "$@"
     '';
     check-nix.exec = ''
       set -euo pipefail
