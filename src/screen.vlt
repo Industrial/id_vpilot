@@ -151,7 +151,7 @@ moves from to =
 pub choice_keys : &str -> &Choice -> Result (Vec String) String
 choice_keys text choice =
   (labels, at) = permission_options text
-  always = (labels.iter ()).position (\l -> l.starts_with "Yes, and" && (l.contains "always" || l.contains "don't ask again"))
+  always = (labels.iter ()).position (\l -> always_option l)
   no = (labels.iter ()).position (\l -> l.starts_with "No")
   | choice is Choice::Allow = Ok $ [ENTER.to_string ()].to_vec ()
   | choice is Choice::Deny  = Ok $ [ESC.to_string ()].to_vec ()
@@ -161,6 +161,34 @@ choice_keys text choice =
     said = ((why.split_whitespace ()).collect () : Vec &str).join " "
     Ok $ [moves at i, [TAB.to_string (), said, ENTER.to_string ()].to_vec ()].concat ()
   | _ = Err $ "the prompt has no No option".to_string ()
+
+-- The option that always allows: "Yes, and always allow …" (the older
+-- wording) or "Yes, and don't ask again …" (2.1.330 draws a curly
+-- apostrophe, and the rule after `for:`).
+always_option : &str -> bool
+always_option l = l.starts_with "Yes, and" && (l.contains "always" || (l.replace '’' "'").contains "don't ask again")
+
+-- The rule the prompt's always option offers, as drawn (its wrapped lines
+-- joined): what follows "don't ask again for:" (`cargo test *`), "don't ask
+-- again for" or "always allow". None without an always option, or when it
+-- names nothing ("don't ask again" alone).
+pub always_rule : &str -> Option String
+always_rule text =
+  lines = (text.lines ().skip_while (\l -> !l.contains "Do you want to proceed?")).collect () : Vec &str
+  found = (lines.iter ()).position (\l -> (option_of l).is_some_and (\o -> always_option (&o.1)))
+  | found is Some at = rule_at (&lines) at
+  | _                = None
+
+rule_at : &[&str] -> usize -> Option String
+rule_at lines at =
+  first = ((option_of (lines[at])).map (\o -> o.1)).unwrap_or_default ()
+  wrapped = (((lines.iter ().skip (at + 1)).take_while (\l -> (option_of l).is_none () && !l.trim ().is_empty ())).map (\l -> l.trim ())).collect () : Vec &str
+  mut parts = [first.as_str ()].to_vec ()
+  parts.extend wrapped
+  whole = parts.join " "
+  marks = ["don’t ask again for:", "don't ask again for:", "don’t ask again for ", "don't ask again for ", "always allow "]
+  rule = (marks.iter ()).find_map (\m -> (whole.split_once m).map (\p -> p.1.trim ().to_string ()))
+  rule.filter (\r -> !r.is_empty ())
 
 -- A prompt, typed into the input box: Ctrl-U clears what is there, the text
 -- goes in as typed (or as a bracketed paste when it has a newline, so the
@@ -273,6 +301,34 @@ test "a permission prompt's options, and the keys for each answer"
   assert_eq! \-> choice_keys (&moved) (&Choice::Always) \-> Ok (([UP, UP, ENTER].map (\k -> k.to_string ())).to_vec ())
   plain = " Do you want to proceed?\n ❯ 1. Yes\n   2. No\n\n Esc to cancel"
   assert! \-> (choice_keys plain (&Choice::Always)).is_err ()
+
+-- Claude Code 2.1.330's Bash prompt, recorded: `Yes, and don’t ask again
+-- for: cargo test *`, a curly apostrophe and the rule after `for:` (#38).
+test "the \"don’t ask again for:\" option is the always option, curly or straight, with or without for:"
+  text = (std::fs::read_to_string "{env!("CARGO_MANIFEST_DIR")}/src/fixtures/screens/permission-ask-again.txt").expect "fixture"
+  assert_eq! \-> recognise (&text) \-> Screen::Permission
+  (labels, at) = permission_options (&text)
+  assert_eq! \-> labels \-> (["Yes", "Yes, and don’t ask again for: cargo test *", "Yes, and switch to auto mode · auto mode handles these prompts for you", "No"].map (\l -> l.to_string ())).to_vec ()
+  assert_eq! \-> at \-> 0
+  always = ([DOWN, ENTER].map (\k -> k.to_string ())).to_vec ()
+  assert_eq! \-> choice_keys (&text) (&Choice::Always) \-> Ok (always.clone ())
+  straight = text.replace "don’t" "don't"
+  assert_eq! \-> choice_keys (&straight) (&Choice::Always) \-> Ok (always.clone ())
+  bare = text.replace "don’t ask again for: cargo test *" "don’t ask again"
+  assert_eq! \-> choice_keys (&bare) (&Choice::Always) \-> Ok (always.clone ())
+  worded = text.replace "for: cargo test *" "for cargo test commands in /home/op/work"
+  assert_eq! \-> choice_keys (&worded) (&Choice::Always) \-> Ok always
+
+test "the always option's rule, read off the prompt for its button"
+  text = (std::fs::read_to_string "{env!("CARGO_MANIFEST_DIR")}/src/fixtures/screens/permission-ask-again.txt").expect "fixture"
+  assert_eq! \-> always_rule (&text) \-> Some ("cargo test *".to_string ())
+  assert_eq! \-> always_rule (&text.replace "don’t" "don't") \-> Some ("cargo test *".to_string ())
+  assert_eq! \-> always_rule (&text.replace "for: cargo test *" "for cargo test commands in /home/op/work") \-> Some ("cargo test commands in /home/op/work".to_string ())
+  assert_eq! \-> always_rule (&text.replace "don’t ask again for: cargo test *" "don’t ask again") \-> None
+  -- The older wording, wrapped over two lines.
+  old = (std::fs::read_to_string "{env!("CARGO_MANIFEST_DIR")}/src/fixtures/screens/permission.txt").expect "fixture"
+  assert_eq! \-> always_rule (&old) \-> Some ("access to /home/op/work from this project".to_string ())
+  assert_eq! \-> always_rule " Do you want to proceed?\n ❯ 1. Yes\n   2. No\n" \-> None
 
 test "the MCP dialog: Enter takes the servers, Esc rejects them"
   assert_eq! \-> mcp_keys true \-> ENTER

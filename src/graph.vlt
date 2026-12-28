@@ -21,7 +21,8 @@
 --                      input | input_ref, output | output_ref, status, exit (Bash)
 --                      read File, edited File, ran Command, fetched URL, spawned Subagent
 --   PermissionRequest  part_of Turn (or Session), session Session, tool, what, allowed,
---                      always (the always-allow option), reason (a no's reason)
+--                      always (the always-allow option), reason (a no's reason),
+--                      always_rule (the rule that option offers, as drawn: `cargo test *`)
 --
 -- From the transcript (`src/transcript.vlt`):
 --
@@ -150,6 +151,7 @@ predicates = [
   spec "permission_mode" "Session" "str" true,
   spec "always" "PermissionRequest" "bool" true,
   spec "reason" "PermissionRequest" "str" true,
+  spec "always_rule" "PermissionRequest" "str" true,
   spec "input_tokens" "Usage" "int" true,
   spec "output_tokens" "Usage" "int" true,
   spec "cache_read_tokens" "Usage" "int" true,
@@ -237,6 +239,7 @@ plan_in known host s =
   | f is Fact::ToolCall tool id              = tool_called known (&me) tool id
   | f is Fact::PermissionRequested tool what = asked known (&me) tool what
   | f is Fact::PermissionAnswered allow always reason = answered known (&me) (*allow) (*always) reason
+  | f is Fact::PermissionOffered rule       = offered known (&me) rule
   | f is Fact::TurnEnded reply               = turn_over known (&me) "ended" "reply" reply
   | f is Fact::TurnFailed message            = turn_over known (&me) "failed" "error" message
   | f is Fact::SessionEnded reason           = ended known (&me) reason
@@ -439,6 +442,12 @@ pending known me =
   | known.contains (&in_turn) = Some in_turn
   | known.contains (&bare)    = Some bare
   | _                         = None
+
+-- The rule the pending request's always option offers (none pending: nothing).
+offered : &BTreeSet String -> &str -> &str -> Vec Op
+offered known me rule =
+  | pending known me is Some key = [say (&key) "always_rule" (text rule)].to_vec ()
+  | _                            = Vec::new ()
 
 answered : &BTreeSet String -> &str -> bool -> bool -> &str -> Vec Op
 answered known me allow always reason =
@@ -784,6 +793,22 @@ test "a turn, a tool call and a permission prompt: the open edges close when the
   assert! \-> plans[6].contains (&Op::End ("s:v1/runs_on".to_string ()))
   -- An ended session stays findable by its id (a later fork or resume of it).
   assert_eq! \-> known \-> ["host".to_string (), "session:v1".to_string ()].into_iter ().collect ()
+
+test "the rule a prompt's always option offers is said of the pending request, for its button"
+  facts = [
+    at 1 (Fact::SessionStarted ("/w".to_string ()) ("host".to_string ()) None None None),
+    at 2 (Fact::PermissionOffered ("ls *".to_string ())),
+    at 3 (Fact::TurnStarted ("hi".to_string ())),
+    at 4 (Fact::PermissionRequested ("Bash".to_string ()) ("cargo test".to_string ())),
+    at 5 (Fact::PermissionOffered ("cargo test *".to_string ())),
+    at 6 (Fact::PermissionAnswered true true (String::new ())),
+  ].to_vec ()
+  (plans, _) = replay facts
+  -- No request pending: nothing to say it of.
+  assert! \-> plans[1].is_empty ()
+  assert_eq! \-> plans[4] \-> [say "s:v1/turn/perm" "always_rule" (text "cargo test *")].to_vec ()
+  assert! \-> plans[5].contains (&say "s:v1/turn/perm" "always" (Obj::Flag true))
+  assert! \-> (predicates ()).iter ().any (\p -> p.name == "always_rule" && p.domain == "PermissionRequest" && p.range == "str" && p.one)
 
 test "a turn an API error ended keeps the error; a new turn over an open one interrupts it"
   facts = [
