@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.8.3 (2026-12-28)
+
+- A session stopped while a permission prompt was pending ends in the graph
+  (#45). Before, the graph refused its end (`graph: session_ended: invalid
+  transaction: statement … is already retracted`) and kept it waiting on the
+  prompt, a ghost that Atlas counted in "needs you". Ending a session closes
+  what is still open of it once each: the running turn (interrupted), the
+  pending request (`status: abandoned`), queued prompts (`status: unsent`),
+  `runs_on`, `runs_in`. No plan ends a statement twice or one that is not
+  open, so no transaction fails that way again.
+- `stop` no longer answers a pending prompt: it interrupts the turn (Esc)
+  before typing `/exit`, whose Enter used to choose the prompt's "Yes".
+- `vpilot graph permissions` prints each request's `status` and `waiting`.
+
 ## 0.8.2 (2026-12-28)
 
 - The graph no longer refuses a turn's prompt uuid after a turn stopped at
