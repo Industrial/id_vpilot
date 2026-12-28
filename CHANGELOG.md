@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.8.2 (2026-12-28)
+
+- The graph no longer refuses a turn's prompt uuid after a turn stopped at
+  its permission prompt (`graph: prompted: schema: prompt_uuid allows one
+  open statement per subject`, #41). Claude Code's `[Request interrupted by
+  user…]` line is said, but it is not a prompt line, and `turns`, fork, retry
+  and edit skip it. A turn's prompt uuid is said once, also when the next
+  prompt line is read before its hook starts the turn.
+- `always_rule` drawn again, changed, replaces the open one instead of being
+  refused.
+
 ## 0.8.1 (2026-12-28)
 
 - `answer ID always` works on Claude Code 2.1.330's `Yes, and don’t ask
