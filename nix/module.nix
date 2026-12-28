@@ -41,14 +41,23 @@ self: {
         else cfg.graphListen
       )
     ]
-    ++ ["--graph-token" cfg.graphToken];
+    ++ ["--graph-token" cfg.graphToken]
+    ++ lib.optionals (cfg.host != null) ["--host" cfg.host]
+    ++ lib.optionals (cfg.mesh.listen != null) (
+      ["--mesh-listen" cfg.mesh.listen]
+      ++ lib.optionals (cfg.mesh.dir != null) ["--mesh-dir" cfg.mesh.dir]
+      ++ lib.optionals (cfg.mesh.operators != []) [
+        "--operators"
+        "${pkgs.writeText "vpilot-operators" (lib.concatLines cfg.mesh.operators)}"
+      ]
+    );
 in {
   options.services.id_vpilot = {
     enable = lib.mkEnableOption "vpilot, a daemon that drives interactive Claude Code sessions for its user";
 
     package = lib.mkOption {
       type = lib.types.package;
-      default = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
+      inherit (self.packages.${pkgs.stdenv.hostPlatform.system}) default;
       defaultText = lib.literalExpression "id_vpilot.packages.\${system}.default";
       description = "The id_vpilot package (binary `vpilot`).";
     };
@@ -101,6 +110,36 @@ in {
       type = lib.types.str;
       default = "%t/vpilot/graph.token";
       description = "The file the daemon writes the graph's bearer token to at every start (0600). Its bearer is the principal `atlas.HOST`: it reads this host's sessions and writes only its own spaces.";
+    };
+
+    host = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      example = "drakkar";
+      description = "This host's name in the graph (`Host`, the writer `vpilot.HOST`, sessions' `HOST/ID`) and on the mesh (`vpilot@HOST`). Null: the kernel's hostname.";
+    };
+
+    mesh = {
+      listen = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        example = "100.64.0.7:7818";
+        description = "Where the daemon serves its API and graph to other hosts over id_effect's mesh (QUIC, mutual TLS with pinned certificates, the cluster cookie). Loopback or tailnet addresses only (100.64.0.0/10, fd7a:115c:a1e0::/48); anything else fails the start. Null: off.";
+      };
+
+      dir = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        example = "%h/.local/state/vpilot/mesh";
+        description = "The mesh's directory: `cookie` (the fleet's shared secret, 32 bytes or more), `peers` (the pinned SHA-256 certificate fingerprints, one per line, from `vpilot mesh-id` on each host), and the node's own `node.crt`/`node.key` (made on first use). Null: STATE_DIR/mesh.";
+      };
+
+      operators = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [];
+        example = ["ssh-ed25519 AAAA... tom@drakkar"];
+        description = "The operators' SSH public keys (authorized_keys lines, e.g. fleet.nix's operatorKey). A mesh caller acts (start, send, answer, stop ...) only with a request signed by one of them; every other pinned peer only reads. Empty: MESH_DIR/operators, or nobody.";
+      };
     };
 
     path = lib.mkOption {

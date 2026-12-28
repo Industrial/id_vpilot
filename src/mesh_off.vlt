@@ -1,0 +1,40 @@
+-- The mesh in a build without feature `graph` (the crates.io build:
+-- id_effect's mesh RPC is not on crates.io yet). Nothing is served, and a
+-- client's --remote is refused; `src/mesh.vlt` is the real one.
+
+import id_effect::{Effect, HNil, fail, succeed}
+
+import serde_json::Value
+
+import crate::api::Request
+import crate::common::VpilotError
+import crate::common::VpilotError::Usage
+import crate::daemon::Daemon
+
+@derive Debug Clone PartialEq Eq
+pub data Remote
+  pub at  String
+  pub dir String
+  pub key String
+
+@derive Debug Clone
+pub data Opened
+
+const OFF : &str = "this vpilot is built without the mesh (the crates.io build); use the flake's"
+
+pub opened : crate::cli::DaemonOptions -> Effect (Option Opened) VpilotError HNil
+opened o =
+  | crate::cli::mesh_listen_of (&o) is Some _ = fail $ Usage "--mesh-listen: {OFF}"
+  | _                                        = succeed None
+
+pub served : Daemon -> Option Opened -> Option crate::store::Opened -> Effect () VpilotError HNil
+served _d _m _g = succeed (())
+
+pub remote_requested : Remote -> Request -> Effect (Vec Value) VpilotError HNil
+remote_requested _r _req = fail $ Usage "--remote: {OFF}"
+
+pub remote_graph : Remote -> Vec String -> Effect () VpilotError HNil
+remote_graph _r _what = fail $ Usage "--remote: {OFF}"
+
+pub mesh_id : String -> Effect () VpilotError HNil
+mesh_id _dir = fail $ Usage "mesh-id: {OFF}"

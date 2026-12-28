@@ -11,7 +11,8 @@
 //! Around it: `backend` (the Backend and Terminal capabilities, host and
 //! scripted), `vm` (vagent's microVMs as a backend), `daemon` (sessions as
 //! acquire/use/release, every request),
-//! `server` (the sockets), `cli` (options) and `app` (the program).
+//! `server` (the sockets), `mesh` (the API and graph to other hosts over
+//! id_effect's process mesh), `cli` (options) and `app` (the program).
 
 // Lints on the *shape* of Voltaic's emitted Rust, not on decisions in the
 // source (the set the id_v* tools share).
@@ -64,5 +65,10 @@ voltaic!(store);
 voltaic!(store, "store_off");
 voltaic!(daemon);
 voltaic!(server);
+// The mesh: id_effect's mesh RPC with feature `graph`, nothing without.
+#[cfg(feature = "graph")]
+voltaic!(mesh);
+#[cfg(not(feature = "graph"))]
+voltaic!(mesh, "mesh_off");
 voltaic!(cli);
 voltaic!(app);

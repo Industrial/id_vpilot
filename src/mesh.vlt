@@ -1,0 +1,831 @@
+-- The mesh: the daemon's API and graph to other hosts, over id_effect's
+-- process mesh (id_effect_node, id_effect_rpc's mesh transport). Off unless
+-- the daemon is given `--mesh-listen ADDR`, and ADDR must be loopback or on
+-- the tailnet (100.64.0.0/10, fd7a:115c:a1e0::/48).
+--
+-- Who may connect (id_effect's mesh, unchanged): QUIC with mutual TLS, every
+-- peer's certificate pinned by its SHA-256 (MESH_DIR/peers), then the cluster
+-- cookie's handshake (MESH_DIR/cookie, 32 bytes or more). Every node keeps its
+-- own self-signed certificate in MESH_DIR/node.crt and node.key, made on first
+-- use; `vpilot mesh-id` prints its fingerprint for the other hosts' peers.
+--
+-- What a caller may do (id_effect_authz): a verified node is a `reader`,
+-- which lists sessions, reads screens and turns, and queries and watches the
+-- graph. An `operator` acts (start, send, answer, keys, interrupt, stop, fork,
+-- resume, retry, edit): its request is signed with an SSH key listed in the
+-- operators file (MESH_DIR/operators, authorized_keys lines: fleet.nix's
+-- operatorKey), as an SSHSIG (`ssh-keygen -Y sign -n vpilot`) over
+-- `signed_text`: this host, the time, a nonce and the request. The daemon
+-- takes it within WINDOW_MS of its clock, once per nonce.
+--
+-- The service is `vpilot.HOST` (the global name `rpc:vpilot.HOST`), served
+-- by node `vpilot@HOST`; every payload is a JSON string:
+--
+--   Pilot.hello  query         ""         -> {"host","node"}
+--   Pilot.read   query         a request  -> its answer (list, screen, turns)
+--   Pilot.act    mutation      an act     -> the request's answer
+--   Pilot.query  query         a Query    -> Rows             (id_effect_graph JSON)
+--   Pilot.watch  subscription  a Query    -> Change, resumable after its cursor
+--
+-- An act is {"request": LINE, "host": H, "at_ms": T, "nonce": N, "signature": SSHSIG}.
+
+import std::collections::BTreeMap
+import std::sync::{Arc, Mutex}
+
+import id_effect::{Effect, HNil, Never, fail, succeed, suspend}
+
+import serde_json::{Value, json}
+
+import crate::api::{Request, error_line, reads, request_in, request_json}
+import crate::common::VpilotError
+import crate::common::VpilotError::{Io, Usage}
+import crate::daemon::Daemon
+import crate::server::replied
+
+-- The mesh's default port (the graph's WebSocket is 7817).
+pub const MESH_PORT : u16 = 7818
+
+-- The SSHSIG namespace an operator signs in.
+pub const NAMESPACE : &str = "vpilot"
+
+-- How far an act's time may be from the daemon's clock.
+pub const WINDOW_MS : u64 = 120000
+
+-- A client's remote daemon: its address (HOST[:PORT]), the mesh directory,
+-- and the SSH key acts are signed with.
+@derive Debug Clone PartialEq Eq
+pub data Remote
+  pub at  String
+  pub dir String
+  pub key String
+
+-- The service a host's daemon serves.
+pub service_of : &str -> String
+service_of host = "vpilot.{host}"
+
+-- The daemon's node on `host`.
+pub node_of : &str -> String
+node_of host = "vpilot@{host}"
+
+-- The host a daemon's node is on (`vpilot@HOST`).
+pub host_of_node : &str -> Option String
+host_of_node node = (node.strip_prefix "vpilot@").map (\h -> h.to_string ())
+
+-- An address the mesh may listen on: loopback, or the tailnet's ranges
+-- (100.64.0.0/10, fd7a:115c:a1e0::/48). Anything else, the unspecified
+-- addresses included, is refused.
+pub listen_allowed : &str -> Result std::net::SocketAddr String
+listen_allowed addr = rust
+  let a: std::net::SocketAddr = addr.parse().map_err(|_| format!("--mesh-listen {addr}: not an IP:PORT"))?;
+  let ok = match a.ip() {
+      std::net::IpAddr::V4(ip) => ip.is_loopback() || (ip.octets()[0] == 100 && (ip.octets()[1] & 0xc0) == 64),
+      std::net::IpAddr::V6(ip) => ip.is_loopback() || ip.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0],
+  };
+  if ok {
+      Ok(a)
+  } else {
+      Err(format!("--mesh-listen {addr}: the mesh listens on loopback or the tailnet (100.64.0.0/10, fd7a:115c:a1e0::/48) only"))
+  }
+
+-- An address to dial: HOST[:PORT] (a name, an IPv4, or a bracketed IPv6),
+-- the port MESH_PORT when none is given.
+pub dial_of : &str -> String
+dial_of at = rust
+  if at.parse::<std::net::SocketAddr>().is_ok() {
+      return at.to_string();
+  }
+  if let Ok(ip) = at.trim_matches(|c| c == '[' || c == ']').parse::<std::net::IpAddr>() {
+      return std::net::SocketAddr::new(ip, MESH_PORT).to_string();
+  }
+  match at.rsplit_once(':') {
+      Some((_, port)) if port.parse::<u16>().is_ok() => at.to_string(),
+      _ => format!("{at}:{MESH_PORT}"),
+  }
+
+-- What an operator signs: this version, the target host, the time, a nonce
+-- and the request line.
+pub signed_text : &str -> u64 -> &str -> &str -> String
+signed_text host at_ms nonce request = "vpilot-act/1\nhost={host}\nat_ms={at_ms}\nnonce={nonce}\n{request}"
+
+-- An act: the request and what was signed with it.
+pub act_json : &str -> &str -> u64 -> &str -> &str -> Value
+act_json request host at_ms nonce signature = json!({"request": request, "host": host, "at_ms": at_ms, "nonce": nonce, "signature": signature})
+
+-- The keys in an authorized_keys text (blank lines and comments skipped; a
+-- line that is not a key is said on stderr and skipped).
+pub operator_keys : &str -> Vec ssh_key::PublicKey
+operator_keys text = rust
+  text.lines()
+      .map(str::trim)
+      .filter(|l| !l.is_empty() && !l.starts_with('#'))
+      .filter_map(|l| match ssh_key::PublicKey::from_openssh(l) {
+          Ok(k) => Some(k),
+          Err(e) => {
+              eprintln!("vpilot: an operator key that is not one ({e}): skipped");
+              None
+          }
+      })
+      .collect()
+
+-- The operator whose key made `signature` over `text`, by the key's
+-- SHA-256 fingerprint; an error for any other signer or a bad signature.
+pub signer_of : &[ssh_key::PublicKey] -> &str -> &str -> Result String String
+signer_of keys text signature = rust
+  let sig = ssh_key::SshSig::from_pem(signature).map_err(|e| format!("the signature is not an SSHSIG: {e}"))?;
+  let key = keys.iter().find(|k| k.key_data() == sig.public_key()).ok_or_else(|| "the signature is not by an operator's key".to_string())?;
+  key.verify(NAMESPACE, text.as_bytes(), &sig).map_err(|e| format!("the signature does not verify: {e}"))?;
+  Ok(format!("operator:{}", key.fingerprint(ssh_key::HashAlg::Sha256)))
+
+-- The nonces seen within the window, and when.
+@derive Clone
+pub newtype Nonces = Nonces (pub Arc (Mutex (BTreeMap String u64)))
+
+-- Whether `nonce` is new at `now_ms` (and now seen); the ones older than two
+-- windows are forgotten.
+pub first_use : &Nonces -> &str -> u64 -> bool
+first_use seen nonce now_ms = rust
+  let Ok(mut m) = seen.0.lock() else {
+      return false;
+  };
+  let horizon = now_ms.saturating_sub(2 * WINDOW_MS);
+  m.retain(|_, at| *at >= horizon);
+  if m.contains_key(nonce) {
+      return false;
+  }
+  m.insert(nonce.to_string(), now_ms);
+  true
+
+-- Who may act here: this host, its operators' keys, the nonces seen.
+@derive Clone
+pub data Gate
+  pub host      String
+  pub operators (Arc (Vec ssh_key::PublicKey))
+  pub nonces    Nonces
+
+pub gate_of : String -> Vec ssh_key::PublicKey -> Gate
+gate_of host keys = Gate {
+  host,
+  operators = Arc::new keys,
+  nonces = Nonces $ Arc::new $ Mutex::new $ BTreeMap::new (),
+}
+
+str_of : &Value -> &str -> Result String String
+str_of v key =
+  | (v.get key).and_then (\x -> x.as_str ()) is Some s = Ok $ s.to_string ()
+  | _                                                   = Err "the act has no \"{key}\""
+
+-- An act checked at `now_ms`: for this host, in the window, a new nonce,
+-- signed by an operator. The signer and the request line.
+pub checked_act : &Gate -> u64 -> &str -> Result (String, String) String
+checked_act g now_ms act =
+  v = (((serde_json::from_str act) : Result Value serde_json::Error).map_err (\e -> "an act that is not JSON: {e}"))?
+  request = (str_of (&v) "request")?
+  host = (str_of (&v) "host")?
+  nonce = (str_of (&v) "nonce")?
+  signature = (str_of (&v) "signature")?
+  at_ms = ((v.get "at_ms").and_then (\x -> x.as_u64 ())).unwrap_or 0
+  | host != g.host =
+    return Err "the act is for {host}, not {g.host}"
+  | at_ms.abs_diff now_ms > WINDOW_MS =
+    return Err $ "the act's time is too far from this host's clock".to_string ()
+  | nonce.len () < 16 =
+    return Err $ "the act's nonce is too short".to_string ()
+  | _ = ()
+  who = (signer_of (&g.operators) (&signed_text (&host) at_ms (&nonce) (&request)) (&signature))?
+  | !first_use (&g.nonces) (&nonce) now_ms = Err $ "the act was used already".to_string ()
+  | _ = Ok (who, request)
+
+-- The roles: a reader reads; an operator is a reader that also acts.
+pub rbac : id_effect_authz::Rbac
+rbac = rust
+  id_effect_authz::Rbac::builder()
+      .grant("reader", ["sessions.read"])
+      .grant("operator", ["sessions.act"])
+      .inherit("operator", "reader")
+      .build()
+
+-- The permission a request needs.
+pub needs : &Request -> String
+needs r =
+  | reads r = "sessions.read".to_string ()
+  | _       = "sessions.act".to_string ()
+
+-- Whether `who` (with `role`) may make the request, as id_effect_authz decides.
+pub permitted : &str -> &str -> &Request -> Result () String
+permitted who role r = rust
+  use id_effect_authz::{BasicPrincipal, CurrentPrincipal};
+  let principal = CurrentPrincipal::new(BasicPrincipal::new(who).with_role(role));
+  let wanted = needs(r);
+  match rbac().permits(&*principal, &wanted) {
+      true => Ok(()),
+      false => Err(format!("{who} may not {} here: {wanted} is an operator's (sign the request: Pilot.act)", request_json(r)["op"].as_str().unwrap_or("act"))),
+  }
+
+-- A reader's request, answered (a request that acts is refused).
+pub read_answer : Daemon -> String -> Effect String Never HNil
+read_answer d line =
+  host = d.config.host.clone ()
+  | request_in (&host) (&line) is Err e = succeed $ (error_line (&e)).to_string ()
+  | request_in (&host) (&line) is Ok r  =
+    | permitted "mesh-reader" "reader" (&r) is Err e = succeed $ (error_line (&e)).to_string ()
+    | _                                             = answered d r
+
+-- An operator's act, checked and answered.
+pub act_answer : Daemon -> Gate -> String -> Effect String Never HNil
+act_answer d g act = suspend $ move \->
+  now = d.clock.0.now_ms ()
+  | checked_act (&g) now (&act) is Err e = succeed $ (error_line (&e)).to_string ()
+  | checked_act (&g) now (&act) is Ok (who, line) =
+    | request_in (&g.host) (&line) is Err e = succeed $ (error_line (&e)).to_string ()
+    | request_in (&g.host) (&line) is Ok r  =
+      | permitted (&who) "operator" (&r) is Err e = succeed $ (error_line (&e)).to_string ()
+      | _                                        =
+        said $ "mesh: {who} {line}"
+        answered d r
+
+said : String -> ()
+said line =
+  eprintln! \-> "vpilot: {line}"
+  ()
+
+answered : Daemon -> Request -> Effect String Never HNil
+answered d r =
+  | matches!(r, Request::Watch(_, _)) = succeed $ (error_line "watch is not served over the mesh").to_string ()
+  | _                                 = ((replied d r).map (\v -> v.to_string ())).catch (\e -> succeed ((error_line (&e.to_string ())).to_string ()))
+
+-- The service's procedures, every one for verified mesh nodes only (HTTP is
+-- refused); the graph's through the daemon's GraphServer as its reader.
+pub group_of : Daemon -> Gate -> Option crate::store::Opened -> id_effect_rpc::RpcGroup
+group_of d g graph = rust
+  use id_effect::DynEnv;
+  use id_effect_graph::remote::{GraphApi, GraphRpcError, GraphServer, OwnSpaces};
+  use id_effect_graph::{Change, Query, Rows, SpaceId, WriterId};
+  use id_effect_rpc::kinds::{Subscription, SubscriptionItem};
+  use id_effect_rpc::registry::Procedure;
+  use id_effect_rpc::service::types::string;
+  use id_effect_rpc::transport::mesh::MeshPeerGuard;
+  use id_effect_rpc::wire::Cursor;
+
+  fn invalid(e: impl std::fmt::Display) -> GraphRpcError {
+      GraphRpcError::Invalid { message: e.to_string() }
+  }
+  let text = || string().with_serde();
+  let mut group = id_effect_rpc::RpcGroup::new();
+  let host = d.config.host.clone();
+  let hello = json!({"host": host, "node": node_of(&host)}).to_string();
+  group.query(
+      Procedure::query("Pilot.hello").guard(MeshPeerGuard::any_node()),
+      text(),
+      text(),
+      move |_: String, _: &mut DynEnv| id_effect::succeed::<String, Never, DynEnv>(hello.clone()),
+  );
+  let reader = d.clone();
+  group.query(
+      Procedure::query("Pilot.read").guard(MeshPeerGuard::any_node()),
+      text(),
+      text(),
+      move |line: String, _: &mut DynEnv| read_answer(reader.clone(), line).any_env(),
+  );
+  let actor = d.clone();
+  group.mutation(
+      Procedure::mutation("Pilot.act").guard(MeshPeerGuard::any_node()),
+      text(),
+      text(),
+      move |act: String, _: &mut DynEnv| act_answer(actor.clone(), g.clone(), act).any_env(),
+  );
+  let Some(o) = graph else {
+      return group;
+  };
+  let server = match WriterId::new(crate::store::writer_of(&o.facts.host)).and_then(|w| SpaceId::new(w, crate::store::SPACE)) {
+      Ok(mine) => GraphServer::new(o.facts.graph.clone(), OwnSpaces::new().share(mine)),
+      Err(e) => {
+          eprintln!("vpilot: the mesh serves no graph: {e}");
+          return group;
+      }
+  };
+  let s1 = server.clone();
+  group.query(
+      Procedure::query("Pilot.query").guard(MeshPeerGuard::any_node()),
+      text(),
+      text(),
+      move |q: String, _: &mut DynEnv| -> Effect<String, GraphRpcError, DynEnv> {
+          match serde_json::from_str::<Query>(&q) {
+              Ok(q) => s1.query(q).flat_map(|rows: Rows| match serde_json::to_string(&rows) {
+                  Ok(s) => id_effect::succeed(s),
+                  Err(e) => id_effect::fail(invalid(e)),
+              }),
+              Err(e) => id_effect::fail(invalid(e)),
+          }
+      },
+  );
+  group.subscription(
+      Procedure::subscription("Pilot.watch").guard(MeshPeerGuard::any_node()),
+      text(),
+      text(),
+      move |q: String, after: Option<Cursor>, _: &mut DynEnv| -> Effect<Subscription<String, GraphRpcError>, GraphRpcError, DynEnv> {
+          match serde_json::from_str::<Query>(&q) {
+              Ok(q) => server.watch(q, after).map(|sub: Subscription<Change, GraphRpcError>| {
+                  Subscription::new(sub.into_stream().map_serial(|item: SubscriptionItem<Change>| SubscriptionItem {
+                      cursor: item.cursor,
+                      value: serde_json::to_string(&item.value).unwrap_or_default(),
+                  }))
+              }),
+              Err(e) => id_effect::fail(invalid(e)),
+          }
+      },
+  );
+  group
+
+-- The mesh directory's files.
+cookie_in : &str -> Result id_effect_node::Cookie String
+cookie_in dir = rust
+  let path = format!("{dir}/cookie");
+  let bytes = std::fs::read(&path).map_err(|e| format!("the mesh's cookie {path}: {e} (the fleet's shared secret, 32 bytes or more)"))?;
+  let trimmed = bytes.strip_suffix(b"\n").unwrap_or(&bytes).to_vec();
+  id_effect_node::Cookie::try_new(trimmed).map_err(|e| format!("the mesh's cookie {path}: {e}"))
+
+-- This node's certificate: MESH_DIR/node.crt and node.key, made (self-signed,
+-- for the mesh's server name) when there are none. The directory is 0700,
+-- the key 0600.
+pub identity_in : &str -> Result id_effect_platform::tls::NodeCertificate String
+identity_in dir = rust
+  use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+  let (crt, key) = (format!("{dir}/node.crt"), format!("{dir}/node.key"));
+  if !std::path::Path::new(&crt).exists() {
+      std::fs::create_dir_all(dir).map_err(|e| format!("creating {dir}: {e}"))?;
+      std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).map_err(|e| format!("chmod {dir}: {e}"))?;
+      let made = rcgen::generate_simple_self_signed(vec!["cluster".to_string()]).map_err(|e| format!("making the node's certificate: {e}"))?;
+      let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&key).map_err(|e| format!("writing {key}: {e}"))?;
+      std::io::Write::write_all(&mut f, made.signing_key.serialize_pem().as_bytes()).map_err(|e| format!("writing {key}: {e}"))?;
+      std::fs::write(&crt, made.cert.pem()).map_err(|e| format!("writing {crt}: {e}"))?;
+  }
+  id_effect_platform::tls::NodeCertificate::from_pem_files(&crt, &key).map_err(|e| format!("the node's certificate {crt}: {e}"))
+
+-- A fingerprint as the peers file holds it: 64 hex digits.
+pub hex_of : &[u8] -> String
+hex_of bytes = rust
+  bytes.iter().map(|b| format!("{b:02x}")).collect()
+
+-- The pinned fingerprints in a peers text: the first word of each line, 64
+-- hex digits (blank lines and comments skipped).
+pub pins_of : &str -> Result (Vec (Vec u8)) String
+pins_of text = rust
+  let mut pins = Vec::new();
+  for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+      let word = line.split_whitespace().next().unwrap_or("");
+      let ok = word.len() == 64 && word.bytes().all(|b| b.is_ascii_hexdigit());
+      if !ok {
+          return Err(format!("a peer that is not a SHA-256 fingerprint: {word}"));
+      }
+      pins.push((0..32).map(|i| u8::from_str_radix(&word[2 * i..2 * i + 2], 16).unwrap_or(0)).collect());
+  }
+  Ok(pins)
+
+-- The QUIC config of a node in `dir`: its certificate, and every pinned peer
+-- trusted in both directions (none pinned: refused, nothing is trusted).
+quic_in : &str -> Result id_effect_node::transport::quic::QuicConfig String
+quic_in dir = rust
+  let cert = identity_in(dir)?;
+  let path = format!("{dir}/peers");
+  let text = std::fs::read_to_string(&path).map_err(|e| format!("the mesh's peers {path}: {e} (the fingerprints `vpilot mesh-id` prints on each host)"))?;
+  let pins = pins_of(&text)?;
+  if pins.is_empty() {
+      return Err(format!("{path} pins no peer: nothing would be trusted"));
+  }
+  let config = id_effect_node::transport::quic::QuicConfig::from_certificate(&cert).map_err(|e| format!("the node's certificate: {e}"))?;
+  Ok(pins.iter().fold(config, |c, p| {
+      let mut f = [0u8; 32];
+      f.copy_from_slice(p);
+      c.with_pinned_peer_cert_sha256(f)
+  }))
+
+-- `vpilot mesh-id`: this node's fingerprint, its certificate made if need be.
+pub mesh_id : String -> Effect () VpilotError HNil
+mesh_id dir = suspend $ move \->
+  | identity_in (&dir) is Err e = fail $ Usage e
+  | identity_in (&dir) is Ok c  =
+    println! \-> "{hex_of (&c.cert_sha256 ())}"
+    succeed (())
+
+-- A node of the mesh: its id, its mesh with the RPC layer on it, the cookie.
+@derive Clone
+pub data Node
+  pub id     id_effect_node::NodeId
+  pub rpc    id_effect_rpc::transport::mesh::MeshRpc
+  pub cookie (Arc id_effect_node::Cookie)
+  pub quic   (Arc id_effect_node::transport::quic::QuicTransport)
+
+-- A node named `name` from the files in `dir`, inside the runtime.
+node_in : String -> String -> Effect Node VpilotError HNil
+node_in name dir = rust
+  id_effect::from_async(move || async move {
+      use id_effect_node::{BehaviorRegistry, Mesh, NodeId};
+      use id_effect_process::{NodeName, ProcessNode};
+      use id_effect_rpc::transport::mesh::MeshRpc;
+      let cookie = cookie_in(&dir).map_err(Usage)?;
+      let quic = Arc::new(id_effect_node::transport::quic::QuicTransport::try_new(quic_in(&dir).map_err(Usage)?).map_err(|e| Usage(format!("the mesh's QUIC: {e}")))?);
+      let mut registry = BehaviorRegistry::new();
+      MeshRpc::register_behavior(&mut registry);
+      let id = NodeId::fresh(&NodeName::new(name.as_str()));
+      let mesh = Mesh::new(id.clone(), ProcessNode::new(NodeName::new(id.name())), registry);
+      let rpc = MeshRpc::new(id.clone(), mesh).map_err(|e| Io(format!("the mesh's RPC: {e}")))?;
+      Ok(Node { id, rpc, cookie: Arc::new(cookie), quic })
+  })
+
+-- The daemon's mesh, bound at start (a refused address, missing files or a
+-- taken port fail the daemon there).
+@derive Clone
+pub data Opened
+  pub node     Node
+  pub listener (Arc (Box (dyn id_effect_node::Listener)))
+  pub gate     Gate
+
+-- The mesh for the daemon's options; none without --mesh-listen.
+pub opened : crate::cli::DaemonOptions -> Effect (Option Opened) VpilotError HNil
+opened o =
+  | crate::cli::mesh_listen_of (&o) is None      = succeed None
+  | crate::cli::mesh_listen_of (&o) is Some addr =
+    | listen_allowed (&addr) is Err e = fail $ Usage e
+    | _ =
+      host = crate::cli::host_of $ &o
+      dir = crate::cli::mesh_dir_of $ &o
+      keys_file = crate::cli::operators_of $ &o
+      keys = operator_keys $ &((std::fs::read_to_string (&keys_file)).unwrap_or_default ())
+      gate = gate_of (host.clone ()) keys
+      (node_in (node_of (&host)) dir).flat_map (move \n -> bound n addr gate)
+
+bound : Node -> String -> Gate -> Effect (Option Opened) VpilotError HNil
+bound n addr gate = rust
+  id_effect::from_async(move || async move {
+      use id_effect_node::transport::Transport;
+      let l = n.quic.listen(&addr).await.map_err(|e| Io(format!("binding the mesh's {addr}: {e}")))?;
+      eprintln!("vpilot: mesh served on {} as {} ({} operator keys)", l.local_addr(), n.id.name(), gate.operators.len());
+      Ok(Some(Opened { node: n, listener: Arc::new(l), gate }))
+  })
+
+-- The service, then every connection the listener takes, each pumped on
+-- its own fiber until it closes; until the daemon ends.
+pub served : Daemon -> Option Opened -> Option crate::store::Opened -> Effect () VpilotError HNil
+served d m graph = rust
+  let Some(m) = m else {
+      return succeed(());
+  };
+  let group = group_of(d.clone(), m.gate.clone(), graph);
+  let endpoint = m.node.rpc.serve(service_of(&d.config.host), group, id_effect::DynEnv::new());
+  if let Err(e) = endpoint.start() {
+      return fail(Io(format!("the mesh's endpoint: {e}")));
+  }
+  let one = move || accepted(m.clone());
+  Effect::repeat(one, id_effect::Schedule::forever()).map(|_| ())
+
+-- One connection: accepted, then pumped on a fiber of its own.
+accepted : Opened -> Effect () VpilotError HNil
+accepted m = rust
+  let l = m.listener.clone();
+  id_effect::from_async(move || async move { Ok::<_, VpilotError>(l.accept().await.map_err(|e| e.to_string())) }).flat_map(move |got: Result<Box<dyn id_effect_node::Connection>, String>| {
+      match got {
+          Ok(conn) => pumped(m.node.clone(), conn).fork().map(|_| ()).widen(),
+          Err(e) => {
+              eprintln!("vpilot: mesh: a connection refused: {e}");
+              succeed(())
+          }
+      }
+  })
+
+-- The cookie's handshake on an accepted connection, then its session pumped
+-- into the RPC layer until either side closes it.
+pumped : Node -> Box (dyn id_effect_node::Connection) -> Effect () Never HNil
+pumped n conn = rust
+  let me = n.id.clone();
+  let cookie = n.cookie.clone();
+  let rpc = n.rpc.clone();
+  id_effect::from_async(move || async move {
+      id_effect_node::Session::respond(conn, &me, &cookie).await.map(|s| Arc::new(id_effect_node::SessionPump::start(rpc, s))).map_err(|e| e.to_string())
+  })
+  .flat_map(|pump: Arc<id_effect_node::SessionPump>| {
+      eprintln!("vpilot: mesh: {} connected", pump.peer().name());
+      held(pump).widen()
+  })
+  .catch(|e: String| {
+      eprintln!("vpilot: mesh: a handshake failed: {e}");
+      succeed(())
+  })
+
+-- A session pump held while it runs (looked at every second).
+held : Arc id_effect_node::SessionPump -> Effect () Never HNil
+held pump = rust
+  let p = pump.clone();
+  let open = move || {
+      let p = p.clone();
+      suspend(move || succeed::<bool, Never, HNil>(p.is_open()))
+  };
+  let schedule = id_effect::Schedule::spaced(std::time::Duration::from_secs(1)).while_input(|open: &bool| *open);
+  Effect::repeat(open, schedule).map(move |_| eprintln!("vpilot: mesh: {} left", pump.peer().name()))
+
+-- The client's end: a node of its own (`vpilot-PID@HOST`), dialled to the
+-- remote daemon, its session pumped; the daemon's host from its hello.
+connected : Remote -> Effect (Node, Arc id_effect_node::SessionPump, String) VpilotError HNil
+connected r =
+  name = "vpilot-{std::process::id ()}@{crate::common::host_name ()}"
+  dir = r.dir.clone ()
+  at = dial_of $ &r.at
+  (node_in name dir).flat_map (move \n -> dialled n at)
+
+dialled : Node -> String -> Effect (Node, Arc id_effect_node::SessionPump, String) VpilotError HNil
+dialled n at = rust
+  id_effect::from_async(move || async move {
+      use id_effect_node::transport::Transport;
+      let addr = tokio::net::lookup_host(at.as_str()).await.ok().and_then(|mut a| a.next()).ok_or_else(|| Usage(format!("{at}: no such host")))?;
+      let conn = n.quic.connect(&addr.to_string()).await.map_err(|e| Io(format!("dialling {at}: {e}")))?;
+      let session = id_effect_node::Session::initiate(conn, &n.id, &n.cookie).await.map_err(|e| Io(format!("the mesh's handshake with {at}: {e}")))?;
+      let host = host_of_node(session.peer().name()).ok_or_else(|| Usage(format!("{at} is {}, not a vpilot daemon", session.peer().name())))?;
+      let pump = Arc::new(id_effect_node::SessionPump::start(n.rpc.clone(), session));
+      Ok((n, pump, host))
+  })
+
+-- Its hello: the daemon's host as it names itself (once the service's name
+-- has reached this node: queries are retried while it has not).
+hello : Node -> String -> Effect Value VpilotError HNil
+hello n host = rust
+  n.rpc.client(service_of(&host)).query::<String, String, HNil>("Pilot.hello", &String::new())
+      .map(|s| serde_json::from_str(&s).unwrap_or(Value::Null))
+      .map_err(|e| Io(format!("the mesh's hello: {e}")))
+
+-- A client request to a remote daemon: a read as it is, anything else as an
+-- operator's act, signed with the client's key. The answer, as the local
+-- socket gives it.
+pub remote_requested : Remote -> Request -> Effect (Vec Value) VpilotError HNil
+remote_requested r req =
+  key = r.key.clone ()
+  (connected r).flat_map (move \got -> asked got key req)
+
+asked : (Node, Arc id_effect_node::SessionPump, String) -> String -> Request -> Effect (Vec Value) VpilotError HNil
+asked got key req =
+  (n, pump, host) = got
+  line = (request_json (&req)).to_string ()
+  n2 = n.clone ()
+  h2 = host.clone ()
+  called = (hello (n.clone ()) (host.clone ())).flat_map (move \_ -> call n2 h2 key req line)
+  called.map (move \v ->
+    drop pump
+    [v].to_vec ())
+
+call : Node -> String -> String -> Request -> String -> Effect Value VpilotError HNil
+call n host key req line =
+  | reads (&req) = sent n host "Pilot.read" line false
+  | _            =
+    | signed_act (&key) (&host) (&line) is Err e = fail $ Usage e
+    | signed_act (&key) (&host) (&line) is Ok act = sent n host "Pilot.act" act true
+
+sent : Node -> String -> &str -> String -> bool -> Effect Value VpilotError HNil
+sent n host tag payload acting = rust
+  let client = n.rpc.client(service_of(&host));
+  let tag = tag.to_string();
+  let call = if acting {
+      client.mutation::<String, String, HNil>(&tag, &payload)
+  } else {
+      client.query::<String, String, HNil>(&tag, &payload)
+  };
+  call.map(|s| serde_json::from_str(&s).unwrap_or(Value::String(s))).map_err(move |e| Io(format!("{tag} on {host}: {e}")))
+
+-- `vpilot --remote HOST graph sessions | turns ID | messages ID`: the
+-- remote daemon's graph, through Pilot.query, printed as `vpilot graph` does.
+pub remote_graph : Remote -> Vec String -> Effect () VpilotError HNil
+remote_graph r what =
+  | crate::store::graph_queries (&what) is Err e = fail $ Usage e
+  | crate::store::graph_queries (&what) is Ok qs =
+    mode = (what.first ().cloned ()).unwrap_or_default ()
+    (remote_rows r qs).map (move \all -> crate::store::graph_printed (&mode) (&all))
+
+-- Each query's rows from the remote daemon's graph, in order.
+pub remote_rows : Remote -> Vec id_effect_graph::Query -> Effect (Vec id_effect_graph::Rows) VpilotError HNil
+remote_rows r qs = (connected r).flat_map (move \got -> rows_over got qs)
+
+rows_over : (Node, Arc id_effect_node::SessionPump, String) -> Vec id_effect_graph::Query -> Effect (Vec id_effect_graph::Rows) VpilotError HNil
+rows_over got qs = rust
+  let (n, pump, host) = got;
+  let mut eff: Effect<Vec<id_effect_graph::Rows>, VpilotError, HNil> = hello(n.clone(), host.clone()).map(|_| Vec::new());
+  for q in qs {
+      let (n, host) = (n.clone(), host.clone());
+      eff = eff.flat_map(move |mut acc| {
+          let payload = serde_json::to_string(&q).unwrap_or_default();
+          n.rpc
+              .client(service_of(&host))
+              .query::<String, String, HNil>("Pilot.query", &payload)
+              .map_err(move |e| Io(format!("Pilot.query on {host}: {e}")))
+              .flat_map(move |s: String| match serde_json::from_str::<id_effect_graph::Rows>(&s) {
+                  Ok(rows) => {
+                      acc.push(rows);
+                      succeed(acc)
+                  }
+                  Err(e) => fail(Io(format!("the graph's answer is not Rows: {e}"))),
+              })
+      });
+  }
+  eff.map(move |all| {
+      drop(pump);
+      all
+  })
+
+-- An act for `host`, signed with `key` by ssh-keygen (which uses the agent
+-- for a key it holds, or asks for the key's passphrase).
+pub signed_act : &str -> &str -> &str -> Result String String
+signed_act key host line = rust
+  use std::io::Write;
+  let nonce = crate::store::fresh_token()?;
+  let at_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+  let text = signed_text(host, at_ms, &nonce, line);
+  let mut child = std::process::Command::new("ssh-keygen")
+      .args(["-Y", "sign", "-n", NAMESPACE, "-f", key])
+      .stdin(std::process::Stdio::piped())
+      .stdout(std::process::Stdio::piped())
+      .stderr(std::process::Stdio::inherit())
+      .spawn()
+      .map_err(|e| format!("running ssh-keygen to sign the request: {e}"))?;
+  child.stdin.take().map(|mut i| i.write_all(text.as_bytes())).transpose().map_err(|e| format!("signing: {e}"))?;
+  let out = child.wait_with_output().map_err(|e| format!("signing: {e}"))?;
+  if !out.status.success() {
+      return Err(format!("ssh-keygen could not sign with {key}"));
+  }
+  Ok(act_json(line, host, at_ms, &nonce, &String::from_utf8_lossy(&out.stdout)).to_string())
+
+-- Tests.
+
+@cfg test
+test_key : ssh_key::PrivateKey
+test_key = ssh_key::PrivateKey::from (ssh_key::private::Ed25519Keypair::from_seed (&[7u8; 32]))
+
+@cfg test
+other_key : ssh_key::PrivateKey
+other_key = ssh_key::PrivateKey::from (ssh_key::private::Ed25519Keypair::from_seed (&[9u8; 32]))
+
+@cfg test
+sign_with : &ssh_key::PrivateKey -> &str -> String
+sign_with k text = rust
+  k.sign(NAMESPACE, ssh_key::HashAlg::Sha512, text.as_bytes()).expect("sign").to_pem(ssh_key::LineEnding::LF).expect("pem")
+
+@cfg test
+an_act : &ssh_key::PrivateKey -> &str -> u64 -> &str -> &str -> String
+an_act k host at_ms nonce line = (act_json line host at_ms nonce (&sign_with k (&signed_text host at_ms nonce line))).to_string ()
+
+@cfg test
+a_gate : Gate
+a_gate = gate_of ("drakkar".to_string ()) ([test_key ().public_key ().clone ()].to_vec ())
+
+test "the mesh listens on loopback and the tailnet only"
+  assert! \-> (listen_allowed "127.0.0.1:7818").is_ok ()
+  assert! \-> (listen_allowed "[::1]:7818").is_ok ()
+  assert! \-> (listen_allowed "100.64.0.7:7818").is_ok ()
+  assert! \-> (listen_allowed "100.127.255.1:7818").is_ok ()
+  assert! \-> (listen_allowed "[fd7a:115c:a1e0::12]:7818").is_ok ()
+  assert! \-> (listen_allowed "0.0.0.0:7818").is_err ()
+  assert! \-> (listen_allowed "[::]:7818").is_err ()
+  assert! \-> (listen_allowed "100.128.0.1:7818").is_err ()
+  assert! \-> (listen_allowed "192.168.1.5:7818").is_err ()
+  assert! \-> (listen_allowed "[fd7a:115c:a1e1::1]:7818").is_err ()
+  assert! \-> (listen_allowed "muninn:7818").is_err ()
+
+test "a remote is dialled on the mesh's port unless it names one"
+  assert_eq! \-> dial_of "muninn" \-> "muninn:7818"
+  assert_eq! \-> dial_of "muninn:9000" \-> "muninn:9000"
+  assert_eq! \-> dial_of "100.64.0.7" \-> "100.64.0.7:7818"
+  assert_eq! \-> dial_of "fd7a:115c:a1e0::12" \-> "[fd7a:115c:a1e0::12]:7818"
+  assert_eq! \-> dial_of "[fd7a:115c:a1e0::12]:9" \-> "[fd7a:115c:a1e0::12]:9"
+
+test "a daemon's node names its host"
+  assert_eq! \-> host_of_node (&node_of "muninn") \-> Some ("muninn".to_string ())
+  assert_eq! \-> host_of_node "vpilot-12@drakkar" \-> None
+  assert_eq! \-> service_of "muninn" \-> "vpilot.muninn"
+
+test "the operators file is authorized_keys lines"
+  line = test_key ().public_key ().to_openssh ().expect "openssh"
+  text = "# fleet.nix operatorKey\n\n{line} tom@drakkar\nnot a key\n"
+  keys = operator_keys (&text)
+  assert_eq! \-> keys.len () \-> 1
+
+test "the peers file pins SHA-256 fingerprints"
+  f = hex_of (&[0xabu8; 32])
+  got = (pins_of (&"# drakkar\n{f} drakkar\n\n")).expect "pins"
+  assert_eq! \-> got \-> [[0xabu8; 32].to_vec ()].to_vec ()
+  assert! \-> (pins_of "abc").is_err ()
+  assert_eq! \-> (pins_of "# none\n").map (\p -> p.len ()) \-> Ok 0
+
+test "an operator's act is taken once, for this host, in the window"
+  g = a_gate ()
+  stop = (json!({"op": "stop", "id": "v1"})).to_string ()
+  line = stop.as_str ()
+  act = an_act (&test_key ()) "drakkar" 1000000 "0123456789abcdef0123" line
+  got = checked_act (&g) 1000500 (&act)
+  | got is Ok (who, request) =
+    assert! \-> who.starts_with "operator:SHA256:"
+    assert_eq! \-> request \-> line
+  | got is Err e = panic! \-> "the act was refused: {e}"
+  assert_eq! \-> checked_act (&g) 1000600 (&act) \-> Err ("the act was used already".to_string ())
+
+test "an act by another key, for another host, out of the window, or changed, is refused"
+  g = a_gate ()
+  stop = (json!({"op": "stop", "id": "v1"})).to_string ()
+  line = stop.as_str ()
+  by_other = an_act (&other_key ()) "drakkar" 1000000 "0123456789abcdef0001" line
+  assert! \-> (checked_act (&g) 1000000 (&by_other)).is_err ()
+  elsewhere = an_act (&test_key ()) "muninn" 1000000 "0123456789abcdef0002" line
+  assert! \-> (checked_act (&g) 1000000 (&elsewhere)).is_err ()
+  old = an_act (&test_key ()) "drakkar" 1000000 "0123456789abcdef0003" line
+  assert! \-> (checked_act (&g) (1000000 + WINDOW_MS + 1) (&old)).is_err ()
+  sig = sign_with (&test_key ()) (&signed_text "drakkar" 1000000 "0123456789abcdef0004" line)
+  changed = (act_json (&(json!({"op": "stop", "id": "v2"})).to_string ()) "drakkar" 1000000 "0123456789abcdef0004" (&sig)).to_string ()
+  assert! \-> (checked_act (&g) 1000000 (&changed)).is_err ()
+  unsigned = (act_json line "drakkar" 1000000 "0123456789abcdef0005" "").to_string ()
+  assert! \-> (checked_act (&g) 1000000 (&unsigned)).is_err ()
+
+test "a reader reads; an operator also acts"
+  assert! \-> (permitted "mesh-reader" "reader" (&Request::List)).is_ok ()
+  assert! \-> (permitted "mesh-reader" "reader" (&Request::Turns ("v1".to_string ()))).is_ok ()
+  assert! \-> (permitted "mesh-reader" "reader" (&Request::Stop ("v1".to_string ()))).is_err ()
+  assert! \-> (permitted "mesh-reader" "reader" (&Request::Send ("v1".to_string ()) ("x".to_string ()))).is_err ()
+  assert! \-> (permitted "operator:k" "operator" (&Request::Stop ("v1".to_string ()))).is_ok ()
+  assert! \-> (permitted "operator:k" "operator" (&Request::List)).is_ok ()
+
+-- Two nodes on loopback, as two hosts would be: the daemon's `drakkar`
+-- serving, a client dialling it. Returned: the hello, a reader's list, a
+-- reader's stop (refused), an operator's signed stop (reaches the daemon),
+-- the same act again (refused), and whether a node with another cookie and
+-- one with an unpinned certificate got in.
+@cfg test
+over_the_mesh : (Value, Value, Value, Value, Value, bool, bool, Vec String)
+over_the_mesh = rust
+  use id_effect::Exit;
+  use id_effect_tokio::TokioRuntime;
+
+  async fn run<A: Send + 'static, E: std::fmt::Debug + Send + 'static>(eff: Effect<A, E>) -> Result<A, String> {
+      match TokioRuntime::current().expect("tokio").run(eff).await {
+          Exit::Success(a) => Ok(a),
+          Exit::Failure(cause) => Err(format!("{cause:?}")),
+      }
+  }
+  let root = std::env::temp_dir().join(format!("vpilot-mesh-{}", std::process::id()));
+  let _ = std::fs::remove_dir_all(&root);
+  let dir = |name: &str| root.join(name).to_string_lossy().to_string();
+  let (a, b, c, e) = (dir("a"), dir("b"), dir("c"), dir("e"));
+  let cookie = "a-test-cookie-of-thirty-two-bytes-or-more";
+  for d in [&a, &b, &c, &e] {
+      std::fs::create_dir_all(d).expect("dir");
+      std::fs::write(format!("{d}/cookie"), if d == &c { "another-cookie-of-thirty-two-bytes-or-more" } else { cookie }).expect("cookie");
+  }
+  let print = |d: &str| hex_of(&identity_in(d).expect("identity").cert_sha256());
+  let pins = format!("{} a\n{} b\n{} c\n", print(&a), print(&b), print(&c));
+  let _ = print(&e);
+  for d in [&a, &b, &c] {
+      std::fs::write(format!("{d}/peers"), &pins).expect("peers");
+  }
+  // e pins everyone, but nobody pins e.
+  std::fs::write(format!("{e}/peers"), &pins).expect("peers");
+
+  let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("runtime");
+  let got = rt.block_on(async {
+      let mut o = crate::cli::defaults(Some(dir("run")), Some(dir("state")), Some(dir("home")));
+      o.host = "drakkar".to_string();
+      o.mesh_listen = "127.0.0.1:0".to_string();
+      o.mesh_dir = Some(a.clone());
+      let d = crate::app::daemon_for(o.clone(), "/bin/vpilot".to_string(), None);
+      let gate = gate_of("drakkar".to_string(), vec![test_key().public_key().clone()]);
+      let node = run(node_in(node_of("drakkar"), a.clone())).await?;
+      let opened = run(bound(node, "127.0.0.1:0".to_string(), gate)).await?.expect("opened");
+      let addr = opened.listener.local_addr();
+      let facts = run(crate::store::in_memory()).await?;
+      run(crate::store::published(facts.clone(), crate::store::a_session("v1", 1000))).await?;
+      let graph = crate::store::Opened { facts, listener: None, token: String::new() };
+      tokio::spawn(TokioRuntime::current().expect("tokio").run(served(d, Some(opened), Some(graph))));
+
+      let (n, pump, host) = run(connected(Remote { at: addr.clone(), dir: b.clone(), key: String::new() })).await?;
+      let hi = run(hello(n.clone(), host.clone())).await?;
+      let read = |line: Value| sent(n.clone(), host.clone(), "Pilot.read", line.to_string(), false);
+      let listed = run(read(json!({"op": "list"}))).await?;
+      let refused = run(read(json!({"op": "stop", "id": "drakkar/v9"}))).await?;
+      let stop = json!({"op": "stop", "id": "drakkar/v9"}).to_string();
+      let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("clock").as_millis() as u64;
+      let act = an_act(&test_key(), "drakkar", now, "00112233445566778899aabb", &stop);
+      let acted = run(sent(n.clone(), host.clone(), "Pilot.act", act.clone(), true)).await?;
+      let again = run(sent(n.clone(), host.clone(), "Pilot.act", act, true)).await?;
+      let uid = id_effect_graph::Query::find([id_effect_graph::v("u")]).when(id_effect_graph::edge(id_effect_graph::v("_s"), "uid", id_effect_graph::v("u")));
+      let rows = run(rows_over((n.clone(), pump.clone(), host.clone()), vec![uid])).await?;
+      let uids: Vec<String> = rows[0].rows.iter().map(|r| r.0[0].to_string()).collect();
+      drop(pump);
+      let other_cookie = run(connected(Remote { at: addr.clone(), dir: c.clone(), key: String::new() })).await.is_ok();
+      let unpinned = run(connected(Remote { at: addr.clone(), dir: e.clone(), key: String::new() })).await.is_ok();
+      Ok::<_, String>((hi, listed, refused, acted, again, other_cookie, unpinned, uids))
+  });
+  let _ = std::fs::remove_dir_all(&root);
+  got.expect("over the mesh")
+
+test "over the mesh: a pinned node with the cookie reads; only an operator's signed act acts, once; others never get in"
+  (hi, listed, refused, acted, again, other_cookie, unpinned, uids) = over_the_mesh ()
+  assert_eq! \-> uids \-> ["\"drakkar/v1\"".to_string ()].to_vec ()
+  assert_eq! \-> hi \-> json!({"host": "drakkar", "node": "vpilot@drakkar"})
+  assert_eq! \-> listed \-> json!({"ok": true, "host": "drakkar", "sessions": []})
+  assert_eq! \-> refused["ok"] \-> json!(false)
+  assert! \-> (refused["error"].as_str ().unwrap_or ("")).contains "may not stop"
+  assert_eq! \-> acted \-> json!({"ok": false, "error": "no session v9"})
+  assert_eq! \-> again \-> json!({"ok": false, "error": "the act was used already"})
+  assert! \-> !other_cookie
+  assert! \-> !unpinned

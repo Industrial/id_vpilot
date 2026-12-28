@@ -43,6 +43,7 @@ daemon_for o exe graph =
     runtime_dir = o.runtime_dir.clone (),
     state_dir = o.state_dir.clone (),
     policy = default_policy (),
+    host = crate::cli::host_of (&o),
   }
   facts = facts_for (&o.facts) graph
   backends = [BackendTool (Arc::new (host (o.state_dir.clone ()) ("git".to_string ()))), BackendTool (Arc::new (vm (o.vagent.clone ())))].to_vec ()
@@ -75,8 +76,8 @@ unbound api hooks token = suspend $ move \->
   succeed (())
 
 -- The daemon: serve both sockets (and the graph) until interrupted.
-pub daemon : DaemonOptions -> Daemon -> Option Opened -> Effect () VpilotError HNil
-daemon o d g =
+pub daemon : DaemonOptions -> Daemon -> Option Opened -> Option crate::mesh::Opened -> Effect () VpilotError HNil
+daemon o d g m =
   api = o.socket.clone ()
   hooks = o.hook_socket.clone ()
   d2 = d.clone ()
@@ -84,22 +85,24 @@ daemon o d g =
   shown = o.socket.clone ()
   acquired = (bound (api.clone ())).flat_map (move \a -> (bound (hooks.clone ())).map (move \h -> (a, h)))
   token = (g.as_ref ()).map (\_ -> graph_token_of (&o))
-  served_by = move \pair -> serving (d2.clone ()) (shown.clone ()) (g.clone ()) pair
+  served_by = move \pair -> serving (d2.clone ()) (shown.clone ()) (g.clone ()) (m.clone ()) pair
   api2 = o.socket.clone ()
   hooks2 = o.hook_socket.clone ()
   done = move \_pair _kind -> (stop_all (d3.clone ())).flat_map (move \_ -> unbound api2 hooks2 token)
   acquire_use_release acquired served_by done
 
-serving : Daemon -> String -> Option Opened -> (Arc tokio::net::UnixListener, Arc tokio::net::UnixListener) -> Effect () VpilotError HNil
-serving d shown g pair = effect!
+serving : Daemon -> String -> Option Opened -> Option crate::mesh::Opened -> (Arc tokio::net::UnixListener, Arc tokio::net::UnixListener) -> Effect () VpilotError HNil
+serving d shown g m pair = effect!
   let (api, hooks) = pair;
   ~said(format!("serving {shown}"));
   let a = ~serve_api(d.clone(), api).fork();
   let h = ~serve_hooks(d.clone(), hooks).fork();
-  let s = ~graph_served(g).fork();
+  let s = ~graph_served(g.clone()).fork();
+  let n = ~crate::mesh::served(d.clone(), m, g).fork();
   ~a.join::<HNil>();
   ~h.join::<HNil>();
   ~s.join::<HNil>();
+  ~n.join::<HNil>();
   ()
 
 graph_served : Option Opened -> Effect () VpilotError HNil
@@ -107,10 +110,11 @@ graph_served g =
   | g is Some o = served o
   | _           = succeed (())
 
--- The daemon with its graph (opened first: a graph that cannot open, or a
--- taken port, fails the start).
+-- The daemon with its graph and its mesh (opened first: a graph that cannot
+-- open, a refused mesh address, missing mesh files, or a taken port fail the
+-- start).
 daemon_with_graph : DaemonOptions -> String -> Effect () VpilotError HNil
-daemon_with_graph o exe = (opened (o.clone ())).flat_map (move \g -> daemon (o.clone ()) (daemon_for (o.clone ()) (exe.clone ()) ((g.as_ref ()).map (\x -> sink_of x))) g)
+daemon_with_graph o exe = (opened (o.clone ())).flat_map (move \g -> (crate::mesh::opened (o.clone ())).flat_map (move \m -> daemon (o.clone ()) (daemon_for (o.clone ()) (exe.clone ()) ((g.as_ref ()).map (\x -> sink_of x))) g m))
 
 -- The hook: stdin to the hook socket. Every failure is said on stderr and
 -- the hook still exits 0: a daemon that is down never blocks a session.
@@ -130,11 +134,17 @@ hooked socket session = suspend $ move \->
     succeed (())
   | _ = succeed (())
 
--- What `ls` prints: one session per line.
+-- A row's id: HOST/ID when the daemon gives it, else ID.
+id_in : &Value -> String
+id_in r =
+  | r["uid"].as_str () is Some u = u.to_string ()
+  | _                            = (r["id"].as_str ().unwrap_or ("")).to_string ()
+
+-- What `ls` prints: one session per line, by HOST/ID when the daemon gives it.
 pub table_of : &Value -> String
 table_of v =
   rows = ((v["sessions"].as_array ()).cloned ()).unwrap_or_default ()
-  lines = (rows.iter ().map (\r -> "{r["id"].as_str ().unwrap_or ("")}\t{r["state"].as_str ().unwrap_or ("")}\t{r["backend"].as_str ().unwrap_or ("")}\t{r["dir"].as_str ().unwrap_or ("")}")).collect () : Vec String
+  lines = (rows.iter ().map (\r -> "{id_in r}\t{r["state"].as_str ().unwrap_or ("")}\t{r["backend"].as_str ().unwrap_or ("")}\t{r["dir"].as_str ().unwrap_or ("")}")).collect () : Vec String
   "ID\tSTATE\tBACKEND\tDIR\n{lines.join "\n"}"
 
 -- What a client prints for the daemon's answers, or the refusal.
@@ -164,6 +174,12 @@ client socket r =
   table = r == Request::List
   (requested socket r).flat_map (move \answers -> shown table answers)
 
+-- A client request to a remote daemon, over the mesh.
+remote_client : crate::mesh::Remote -> Request -> Effect () VpilotError HNil
+remote_client m r =
+  table = r == Request::List
+  (crate::mesh::remote_requested m r).flat_map (move \answers -> shown table answers)
+
 -- The program for a parsed command line (or the usage error).
 pub program : Result Command String -> Effect () VpilotError HNil
 program parsed =
@@ -173,6 +189,9 @@ program parsed =
   | parsed is Ok (Command::Daemon o)          = daemon_with_graph (o.clone ()) exe
   | parsed is Ok (Command::Hook socket id)    = (hooked socket id).widen ()
   | parsed is Ok (Command::Client socket r)   = client socket r
+  | parsed is Ok (Command::Remote m r)        = remote_client m r
+  | parsed is Ok (Command::MeshId dir)        = crate::mesh::mesh_id dir
+  | parsed is Ok (Command::RemoteGraph m what) = crate::mesh::remote_graph m what
   | parsed is Ok (Command::GraphQuery at token what) = graph_query at token what
 
 -- On a fiber of the runtime's executor: `run_main` polls its root outside
@@ -199,6 +218,8 @@ main_code =
 test "ls prints a table"
   v = serde_json::json!({"ok": true, "sessions": [{"id": "v1", "state": "idle", "backend": "host", "dir": "/w"}]})
   assert_eq! \-> table_of (&v) \-> "ID\tSTATE\tBACKEND\tDIR\nv1\tidle\thost\t/w"
+  w = serde_json::json!({"ok": true, "host": "muninn", "sessions": [{"id": "v1", "uid": "muninn/v1", "state": "idle", "backend": "host", "dir": "/w"}]})
+  assert_eq! \-> table_of (&w) \-> "ID\tSTATE\tBACKEND\tDIR\nmuninn/v1\tidle\thost\t/w"
 
 test "a refusal fails the client with the daemon's words"
   answers = [serde_json::json!({"ok": false, "error": "no session v9"})].to_vec ()

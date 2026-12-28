@@ -31,7 +31,7 @@ import std::sync::Arc
 import id_effect::{Effect, HNil, Never, succeed, suspend}
 import id_effect_graph::{Graph, Ref}
 
-import crate::cli::{DaemonOptions, graph_dir, graph_listen_of, graph_token_of}
+import crate::cli::{DaemonOptions, graph_dir, graph_listen_of, graph_token_of, host_of}
 import crate::common::VpilotError
 import crate::common::VpilotError::{Io, Usage}
 import crate::fact::{FactSink, Facts, Stamped, kind_of}
@@ -47,14 +47,6 @@ writer_of host = "vpilot.{host}"
 -- The principal the token file's bearer is.
 pub reader_of : &str -> String
 reader_of host = "atlas.{host}"
-
--- This host's name, kept to the graph's name alphabet.
-pub host_name : String
-host_name =
-  raw = ((std::fs::read_to_string "/proc/sys/kernel/hostname").ok ()).unwrap_or ("localhost".to_string ())
-  kept = ((raw.trim ().chars ()).filter (\c -> c.is_ascii_alphanumeric () || *c == '-' || *c == '.')).collect () : String
-  | kept.is_empty () = "localhost".to_string ()
-  | _                = kept
 
 -- The daemon's graph as a fact sink: the graph, the host, and the ids made
 -- under each key of the plan (one transaction at a time: the plan depends on
@@ -373,7 +365,7 @@ graph_facts dir host = rust
   })
 
 -- A new bearer token: 32 bytes from the kernel, as hex.
-fresh_token : Result String String
+pub fresh_token : Result String String
 fresh_token = rust
   use std::io::Read;
   let mut bytes = [0u8; 32];
@@ -428,7 +420,7 @@ opened o =
   | graph_dir (&o) is Some dir =
     listen = graph_listen_of $ &o
     token_file = graph_token_of $ &o
-    (graph_facts dir host_name).flat_map (move \g -> (listening listen token_file).map (move \lt -> Some $ Opened {
+    (graph_facts dir (host_of (&o))).flat_map (move \g -> (listening listen token_file).map (move \lt -> Some $ Opened {
       facts = g,
       listener = lt.0,
       token = lt.1,
@@ -529,7 +521,7 @@ stamped session at_ms fact = Stamped {
 
 -- A session's life, as the daemon records it.
 @cfg test
-a_session : &str -> u64 -> Vec Stamped
+pub a_session : &str -> u64 -> Vec Stamped
 a_session id t = [
   stamped id t (Fact::SessionStarted ("/w".to_string ()) ("host".to_string ()) (Some ("/src/thing".to_string ())) (Some ("b1".to_string ())) None),
   stamped id (t + 10) (Fact::TurnStarted ("reply with OK".to_string ())),
@@ -542,7 +534,7 @@ a_session id t = [
 
 -- Every fact published, in order.
 @cfg test
-published : GraphFacts -> Vec Stamped -> Effect () Never HNil
+pub published : GraphFacts -> Vec Stamped -> Effect () Never HNil
 published g facts = rust
   let mut eff: Effect<(), Never, HNil> = succeed(());
   for f in facts {
@@ -562,7 +554,7 @@ rows_of graph q = rust
   })
 
 @cfg test
-in_memory : Effect GraphFacts VpilotError HNil
+pub in_memory : Effect GraphFacts VpilotError HNil
 in_memory = rust
   let writer = id_effect_graph::WriterId::new(writer_of("drakkar")).expect("writer");
   Graph::memory(id_effect_graph::GraphConfig::new(writer))
@@ -753,64 +745,12 @@ test "Atlas, with the token, queries and watches the sessions over WebSocket, an
 pub graph_query : String -> String -> Vec String -> Effect () VpilotError HNil
 graph_query at token_file what = rust
   use id_effect_graph::remote::GraphClient;
-  use id_effect_graph::{Datum, Query, Row, Value, edge, kind, v};
   use id_effect_rpc::client::ws::{WsClient, WsClientConfig};
   use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 
-  fn text(d: &Datum) -> serde_json::Value {
-      match d {
-          Datum::Value(Value::Str(s)) => serde_json::Value::from(s.clone()),
-          Datum::Value(Value::Int(n)) => serde_json::Value::from(*n),
-          Datum::Value(Value::Bool(b)) => serde_json::Value::from(*b),
-          other => serde_json::Value::from(other.to_string()),
-      }
-  }
-  fn keyed(rows: &[Row]) -> HashMap<String, Vec<serde_json::Value>> {
-      rows.iter().map(|r| (r.0[0].to_string(), r.0[1..].iter().map(text).collect())).collect()
-  }
-  let queries: Vec<Query> = match what.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
-      ["sessions"] => vec![
-          Query::find([v("s"), v("id"), v("dir"), v("backend")])
-              .when(kind(v("s"), "Session"))
-              .when(edge(v("s"), "id", v("id")))
-              .when(edge(v("s"), "dir", v("dir")))
-              .when(edge(v("s"), "backend", v("backend"))),
-          Query::find([v("s"), v("h")]).when(edge(v("s"), "runs_on", v("x"))).when(edge(v("x"), "name", v("h"))),
-          Query::find([v("s"), v("why")]).when(edge(v("s"), "ended", v("why"))),
-          Query::find([v("s"), v("m")]).when(kind(v("s"), "Session")).when(edge(v("s"), "model", v("m"))),
-          Query::find([v("s"), v("e")]).when(edge(v("s"), "effort", v("e"))),
-          Query::find([v("s"), v("p")]).when(edge(v("s"), "permission_mode", v("p"))),
-          Query::find([v("s"), v("u")]).when(edge(v("s"), "forked_from", v("x"))).when(edge(v("x"), "prompt_uuid", v("u"))),
-          Query::find([v("s"), v("i")]).when(edge(v("s"), "forked_from", v("x"))).when(edge(v("x"), "part_of", v("y"))).when(edge(v("y"), "id", v("i"))),
-          Query::find([v("s"), v("i")]).when(edge(v("s"), "forked_from", v("x"))).when(edge(v("x"), "id", v("i"))),
-          Query::find([v("s"), v("i")]).when(edge(v("s"), "resumed_from", v("x"))).when(edge(v("x"), "id", v("i"))),
-      ],
-      ["turns", id] => {
-          let mine = |q: Query| q.when(kind(v("t"), "Turn")).when(edge(v("t"), "part_of", v("s"))).when(edge(v("s"), "id", id.to_string()));
-          vec![
-              mine(Query::find([v("t"), v("prompt")]).when(edge(v("t"), "prompt", v("prompt")))),
-              mine(Query::find([v("t"), v("outcome")]).when(edge(v("t"), "outcome", v("outcome")))),
-              mine(Query::find([v("t"), v("said")]).when(edge(v("t"), "reply", v("said")))),
-              mine(Query::find([v("t"), v("said")]).when(edge(v("t"), "error", v("said")))),
-              mine(Query::find([v("t"), v("u")]).when(edge(v("t"), "prompt_uuid", v("u")))),
-              mine(Query::find([v("t"), v("u")]).when(edge(v("t"), "edits", v("x"))).when(edge(v("x"), "prompt_uuid", v("u")))),
-              mine(Query::find([v("t"), v("u")]).when(edge(v("t"), "retries", v("x"))).when(edge(v("x"), "prompt_uuid", v("u")))),
-          ]
-      }
-      ["messages", id] => {
-          let mine = |q: Query| {
-              q.when(kind(v("m"), "Message"))
-                  .when(edge(v("m"), "part_of", v("t")))
-                  .when(edge(v("t"), "part_of", v("s")))
-                  .when(edge(v("s"), "id", id.to_string()))
-          };
-          vec![
-              mine(Query::find([v("m"), v("at"), v("role")]).when(edge(v("m"), "at", v("at"))).when(edge(v("m"), "role", v("role")))),
-              mine(Query::find([v("m"), v("said")]).when(edge(v("m"), "text", v("said")))),
-              mine(Query::find([v("m"), v("said")]).when(edge(v("m"), "text_ref", v("said")))),
-          ]
-      }
-      _ => return id_effect::fail(Usage("graph needs `sessions`, `turns ID` or `messages ID`".to_string())),
+  let queries = match graph_queries(&what) {
+      Ok(q) => q,
+      Err(e) => return id_effect::fail(Usage(e)),
   };
   let mode = what.first().cloned().unwrap_or_default();
   id_effect::from_async(move || async move {
@@ -832,7 +772,81 @@ graph_query at token_file what = rust
               })
           });
       }
-      eff.map(move |all| {
+      eff.map(move |all| graph_printed(&mode, &all))
+  })
+
+-- The queries behind `vpilot graph sessions | turns ID | messages ID` (the
+-- same over the Graph service and over the mesh). A session is named by its
+-- `id`, or by its `uid` (HOST/ID).
+pub graph_queries : &[String] -> Result (Vec id_effect_graph::Query) String
+graph_queries what = rust
+  use id_effect_graph::{Query, edge, kind, v};
+  fn by_id(id: &str) -> &'static str {
+      if id.contains('/') { "uid" } else { "id" }
+  }
+  let queries: Vec<Query> = match what.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+      ["sessions"] => vec![
+          Query::find([v("s"), v("id"), v("dir"), v("backend")])
+              .when(kind(v("s"), "Session"))
+              .when(edge(v("s"), "id", v("id")))
+              .when(edge(v("s"), "dir", v("dir")))
+              .when(edge(v("s"), "backend", v("backend"))),
+          Query::find([v("s"), v("h")]).when(edge(v("s"), "runs_on", v("x"))).when(edge(v("x"), "name", v("h"))),
+          Query::find([v("s"), v("why")]).when(edge(v("s"), "ended", v("why"))),
+          Query::find([v("s"), v("m")]).when(kind(v("s"), "Session")).when(edge(v("s"), "model", v("m"))),
+          Query::find([v("s"), v("e")]).when(edge(v("s"), "effort", v("e"))),
+          Query::find([v("s"), v("p")]).when(edge(v("s"), "permission_mode", v("p"))),
+          Query::find([v("s"), v("u")]).when(edge(v("s"), "forked_from", v("x"))).when(edge(v("x"), "prompt_uuid", v("u"))),
+          Query::find([v("s"), v("i")]).when(edge(v("s"), "forked_from", v("x"))).when(edge(v("x"), "part_of", v("y"))).when(edge(v("y"), "id", v("i"))),
+          Query::find([v("s"), v("i")]).when(edge(v("s"), "forked_from", v("x"))).when(edge(v("x"), "id", v("i"))),
+          Query::find([v("s"), v("i")]).when(edge(v("s"), "resumed_from", v("x"))).when(edge(v("x"), "id", v("i"))),
+          Query::find([v("s"), v("u")]).when(edge(v("s"), "uid", v("u"))),
+      ],
+      ["turns", id] => {
+          let mine = |q: Query| q.when(kind(v("t"), "Turn")).when(edge(v("t"), "part_of", v("s"))).when(edge(v("s"), by_id(id), id.to_string()));
+          vec![
+              mine(Query::find([v("t"), v("prompt")]).when(edge(v("t"), "prompt", v("prompt")))),
+              mine(Query::find([v("t"), v("outcome")]).when(edge(v("t"), "outcome", v("outcome")))),
+              mine(Query::find([v("t"), v("said")]).when(edge(v("t"), "reply", v("said")))),
+              mine(Query::find([v("t"), v("said")]).when(edge(v("t"), "error", v("said")))),
+              mine(Query::find([v("t"), v("u")]).when(edge(v("t"), "prompt_uuid", v("u")))),
+              mine(Query::find([v("t"), v("u")]).when(edge(v("t"), "edits", v("x"))).when(edge(v("x"), "prompt_uuid", v("u")))),
+              mine(Query::find([v("t"), v("u")]).when(edge(v("t"), "retries", v("x"))).when(edge(v("x"), "prompt_uuid", v("u")))),
+          ]
+      }
+      ["messages", id] => {
+          let mine = |q: Query| {
+              q.when(kind(v("m"), "Message"))
+                  .when(edge(v("m"), "part_of", v("t")))
+                  .when(edge(v("t"), "part_of", v("s")))
+                  .when(edge(v("s"), by_id(id), id.to_string()))
+          };
+          vec![
+              mine(Query::find([v("m"), v("at"), v("role")]).when(edge(v("m"), "at", v("at"))).when(edge(v("m"), "role", v("role")))),
+              mine(Query::find([v("m"), v("said")]).when(edge(v("m"), "text", v("said")))),
+              mine(Query::find([v("m"), v("said")]).when(edge(v("m"), "text_ref", v("said")))),
+          ]
+      }
+      _ => return Err("graph needs `sessions`, `turns ID` or `messages ID`".to_string()),
+  };
+  Ok(queries)
+
+-- Those queries' answers, one JSON object per line on stdout.
+pub graph_printed : &str -> &[id_effect_graph::Rows] -> ()
+graph_printed mode all = rust
+  use id_effect_graph::{Datum, Row, Value};
+  fn text(d: &Datum) -> serde_json::Value {
+      match d {
+          Datum::Value(Value::Str(s)) => serde_json::Value::from(s.clone()),
+          Datum::Value(Value::Int(n)) => serde_json::Value::from(*n),
+          Datum::Value(Value::Bool(b)) => serde_json::Value::from(*b),
+          other => serde_json::Value::from(other.to_string()),
+      }
+  }
+  fn keyed(rows: &[Row]) -> HashMap<String, Vec<serde_json::Value>> {
+      rows.iter().map(|r| (r.0[0].to_string(), r.0[1..].iter().map(text).collect())).collect()
+  }
+  {
           let first = keyed(&all[0].rows);
           let rest: Vec<HashMap<String, Vec<serde_json::Value>>> = all[1..].iter().map(|r| keyed(&r.rows)).collect();
           let mut lines: Vec<serde_json::Value> = first
@@ -855,6 +869,7 @@ graph_query at token_file what = rust
                           "forked_at": rest[5].get(k).map(|c| c[0].clone()),
                           "forked_from": rest[6].get(k).or(rest[7].get(k)).map(|c| c[0].clone()),
                           "resumed_from": rest[8].get(k).map(|c| c[0].clone()),
+                          "uid": rest[9].get(k).map(|c| c[0].clone()),
                       })
                   } else {
                       serde_json::json!({
@@ -873,8 +888,7 @@ graph_query at token_file what = rust
           for l in lines {
               println!("{l}");
           }
-      })
-  })
+  }
 
 -- A session's transcript, as the daemon records it: a prompt, a Read whose
 -- output is long, the reply.

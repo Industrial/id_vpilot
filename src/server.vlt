@@ -15,7 +15,7 @@ import id_effect::{Effect, HNil, Never, Schedule, fail, succeed, suspend}
 
 import serde_json::Value
 
-import crate::api::{Request, attached, error_line, parse_request}
+import crate::api::{Request, attached, error_line, request_in}
 import crate::common::VpilotError
 import crate::common::VpilotError::{Closed, Io, Usage}
 import crate::daemon::{Daemon, answer, branch, ingest, interrupt, keys, list, screen_of, send, start, stop, turns, unwatch, watch}
@@ -103,7 +103,7 @@ refused c e =
   | e is Closed _ = fail e
   | _             = write_line c $ error_line $ &e.to_string ()
 
-replied : Daemon -> Request -> Effect Value VpilotError HNil
+pub replied : Daemon -> Request -> Effect Value VpilotError HNil
 replied d r =
   | r is Request::List          = list d
   | r is Request::Begin s       = start d s
@@ -147,8 +147,8 @@ dispatched : Daemon -> Conn -> Option String -> Effect () VpilotError HNil
 dispatched d c got =
   | got is None      = succeed (())
   | got is Some line =
-    | parse_request (&line) is Ok r  = answered d c r
-    | parse_request (&line) is Err e = write_line c $ error_line $ &e
+    | request_in (&d.config.host) (&line) is Ok r  = answered d c r
+    | request_in (&d.config.host) (&line) is Err e = write_line c $ error_line $ &e
 
 quiet : VpilotError -> Effect () Never HNil
 quiet e =

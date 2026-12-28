@@ -8,7 +8,8 @@
 --   Slot               number, part_of Host
 --   Repository         path (a directory or a clone URL), part_of Host
 --   Branch             name, part_of Repository
---   Session            id (vpilot's session id), dir, backend, ended (the reason)
+--   Session            id (vpilot's session id), uid (HOST/ID: unique across hosts),
+--                      part_of Host (for good), dir, backend, ended (the reason)
 --                      permission_mode, model, effort (from the transcript; one open each)
 --                      runs_on Host     (open while the session lives; `via`: the backend)
 --                      runs_in Slot     (a VM session; open while it lives)
@@ -100,6 +101,7 @@ predicates = [
   spec "path" "" "str" true,
   spec "part_of" "" "" true,
   spec "id" "Session" "str" true,
+  spec "uid" "Session" "str" true,
   spec "dir" "Session" "str" true,
   spec "backend" "Session" "str" true,
   spec "ended" "Session" "str" true,
@@ -267,6 +269,8 @@ started known host me id dir backend =
   ops.push (make me "Session")
   ops.push (Op::Alias "session:{id}" (me.to_string ()))
   ops.push (say me "id" (text id))
+  ops.push (say me "uid" (text (&"{host}/{id}")))
+  ops.push (say me "part_of" (to "host"))
   ops.push (say me "dir" (text dir))
   ops.push (say me "backend" (text backend))
   on = "{me}/runs_on"
@@ -738,6 +742,8 @@ test "a session starting on a branch in a slot makes the host, the slot, the rep
   ops = &plans[0]
   assert! \-> ops.contains (&make "host" "Host")
   assert! \-> ops.contains (&say "host" "name" (text "drakkar"))
+  assert! \-> ops.contains (&say "s:v1" "uid" (text "drakkar/v1"))
+  assert! \-> ops.contains (&say "s:v1" "part_of" (to "host"))
   assert! \-> ops.contains (&make "s:v1" "Session")
   assert! \-> ops.contains (&named "s:v1/runs_on" "s:v1" "runs_on" (to "host"))
   assert! \-> ops.contains (&say "s:v1/runs_on" "via" (text "vm"))
