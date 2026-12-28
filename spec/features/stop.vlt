@@ -1,8 +1,11 @@
 -- Area: stop. Stopping and interrupting a session in each state it can be in.
 
-import id_vbdd::tree::{Feature, Scenario, contains, feature, given_fixture, lacks, rule, scenario}
+import id_vbdd::tree::{Feature, Scenario, contains, feature, given_fixture, lacks, output, rule, scenario, then}
 
-import crate::steps::{PROMPT, act, facts, played, shows}
+import crate::steps::{PROMPT, act, facts, played, refused, shows}
+
+-- The prompt spec/play/running.play expects: a turn that runs until Esc.
+pub const LONG : &str = "Count slowly to a million"
 
 -- #45: a stop at a pending permission prompt interrupts first (Esc) and
 -- never answers it; the request is left abandoned.
@@ -26,9 +29,73 @@ abandoned =
   ].to_vec ()
   scenario "pending-prompt" "a stop at a pending permission prompt is Esc first, and the prompt is abandoned" steps
 
+-- A stop while a turn runs: Esc ends the turn, then /exit ends the session.
+stop_running : Scenario
+stop_running =
+  steps = [
+    given_fixture "running",
+    act (&["cli.start", "api.start"]) (&["start", "$WORK"]),
+    shows (&["ls"]) (contains "\tidle\t"),
+    act (&["cli.send", "api.send@idle"]) (&["send", "$S", LONG]),
+    shows (&["ls"]) (contains "\trunning\t"),
+    act (&["cli.stop", "api.stop@running"]) (&["stop", "$S"]),
+    played (contains "got <esc>"),
+    played (contains "got /exit"),
+    played (contains "exit 0"),
+    played (lacks "mismatch"),
+    facts (&["turns", "$S"]) (contains "\"outcome\":\"interrupted\""),
+    shows (&["ls"]) (lacks "\trunning\t"),
+  ].to_vec ()
+  scenario "running" "a stop while a turn runs is Esc first, then /exit" steps
+
+-- An interrupt ends the running turn with Esc and leaves the session idle at
+-- its input box; with no turn running, it is refused.
+interrupt_running : Scenario
+interrupt_running =
+  steps = [
+    given_fixture "running",
+    act (&["cli.start", "api.start"]) (&["start", "$WORK"]),
+    shows (&["ls"]) (contains "\tidle\t"),
+    act (&["cli.send", "api.send@idle"]) (&["send", "$S", LONG]),
+    shows (&["ls"]) (contains "\trunning\t"),
+    act (&["cli.interrupt", "api.interrupt@running"]) (&["interrupt", "$S"]),
+    played (contains "got <esc>"),
+    shows (&["ls"]) (contains "\tidle\t"),
+    facts (&["turns", "$S"]) (contains "\"outcome\":\"interrupted\""),
+    refused (&["cli.interrupt"]) (&["interrupt", "$S"]),
+    then (output ()) (contains "has no turn running"),
+    act (&["cli.stop", "api.stop@idle"]) (&["stop", "$S"]),
+    played (contains "got /exit"),
+    played (lacks "mismatch"),
+  ].to_vec ()
+  scenario "interrupt-running" "an interrupt ends the running turn with Esc, the session idle; at idle it is refused" steps
+
+-- An interrupt at a pending permission prompt: Esc, never Enter; the request
+-- is abandoned and the session idle, still there.
+interrupt_prompt : Scenario
+interrupt_prompt =
+  steps = [
+    given_fixture "pending",
+    act (&["cli.start", "api.start"]) (&["start", "$WORK"]),
+    shows (&["ls"]) (contains "\tidle\t"),
+    act (&["cli.send", "api.send@idle"]) (&["send", "$S", PROMPT]),
+    shows (&["ls"]) (contains "\tawaiting-permission\t"),
+    act (&["cli.interrupt", "api.interrupt@awaiting-permission"]) (&["interrupt", "$S"]),
+    played (contains "got <esc>"),
+    played (lacks "got <enter>"),
+    shows (&["ls"]) (contains "\tidle\t"),
+    facts (&["permissions", "$S"]) (contains "\"status\":\"abandoned\""),
+    act (&["cli.stop", "api.stop@idle"]) (&["stop", "$S"]),
+    played (contains "got /exit"),
+    played (lacks "mismatch"),
+  ].to_vec ()
+  scenario "interrupt-prompt" "an interrupt at a permission prompt is Esc, never an answer; the prompt is abandoned" steps
+
 pub area : Feature
 area =
   rules = [
     rule "permission" "A stop at a permission prompt never answers it" ([abandoned ()].to_vec ()),
+    rule "turn" "A stop or an interrupt while a turn runs ends the turn with Esc" ([stop_running (), interrupt_running ()].to_vec ()),
+    rule "interrupt" "An interrupt at a permission prompt abandons it" ([interrupt_prompt ()].to_vec ()),
   ].to_vec ()
   feature "stop" "Stopping and interrupting a session" rules

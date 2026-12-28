@@ -4,21 +4,36 @@
 -- stand-in `claude` and `vagent` binaries (spec/standin/) that play a script
 -- (spec/play/NAME.play). Nothing here starts claude or calls a model.
 --
---   start NAME[+mesh]   the daemon, its claude playing spec/play/NAME.play;
+--   start NAME[+mesh][+bare]
+--                       the daemon, its claude playing spec/play/NAME.play;
 --                       with +mesh, also serving its API over a loopback mesh
+--                       (the mesh's directories made, and two SSH keys:
+--                       $ROOT/key, listed in $ROOT/operators, and
+--                       $ROOT/stranger, listed nowhere); with +bare, no daemon
+--                       is started: the scenario starts it (`daemon …`)
 --   act (Cli ARGS)      `vpilot --socket … ARGS`; it fails when vpilot does.
 --                       `start` (and fork, resume, retry, edit) binds $S (and
 --                       $S1, $S2, …) to the new session's id. In ARGS, $S…, $WORK (a directory for
---                       sessions), $ROOT and $MESH (the mesh's address) are
---                       replaced. ARGS starting with "!" is a refusal: the act
---                       fails unless vpilot does (its output is then stderr).
+--                       sessions), $ROOT, $GRAPH (the graph's address) and
+--                       $MESH (the mesh's address) are replaced. ARGS starting
+--                       with "!" is a refusal: the act fails unless vpilot does
+--                       (its output is then stderr).
+--   act (Cli ["daemon", …])
+--                       `vpilot daemon …` as written (no client options), in
+--                       the background as the fixture's daemon, waited for
+--   act (Cli ["@watch", N, WHAT…])
+--                       the Driver's own act, as a mesh client: the first N
+--                       changes the daemon's `Pilot.watch` gives for `graph
+--                       WHAT`'s query, one JSON line each, as its output
+--                       (vpilot's CLI has no watch over the mesh: vatlas is
+--                       its client)
 --   query Output        the last act's output, and its exit code
 --   query (Run ARGS)    `vpilot ARGS` run now: stdout (and stderr when it
 --                       fails), and its exit code
 --   query (Graph WHAT)  `vpilot graph WHAT`
 --   query Dump          what the stand-ins were typed and did, the facts
---                       the daemon wrote (state/facts.jsonl), and the
---                       daemon's log
+--                       the daemon wrote (state/facts.jsonl), the daemon's
+--                       log, and the scratch root's files
 --   stop                the daemon interrupted (it stops its sessions), the
 --                       scratch root removed (kept with VPILOT_BDD_KEEP set)
 --
@@ -91,6 +106,7 @@ play_of name = rust
       "resume" => Some(play!("branch") + &play!("resume")),
       "retry" => Some(play!("branch") + &play!("retry")),
       "edit" => Some(play!("branch") + &play!("edit")),
+      "running" => Some(play!("running")),
       _ => None,
   }
 
@@ -150,11 +166,16 @@ ran exe args = rust
 started : &Pilot -> &str -> Result () String
 started p fixture = rust
   use std::os::unix::fs::PermissionsExt;
-  let (name, mesh) = match fixture.split_once('+') {
-      Some((n, "mesh")) => (n, true),
-      Some((_, other)) => return Err(format!("fixture {fixture}: no option {other}")),
-      None => (fixture, false),
-  };
+  let mut parts = fixture.split('+');
+  let name = parts.next().unwrap_or("");
+  let (mut mesh, mut bare) = (false, false);
+  for o in parts {
+      match o {
+          "mesh" => mesh = true,
+          "bare" => bare = true,
+          other => return Err(format!("fixture {fixture}: no option {other}")),
+      }
+  }
   let play = play_of(name).ok_or_else(|| format!("no fixture {name} (spec/play/{name}.play)"))?;
   let mut lab = p.lab.lock().map_err(|_| "the lab's lock".to_string())?;
   static ROOTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -203,13 +224,43 @@ started p fixture = rust
       for d in ["mesh-d", "mesh-c"] {
           std::fs::write(root.join(d).join("peers"), &pins).map_err(|e| format!("the peers: {e}"))?;
       }
+      // An operator's key (in $ROOT/operators, which only a daemon given
+      // --operators reads) and a stranger's.
+      for k in ["key", "stranger"] {
+          let out = std::process::Command::new("ssh-keygen")
+              .args(["-q", "-t", "ed25519", "-N", "", "-C", k, "-f", &at(k)])
+              .stdin(std::process::Stdio::null())
+              .output()
+              .map_err(|e| format!("ssh-keygen for the {k}: {e}"))?;
+          if !out.status.success() {
+              return Err(format!("ssh-keygen for the {k}: {}", String::from_utf8_lossy(&out.stderr)));
+          }
+      }
+      std::fs::copy(at("key.pub"), at("operators")).map_err(|e| format!("the operators: {e}"))?;
       let addr = format!("127.0.0.1:{}", free_port(true)?);
       args.extend(["--mesh-listen".to_string(), addr.clone(), "--mesh-dir".to_string(), at("mesh-d")]);
       vars.insert("MESH".to_string(), addr);
   }
-  let log = std::fs::File::create(root.join("daemon.log")).map_err(|e| format!("the daemon's log: {e}"))?;
-  let child = std::process::Command::new(&p.exe)
-      .args(&args)
+  vars.insert("ROOT".to_string(), at(""));
+  vars.insert("WORK".to_string(), at("work"));
+  vars.insert("GRAPH".to_string(), graph.clone());
+  lab.root = at("");
+  lab.mesh = mesh;
+  lab.graph = graph;
+  lab.vars = vars;
+  if !bare {
+      lab.daemon = Some(spawned(&p.exe, &lab.root, &args)?);
+  }
+  Ok(())
+
+-- `vpilot ARGS` in the background as the fixture's daemon, its claude and
+-- vagent playing the script, its output in the root's daemon.log.
+spawned : &str -> &str -> &[String] -> Result std::process::Child String
+spawned exe root args = rust
+  let at = |rel: &str| format!("{root}{rel}");
+  let log = std::fs::OpenOptions::new().create(true).append(true).open(at("daemon.log")).map_err(|e| format!("the daemon's log: {e}"))?;
+  std::process::Command::new(exe)
+      .args(args)
       .env("VPILOT_PLAY", at("play/script"))
       .env("VPILOT_PLAY_LOG", at("play/log"))
       .env("VPILOT_PLAY_DIR", at("play"))
@@ -217,14 +268,23 @@ started p fixture = rust
       .stdout(log.try_clone().map_err(|e| format!("the daemon's log: {e}"))?)
       .stderr(log)
       .spawn()
-      .map_err(|e| format!("starting the daemon: {e}"))?;
-  vars.insert("ROOT".to_string(), at(""));
-  vars.insert("WORK".to_string(), at("work"));
-  lab.root = at("");
-  lab.mesh = mesh;
-  lab.graph = graph;
+      .map_err(|e| format!("starting the daemon: {e}"))
+
+-- A scenario's own `daemon …`: started as the fixture's daemon (a bare
+-- fixture has none yet).
+daemon_started : &Pilot -> &[String] -> Result () String
+daemon_started p args = rust
+  let mut lab = p.lab.lock().map_err(|_| "the lab's lock".to_string())?;
+  if lab.root.is_empty() {
+      return Err("no fixture is running".to_string());
+  }
+  if lab.daemon.is_some() {
+      return Err("the fixture's daemon runs already (a `daemon` act needs a +bare fixture)".to_string());
+  }
+  let args = substituted(&lab.vars, args);
+  let child = spawned(&p.exe, &lab.root, &args)?;
   lab.daemon = Some(child);
-  lab.vars = vars;
+  lab.last = Answer { text: String::new(), nodes: Vec::new(), exit: None };
   Ok(())
 
 -- Whether the daemon is up: its socket answers, its graph's token is written
@@ -233,10 +293,14 @@ ready : &Pilot -> Result () String
 ready p = rust
   let mut lab = p.lab.lock().map_err(|_| "the lab's lock".to_string())?;
   let root = std::path::PathBuf::from(&lab.root);
-  if let Some(child) = lab.daemon.as_mut() {
-      if let Ok(Some(status)) = child.try_wait() {
-          let log = std::fs::read_to_string(root.join("daemon.log")).unwrap_or_default();
-          return Err(format!("the daemon exited ({status}):\n{log}"));
+  match lab.daemon.as_mut() {
+      // A bare fixture: no daemon to wait for until the scenario starts one.
+      None => return Ok(()),
+      Some(child) => {
+          if let Ok(Some(status)) = child.try_wait() {
+              let log = std::fs::read_to_string(root.join("daemon.log")).unwrap_or_default();
+              return Err(format!("the daemon exited ({status}):\n{log}"));
+          }
       }
   }
   std::os::unix::net::UnixStream::connect(root.join("run/api.sock")).map_err(|e| format!("the daemon's socket: {e}"))?;
@@ -374,7 +438,62 @@ dump : &Pilot -> Result Answer String
 dump p = rust
   let lab = p.lab.lock().map_err(|_| "the lab's lock".to_string())?;
   let read = |rel: &str| std::fs::read_to_string(format!("{}{rel}", lab.root)).unwrap_or_default();
-  Ok(Answer { text: format!("--- play\n{}--- facts\n{}--- daemon\n{}", read("play/log"), read("state/facts.jsonl"), read("daemon.log")), nodes: Vec::new(), exit: None })
+  let files = files_under(&lab.root).join("\n");
+  Ok(Answer { text: format!("--- play\n{}--- facts\n{}--- daemon\n{}--- files\n{files}\n", read("play/log"), read("state/facts.jsonl"), read("daemon.log")), nodes: Vec::new(), exit: None })
+
+-- Every file and socket under `root`, by its path from there, in order
+-- (directories are walked, not listed; links are not followed).
+pub files_under : &str -> Vec String
+files_under root = rust
+  let base = std::path::PathBuf::from(root);
+  let mut out = Vec::new();
+  let mut todo = vec![base.clone()];
+  while let Some(dir) = todo.pop() {
+      for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+          let path = e.path();
+          match e.file_type() {
+              Ok(t) if t.is_dir() => todo.push(path),
+              Ok(_) => out.push(path.strip_prefix(&base).map(|r| r.to_string_lossy().to_string()).unwrap_or_default()),
+              Err(_) => {}
+          }
+      }
+  }
+  out.sort();
+  out
+
+-- The first `n` changes of the daemon's `Pilot.watch` over the mesh, for
+-- `vpilot graph WHAT`'s query, one JSON line each: the act's output
+-- (its arguments: `@watch N WHAT…`).
+watched : Pilot -> Vec String -> Effect () DriverError
+watched p args = rust
+  let what = args.get(1..).unwrap_or(&[]);
+  let prepared = (|| {
+      let (n, what) = match what.split_first() {
+          Some((n, rest)) => (n.parse::<usize>().map_err(|_| format!("watch {n}: not a number of changes"))?, rest.to_vec()),
+          None => return Err("watch: how many changes, and of what".to_string()),
+      };
+      let lab = p.lab.lock().map_err(|_| "the lab's lock".to_string())?;
+      let addr = lab.vars.get("MESH").cloned().ok_or_else(|| "watch: the fixture serves no mesh (+mesh)".to_string())?;
+      let remote = id_vpilot::mesh::Remote { at: addr, dir: format!("{}mesh-c", lab.root), key: String::new() };
+      Ok((remote, substituted(&lab.vars, &what), n))
+  })();
+  let (remote, what, n) = match prepared {
+      Ok(got) => got,
+      Err(e) => return fail(driver_error(&e)),
+  };
+  id_vpilot::mesh::remote_watched(remote, what, n)
+      .map_err(|e| driver_error(&format!("the watch: {e:?}")))
+      .flat_map(move |lines: Vec<String>| {
+          let mut text = lines.join("\n");
+          text.push('\n');
+          match p.lab.lock() {
+              Ok(mut lab) => {
+                  lab.last = Answer { text, nodes: Vec::new(), exit: Some(0) };
+                  succeed(())
+              }
+              Err(_) => fail(driver_error("the lab's lock")),
+          }
+      })
 
 done : given <A: Send + 'static> Result A String -> Effect A DriverError
 done r =
@@ -410,6 +529,10 @@ pilot_stop p =
 
 pilot_act : Pilot -> Action -> Effect () DriverError
 pilot_act p a = suspend $ move \->
+  | a is Action::Cli args && (args.first ()).map (\s -> s.as_str ()) == Some "daemon" =
+    p2 = p.clone ()
+    (done (daemon_started (&p) (&args))).flat_map (move \_ -> up (p2.clone ()))
+  | a is Action::Cli args && (args.first ()).map (\s -> s.as_str ()) == Some "@watch" = watched (p.clone ()) (args.clone ())
   | a is Action::Cli args = done (acted (&p) (&args))
   | _                     = fail $ driver_error (&"{a | ?}: vpilot is driven by its command line")
 
@@ -480,7 +603,7 @@ test "a stand-in's first line is the shell given"
   assert! \-> (standin "vagent" "/bin/sh").contains "exit 255"
 
 test "every fixture has its script, and no other name does"
-  assert! \-> ["idle", "permission", "pending", "queue", "failure", "stream", "fork", "resume", "retry", "edit"].iter ().all (\n -> (play_of n).is_some ())
+  assert! \-> ["idle", "permission", "pending", "queue", "failure", "stream", "fork", "resume", "retry", "edit", "running"].iter ().all (\n -> (play_of n).is_some ())
   assert! \-> ((play_of "retry").unwrap_or_default ()).contains "\n== 2\n"
   assert! \-> (play_of "nope").is_none ()
 

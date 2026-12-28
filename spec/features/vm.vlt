@@ -2,7 +2,7 @@
 
 import id_vbdd::tree::{Feature, Scenario, contains, feature, given_fixture, lacks, rule, scenario}
 
-import crate::steps::{act, played, shows}
+import crate::steps::{act, played, refused, shows}
 
 -- A VM session whose vagent never brings its VM up.
 vm_fails : Scenario
@@ -15,9 +15,34 @@ vm_fails =
   ].to_vec ()
   scenario "vagent-fails" "a VM session whose vagent fails ends, and vagent was asked for the slot and branch" steps
 
+-- --base and --export reach vagent: the branch is cut from the base, and the
+-- host repository (DIR) is pushed to the guest.
+base_export : Scenario
+base_export =
+  steps = [
+    given_fixture "idle",
+    act (&["cli.start", "api.start", "cli.flag.slot", "cli.flag.branch", "cli.flag.base", "cli.flag.repo", "cli.flag.export"]) (&["start", "$WORK", "--slot", "3", "--branch", "bdd-export", "--base", "main", "--repo", "https://example.invalid/r.git", "--export"]),
+    played (contains "vagent run --slot 3 --branch bdd-export --base main --repo https://example.invalid/r.git --tty"),
+    played (contains "/work --export"),
+    shows (&["ls"]) (lacks "\tstarting\t"),
+  ].to_vec ()
+  scenario "base-export" "--base and --export go to vagent with the host repository" steps
+
+-- --export needs the host repository to push from; a bad --base is no branch.
+refusals : Scenario
+refusals =
+  steps = [
+    given_fixture "idle",
+    refused (&["cli.start", "api.start", "cli.flag.slot", "cli.flag.branch", "cli.flag.repo", "cli.flag.export"]) (&["start", "--slot", "3", "--branch", "bdd-export", "--repo", "https://example.invalid/r.git", "--export"]),
+    shows (&["ls"]) (lacks "\tstarting\t"),
+    refused (&["cli.start", "api.start", "cli.flag.slot", "cli.flag.branch", "cli.flag.base", "cli.flag.repo"]) (&["start", "--slot", "3", "--branch", "bdd-base", "--base", "-x", "--repo", "https://example.invalid/r.git"]),
+    played (lacks "vagent run"),
+  ].to_vec ()
+  scenario "refused" "--export without a host repository, or a --base that is no branch, never reaches vagent" steps
+
 pub area : Feature
 area =
   rules = [
-    rule "start" "A VM session starts through vagent" ([vm_fails ()].to_vec ()),
+    rule "start" "A VM session starts through vagent" ([vm_fails (), base_export (), refusals ()].to_vec ()),
   ].to_vec ()
   feature "vm" "Sessions in a vagent VM slot" rules
