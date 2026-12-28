@@ -1,0 +1,9 @@
+-- `vpilot graph facts ID`: a session's tool calls, tokens and todo list,
+-- read back from the graph. The daemon wrote them (ToolCall, Usage, Todo)
+-- but no `vpilot graph` query read them, so a scenario (or an operator)
+-- could only see them in the facts JSONL.
+
+import id_vbdd::change::{Change, adds, implemented}
+
+pub change : Change
+change = adds (implemented "0301-graph-facts" "graph facts ID reads a session's tool calls, usage and todos" "The daemon records ToolCall, Usage and Todo in its graph, but no `vpilot graph` query reads them back; the facts scenarios need a read path") (&["facts/read/graph-facts"])

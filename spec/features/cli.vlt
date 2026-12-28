@@ -1,8 +1,96 @@
--- Area: cli. The command line itself: help, version, hook, mesh-id, the daemon's options.
--- No scenarios yet: the Phase B session for this area writes them (the
--- uncovered pairs listed under "cli" in the B0 report are its work list).
+-- Area: cli. The command line itself: help, version, the hook claude runs,
+-- mesh-id, and what reaches claude's own command line.
 
-import id_vbdd::tree::{Feature, feature}
+import id_vbdd::tree::{Feature, Scenario, contains, equals, exit_code, feature, given_fixture, lacks, output, rule, scenario, then}
+
+import crate::steps::{act, facts, played, refused, shows}
+
+-- `--version`, `-V` and `version` print the same line, and exit 0.
+version : Scenario
+version =
+  steps = [
+    given_fixture "idle",
+    act (&["cli.version"]) (&["version"]),
+    then (output ()) (contains (&"vpilot {env!("CARGO_PKG_VERSION")}")),
+    then (output ()) (exit_code 0),
+    act (&["cli.flag.version"]) (&["--version"]),
+    then (output ()) (contains (&"vpilot {env!("CARGO_PKG_VERSION")}")),
+    act (&["cli.flag.V"]) (&["-V"]),
+    then (output ()) (contains (&"vpilot {env!("CARGO_PKG_VERSION")}")),
+    then (output ()) (lacks "usage:"),
+  ].to_vec ()
+  scenario "version" "version, --version and -V print vpilot's version" steps
+
+-- `-h` and `--help` print the usage, and exit 0; a command vpilot does not
+-- know fails with the usage after the reason.
+help : Scenario
+help =
+  steps = [
+    given_fixture "idle",
+    act (&["cli.flag.h"]) (&["-h"]),
+    then (output ()) (contains "usage: vpilot daemon"),
+    then (output ()) (contains "reject-mcp ID"),
+    then (output ()) (exit_code 0),
+    act (&["cli.flag.help"]) (&["--help"]),
+    then (output ()) (contains "usage: vpilot daemon"),
+    shows (&["frobnicate"]) (contains "usage: vpilot daemon"),
+    shows (&["frobnicate"]) (exit_code 1),
+  ].to_vec ()
+  scenario "help" "-h and --help print the usage; an unknown command fails with it" steps
+
+-- What follows `--` goes to claude's command line as it is.
+passthrough : Scenario
+passthrough =
+  steps = [
+    given_fixture "idle",
+    act (&["cli.start", "api.start", "cli.flag.rest"]) (&["start", "$WORK", "--", "--model", "claude-bdd-probe", "--verbose"]),
+    played (contains "--model claude-bdd-probe --verbose"),
+    shows (&["ls"]) (contains "\tidle\t"),
+    act (&["cli.stop", "api.stop@idle"]) (&["stop", "$S"]),
+    played (contains "exit 0"),
+  ].to_vec ()
+  scenario "rest" "the arguments after -- reach claude" steps
+
+-- `vpilot hook --session ID` is what claude's hooks run: each event it
+-- reads reaches the daemon (here, SessionEnd's reason, in the graph).
+-- Run by hand, it writes nothing to stdout and exits 0 even when the
+-- daemon is not there (a hook must never fail claude); without
+-- --session it is refused.
+hook : Scenario
+hook =
+  steps = [
+    given_fixture "idle",
+    act (&["cli.start", "api.start"]) (&["start", "$WORK"]),
+    played (contains "--settings"),
+    shows (&["ls"]) (contains "\tidle\t"),
+    act (&["cli.stop", "api.stop@idle", "cli.hook", "cli.flag.session", "hook.SessionEnd"]) (&["stop", "$S"]),
+    played (contains "hook SessionEnd"),
+    facts (&["sessions"]) (contains "\"ended\":\"prompt_input_exit\""),
+    act (&["cli.hook", "cli.flag.session"]) (&["hook", "--socket", "$ROOT/run/nobody.sock", "--session", "$S"]),
+    then (output ()) (equals ""),
+    then (output ()) (exit_code 0),
+    refused (&["cli.hook"]) (&["hook", "--socket", "$ROOT/run/hook.sock"]),
+    then (output ()) (contains "hook needs --session"),
+  ].to_vec ()
+  scenario "hook" "the hook command relays claude's events, never fails claude, and needs --session" steps
+
+-- `mesh-id` prints this node's certificate fingerprint, the same each time
+-- for one mesh directory.
+mesh_id : Scenario
+mesh_id =
+  steps = [
+    given_fixture "idle",
+    act (&["cli.mesh-id", "cli.flag.mesh-dir"]) (&["--mesh-dir", "$ROOT/mesh-c", "mesh-id"]),
+    then (output ()) (exit_code 0),
+    refused (&["cli.mesh-id"]) (&["--mesh-dir", "/proc/vpilot-bdd-nowhere", "mesh-id"]),
+  ].to_vec ()
+  scenario "mesh-id" "mesh-id prints the node's fingerprint; a mesh directory it cannot make is refused" steps
 
 pub area : Feature
-area = feature "cli" "The command line" (Vec::new ())
+area =
+  rules = [
+    rule "about" "vpilot says what it is and how it is used" ([version (), help ()].to_vec ()),
+    rule "claude" "What reaches claude, and what claude runs" ([passthrough (), hook ()].to_vec ()),
+    rule "mesh" "A node's identity for the other hosts" ([mesh_id ()].to_vec ()),
+  ].to_vec ()
+  feature "cli" "The command line" rules

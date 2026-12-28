@@ -726,6 +726,55 @@ test "#49: vpilot graph sessions lists who answered each start-up dialog, once e
     assert_eq! \-> r \-> ["\"imports: declined by policy\"".to_string (), "\"mcp: rejected by policy\"".to_string ()].to_vec ()
   | got is other = panic! \-> "the dialogs in the graph: {other | ?}"
 
+-- `vpilot graph facts v1`'s lines over a session whose turn ran a Bash call
+-- and a TodoWrite, and whose todo list changed once: each call, the turn's
+-- tokens, the latest todo list.
+@cfg test
+facts_listed : Effect (Vec String) VpilotError HNil
+facts_listed = rust
+  in_memory().flat_map(|g| {
+      let graph = g.graph.clone();
+      let s = |s: &str| s.to_string();
+      let facts = vec![
+          stamped("v1", 1000, Fact::SessionStarted(s("/w"), s("host"), None, None, None)),
+          stamped("v1", 1010, Fact::TurnStarted(s("commit it"))),
+          stamped("v1", 1020, Fact::ToolCall(s("Bash"), s("t1"))),
+          stamped("v1", 1021, Fact::ToolUsed(s("t1"), s("Bash"), s("{\"command\":\"git commit\"}"))),
+          stamped("v1", 1022, Fact::ToolOutput(s("t1"), s("ok"), s("[main abc1234] it"), Some(0))),
+          stamped("v1", 1030, Fact::ToolUsed(s("t2"), s("TodoWrite"), s("{\"todos\":[]}"))),
+          stamped("v1", 1031, Fact::Todos(s("[\"a\"]"), 0, 1)),
+          stamped("v1", 1032, Fact::Todos(s("[\"a\",\"b\"]"), 1, 2)),
+          stamped("v1", 1040, Fact::Used(s("claude-haiku-5-5"), 32, 56, 100, 0, Some(32))),
+          stamped("v1", 1050, Fact::TurnEnded(s("done"))),
+          stamped("v2", 1060, Fact::SessionStarted(s("/x"), s("host"), None, None, None)),
+      ];
+      published(g, facts).widen().flat_map(move |_| {
+          let queries = graph_queries(&[s("facts"), s("v1")]).expect("queries");
+          let mut eff: Effect<Vec<id_effect_graph::Rows>, VpilotError, HNil> = succeed(Vec::new());
+          for q in queries {
+              let graph = graph.clone();
+              eff = eff.flat_map(move |mut acc| graph.query(q).map_err(|e| Io(e.to_string())).map(move |rows| {
+                  acc.push(rows);
+                  acc
+              }));
+          }
+          eff.map(|all| facts_lines(&all))
+      })
+  })
+
+test "vpilot graph facts: a session's tool calls with status and exit, its turns' tokens, its latest todo list"
+  got = id_effect::testing::run_test facts_listed
+  | got is id_effect::Exit::Success r =
+    assert! \-> r.len () == 4 \-> "{r | ?}"
+    assert! \-> r[1].contains "\"call\":\"t1\",\"exit\":0,\"kind\":\"tool\",\"status\":\"ok\",\"tool\":\"Bash\"" \-> "{r | ?}"
+    assert! \-> r[2].contains "\"call\":\"t2\",\"exit\":null,\"kind\":\"tool\",\"status\":null,\"tool\":\"TodoWrite\"" \-> "{r | ?}"
+    assert! \-> r[0].contains "\"cache_read_tokens\":100,\"cache_write_tokens\":0,\"cost_micros\":32,\"input_tokens\":32,\"kind\":\"usage\",\"model\":\"claude-haiku-5-5\",\"output_tokens\":56" \-> "{r | ?}"
+    assert! \-> r[3].contains "\"done\":1,\"items\":\"[\\\"a\\\",\\\"b\\\"]\",\"kind\":\"todos\",\"total\":2" \-> "{r | ?}"
+  | got is other = panic! \-> "the facts in the graph: {other | ?}"
+
+test "graph facts needs a session"
+  assert! \-> (graph_queries (&["facts".to_string ()])).is_err ()
+
 -- Every fact transacted in order: what refused each one, if anything did.
 @cfg test
 refusals : Vec Stamped -> Effect (Vec String) VpilotError HNil
@@ -972,7 +1021,7 @@ test "Atlas, with the token, queries and watches the sessions over WebSocket, an
   assert_eq! \-> seen \-> ["\"v1\"".to_string (), "\"v2\"".to_string ()].to_vec ()
   assert_eq! \-> after \-> ["\"v3\"".to_string ()].to_vec ()
 
--- `vpilot graph sessions`, `vpilot graph turns ID`, `vpilot graph permissions ID`: the daemon's graph as
+-- `vpilot graph sessions | turns ID | messages ID | permissions ID | facts ID`: the daemon's graph as
 -- its reader sees it, over the Graph service, one JSON object per line.
 pub graph_query : String -> String -> Vec String -> Effect () VpilotError HNil
 graph_query at token_file what = rust
@@ -1007,7 +1056,7 @@ graph_query at token_file what = rust
       eff.map(move |all| graph_printed(&mode, &all))
   })
 
--- The queries behind `vpilot graph sessions | turns ID | messages ID | permissions ID` (the
+-- The queries behind `vpilot graph sessions | turns ID | messages ID | permissions ID | facts ID` (the
 -- same over the Graph service and over the mesh). A session is named by its
 -- `id`, or by its `uid` (HOST/ID).
 pub graph_queries : &[String] -> Result (Vec id_effect_graph::Query) String
@@ -1076,9 +1125,76 @@ graph_queries what = rust
               mine(Query::find([v("p"), v("x")]).when(edge(v("x"), "waits_for", v("p")))),
           ]
       }
-      _ => return Err("graph needs `sessions`, `turns ID`, `messages ID` or `permissions ID`".to_string()),
+      ["facts", id] => {
+          // What the session's turns did: their tool calls, their tokens;
+          // and the session's todo list (graph_printed: `facts_printed`).
+          let in_turn = |q: Query, x: &str| q.when(edge(v(x), "part_of", v("t"))).when(edge(v("t"), "part_of", v("s"))).when(edge(v("s"), by_id(id), id.to_string()));
+          let call = |q: Query| in_turn(q.when(kind(v("c"), "ToolCall")), "c");
+          vec![
+              call(Query::find([v("c"), v("tool"), v("id")]).when(edge(v("c"), "tool", v("tool"))).when(edge(v("c"), "tool_use_id", v("id")))),
+              call(Query::find([v("c"), v("x")]).when(edge(v("c"), "status", v("x")))),
+              call(Query::find([v("c"), v("x")]).when(edge(v("c"), "exit", v("x")))),
+              in_turn(
+                  Query::find([v("u"), v("m"), v("i"), v("o"), v("r"), v("w")])
+                      .when(kind(v("u"), "Usage"))
+                      .when(edge(v("u"), "model", v("m")))
+                      .when(edge(v("u"), "input_tokens", v("i")))
+                      .when(edge(v("u"), "output_tokens", v("o")))
+                      .when(edge(v("u"), "cache_read_tokens", v("r")))
+                      .when(edge(v("u"), "cache_write_tokens", v("w"))),
+                  "u",
+              ),
+              in_turn(Query::find([v("u"), v("x")]).when(kind(v("u"), "Usage")).when(edge(v("u"), "cost_micros", v("x"))), "u"),
+              Query::find([v("d"), v("items"), v("done"), v("total")])
+                  .when(kind(v("d"), "Todo"))
+                  .when(edge(v("d"), "part_of", v("s")))
+                  .when(edge(v("s"), by_id(id), id.to_string()))
+                  .when(edge(v("d"), "items", v("items")))
+                  .when(edge(v("d"), "done", v("done")))
+                  .when(edge(v("d"), "total", v("total"))),
+          ]
+      }
+      _ => return Err("graph needs `sessions`, `turns ID`, `messages ID`, `permissions ID` or `facts ID`".to_string()),
   };
   Ok(queries)
+
+-- `graph facts ID`'s answers as JSON lines: each tool call (`kind: tool`:
+-- call, tool, status, exit), each turn's tokens (`kind: usage`), the todo
+-- list (`kind: todos`: items as JSON, done, total).
+pub facts_lines : &[id_effect_graph::Rows] -> Vec String
+facts_lines all = rust
+  use id_effect_graph::{Datum, Value};
+  fn text(d: &Datum) -> serde_json::Value {
+      match d {
+          Datum::Value(Value::Str(s)) => serde_json::Value::from(s.clone()),
+          Datum::Value(Value::Int(n)) => serde_json::Value::from(*n),
+          Datum::Value(Value::Bool(b)) => serde_json::Value::from(*b),
+          other => serde_json::Value::from(other.to_string()),
+      }
+  }
+  let rows = |i: usize| all.get(i).map(|r| r.rows.clone()).unwrap_or_default();
+  let by = |i: usize| -> HashMap<String, serde_json::Value> { rows(i).iter().map(|r| (r.0[0].to_string(), text(&r.0[1]))).collect() };
+  let (status, exit, cost) = (by(1), by(2), by(4));
+  let mut lines: Vec<String> = Vec::new();
+  for r in rows(0) {
+      let k = r.0[0].to_string();
+      lines.push(serde_json::json!({"kind": "tool", "tool": text(&r.0[1]), "call": text(&r.0[2]), "status": status.get(&k), "exit": exit.get(&k)}).to_string());
+  }
+  for r in rows(3) {
+      let k = r.0[0].to_string();
+      lines.push(
+          serde_json::json!({
+              "kind": "usage", "model": text(&r.0[1]), "input_tokens": text(&r.0[2]), "output_tokens": text(&r.0[3]),
+              "cache_read_tokens": text(&r.0[4]), "cache_write_tokens": text(&r.0[5]), "cost_micros": cost.get(&k),
+          })
+          .to_string(),
+      );
+  }
+  for r in rows(5) {
+      lines.push(serde_json::json!({"kind": "todos", "items": text(&r.0[1]), "done": text(&r.0[2]), "total": text(&r.0[3])}).to_string());
+  }
+  lines.sort();
+  lines
 
 -- Those queries' answers, one JSON object per line on stdout.
 pub graph_printed : &str -> &[id_effect_graph::Rows] -> ()
@@ -1094,6 +1210,15 @@ graph_printed mode all = rust
   }
   fn keyed(rows: &[Row]) -> HashMap<String, Vec<serde_json::Value>> {
       rows.iter().map(|r| (r.0[0].to_string(), r.0[1..].iter().map(text).collect())).collect()
+  }
+  if mode == "facts" {
+      let mut out = std::io::stdout().lock();
+      for l in facts_lines(all) {
+          if !matches!(crate::common::line_to(&mut out, &l), Ok(true)) {
+              break;
+          }
+      }
+      return;
   }
   {
           let first = keyed(&all[0].rows);

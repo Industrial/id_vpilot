@@ -1,8 +1,86 @@
--- Area: facts. What the hooks and the transcript add to the graph: tools, thinking, usage, todos, commits, pull requests, the queue.
--- No scenarios yet: the Phase B session for this area writes them (the
--- uncovered pairs listed under "facts" in the B0 report are its work list).
+-- Area: facts. What the hooks and the transcript add to the graph: tool
+-- calls and their output, thinking, subagents, todos, usage, commits,
+-- pushes and pull requests. Every fact is in the daemon's facts JSONL (the
+-- Driver's dump; its keys sorted); `vpilot graph facts ID` reads the tool
+-- calls, the usage and the todos back from the graph (changes/0301-graph-facts.vlt).
 
-import id_vbdd::tree::{Feature, feature}
+import id_vbdd::tree::{Feature, Scenario, contains, feature, given_fixture, lacks, rule, scenario}
+
+import crate::steps::{act, facts, played, shows}
+
+-- The prompt spec/play/work.play expects.
+pub const WORK : &str = "Do the bdd work"
+
+-- One turn's work, as facts: each tool call from its hook, then from the
+-- transcript what it was given and what it gave back, the thinking, the
+-- todo list, the subagent, the commit, push and pull request its Bash call
+-- printed, and the turn's tokens.
+work : Scenario
+work =
+  steps = [
+    given_fixture "work",
+    act (&["cli.start", "api.start"]) (&["start", "$WORK"]),
+    shows (&["ls"]) (contains "\tidle\t"),
+    act (&["cli.send", "api.send@idle", "hook.PreToolUse", "hook.PostToolUse", "graph.tool_call", "graph.thought", "graph.tool_used", "graph.tool_output", "graph.spawned", "graph.todos", "graph.usage", "graph.committed", "graph.pushed", "graph.opened"]) (&["send", "$S", WORK]),
+    played (contains "hook Stop"),
+    shows (&["ls"]) (contains "\tidle\t"),
+    played (contains "\"kind\":\"tool_call\""),
+    played (contains "\"tool\":\"TodoWrite\",\"tool_use_id\":\"toolu-1\""),
+    played (contains "\"tool\":\"Bash\",\"tool_use_id\":\"toolu-2\""),
+    played (contains "\"tool\":\"Task\",\"tool_use_id\":\"toolu-3\""),
+    played (contains "\"duration_ms\":2000,\"kind\":\"thought\""),
+    played (contains "\"text\":\"Plan the bdd work first.\""),
+    played (contains "\"kind\":\"tool_used\""),
+    played (contains "Check that the bdd probe is there."),
+    played (contains "\"exit\":0,\"kind\":\"tool_output\""),
+    played (contains "\"status\":\"ok\",\"tool_use_id\":\"toolu-2\""),
+    played (contains "\"agent_id\":\"ag-bdd\""),
+    played (contains "\"kind\":\"spawned\""),
+    played (contains "\"done\":1,\"items\":"),
+    played (contains "\"kind\":\"todos\""),
+    played (contains "\"total\":2"),
+    played (contains "\"input_tokens\":32,\"kind\":\"usage\",\"model\":\"claude-haiku-5-5\",\"output_tokens\":56"),
+    played (contains "\"cache_read_tokens\":100,\"cache_write_tokens\":0,\"cost_micros\":32"),
+    played (contains "\"kind\":\"committed\""),
+    played (contains "\"sha\":\"abc1234\",\"subject\":\"feat: the bdd probe\""),
+    played (contains "\"kind\":\"pushed\""),
+    played (contains "\"kind\":\"opened\",\"number\":7"),
+    played (contains "\"url\":\"https://github.com/o/r/pull/7\""),
+    facts (&["turns", "$S"]) (contains "The bdd work is done."),
+    played (lacks "mismatch"),
+    act (&["cli.stop", "api.stop@idle"]) (&["stop", "$S"]),
+    played (contains "exit 0"),
+  ].to_vec ()
+  scenario "work" "a turn's tool calls, thinking, todos, subagent, commit, push, pull request and tokens are facts" steps
+
+-- The same turn read back from the graph: its tool calls with their status
+-- (and a Bash call's exit), its tokens, the session's todo list.
+read_back : Scenario
+read_back =
+  steps = [
+    given_fixture "work",
+    act (&["cli.start", "api.start"]) (&["start", "$WORK"]),
+    shows (&["ls"]) (contains "\tidle\t"),
+    act (&["cli.send", "api.send@idle"]) (&["send", "$S", WORK]),
+    played (contains "hook Stop"),
+    act (&["cli.graph.facts"]) (&["graph", "facts", "$S"]),
+    facts (&["facts", "$S"]) (contains "\"call\":\"toolu-2\",\"exit\":0,\"kind\":\"tool\",\"status\":\"ok\",\"tool\":\"Bash\""),
+    facts (&["facts", "$S"]) (contains "\"call\":\"toolu-1\",\"exit\":null,\"kind\":\"tool\",\"status\":\"ok\",\"tool\":\"TodoWrite\""),
+    facts (&["facts", "$S"]) (contains "\"call\":\"toolu-3\""),
+    facts (&["facts", "$S"]) (contains "\"input_tokens\":32,\"kind\":\"usage\",\"model\":\"claude-haiku-5-5\",\"output_tokens\":56"),
+    facts (&["facts", "$S"]) (contains "\"cost_micros\":32"),
+    facts (&["facts", "$S"]) (contains "\"done\":1,\"items\":"),
+    facts (&["facts", "$S"]) (contains "Open the pull request"),
+    facts (&["facts", "$S"]) (contains "\"kind\":\"todos\",\"total\":2"),
+    act (&["cli.stop", "api.stop@idle"]) (&["stop", "$S"]),
+    facts (&["facts", "$S"]) (contains "\"kind\":\"usage\""),
+  ].to_vec ()
+  scenario "graph-facts" "graph facts reads a session's tool calls, tokens and todos back from the graph" steps
 
 pub area : Feature
-area = feature "facts" "The facts in the graph" (Vec::new ())
+area =
+  rules = [
+    rule "transcript" "What a turn did is in the graph as facts" ([work ()].to_vec ()),
+    rule "read" "The facts can be read back from the graph" ([read_back ()].to_vec ()),
+  ].to_vec ()
+  feature "facts" "The facts in the graph" rules

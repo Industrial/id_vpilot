@@ -12,8 +12,11 @@
 #   log JSON        append a line to the session's transcript
 #   expect TEXT     the next line typed (up to Enter) must be TEXT: `<esc>` is
 #                   Esc, `<enter>` an Enter alone; a mismatch is logged and ends the play (exit 3)
+#   key TEXT        the next key typed (no Enter needed) must be TEXT: `<esc>`,
+#                   `<enter>`, an escape sequence (`<esc>[B` is Down) or one character
 #   args GLOB       this launch's command line must match GLOB (`!GLOB`: must
 #                   not); a mismatch is logged and ends the play (exit 3)
+# Each launch logs its command line (`argv …`).
 #   sleep SECONDS
 #   exit CODE
 #   == N            the start of the section for the Nth launch in this daemon
@@ -68,6 +71,7 @@ pick() {
 pick "$launch"
 [ -s "$script" ] || pick 1
 log "launch $launch"
+log "argv $*"
 subst() { printf '%s' "$1" | sed -e "s|@SID@|$sid|g" -e "s|@TRANSCRIPT@|$transcript|g" -e "s|@CWD@|$PWD|g"; }
 
 esc=$(printf '\033')
@@ -101,6 +105,29 @@ typed() {
   done
 }
 
+# The next key typed: one character, or an escape sequence (an arrow) as `<esc>…`.
+keyed() {
+  IFS= read -r -n 1 -d '' k || { line="<eof>"; return; }
+  case "$k" in
+    "$esc")
+      if IFS= read -r -n 1 -d '' -t 0.05 k2; then
+        IFS= read -r -n 1 -d '' -t 0.05 k3
+        line="<esc>$k2${k3:-}"
+      else
+        line="<esc>"
+      fi ;;
+    "$cr"|"$nl") line="<enter>" ;;
+    *) line="$k" ;;
+  esac
+}
+
+# A mismatch: logged, shown, and the play ends.
+mismatched() {
+  log "mismatch: expected $1"
+  printf '\033[2J\033[Hstand-in: expected %s, got %s\r\n' "$1" "$line"
+  exit 3
+}
+
 while IFS= read -r directive <&3 || [ -n "$directive" ]; do
   case "$directive" in ''|'#'*) continue ;; esac
   verb=${directive%% *}
@@ -108,8 +135,10 @@ while IFS= read -r directive <&3 || [ -n "$directive" ]; do
   rest=${rest# }
   case "$verb" in
     draw)
-      printf '\033[2J\033[H'
-      subst "$rest" | tr '|' '\n' | while IFS= read -r l || [ -n "$l" ]; do printf '%s\r\n' "$l"; done ;;
+      # One write, the clear with it: the daemon never sees half a screen
+      # (half of the cleared MCP dialog is the MCP dialog, and gets an Esc).
+      frame=$(subst "$rest" | sed 's/|/\r\n/g')
+      printf '\033[2J\033[H%s\r\n' "$frame" ;;
     hook)
       subst "$rest" | eval "$hook_cmd"
       log "hook $(subst "$rest" | sed -n 's/.*"hook_event_name":"\([^"]*\)".*/\1/p')" ;;
@@ -120,11 +149,12 @@ while IFS= read -r directive <&3 || [ -n "$directive" ]; do
       want=$(subst "$rest")
       typed
       log "got $line"
-      if [ "$line" != "$want" ]; then
-        log "mismatch: expected $want"
-        printf '\033[2J\033[Hstand-in: expected %s, got %s\r\n' "$want" "$line"
-        exit 3
-      fi ;;
+      [ "$line" = "$want" ] || mismatched "$want" ;;
+    key)
+      want=$(subst "$rest")
+      keyed
+      log "got $line"
+      [ "$line" = "$want" ] || mismatched "$want" ;;
     args)
       ok=false
       case "$rest" in
