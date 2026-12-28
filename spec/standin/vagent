@@ -1,0 +1,16 @@
+#!/bin/sh
+# A stand-in for `vagent` (Industrial/id_vagent), for the BDD Driver
+# (spec/driver.vlt): a VM that never comes up. It logs its command line to
+# VPILOT_PLAY_LOG, names the slot's share (VPILOT_PLAY_DIR/share) in --info as
+# vagent does, then fails as a guest whose ssh never answers: exit 255.
+info=""
+prev=""
+for a in "$@"; do
+  [ "$prev" = "--info" ] && info=$a
+  prev=$a
+done
+printf 'vagent %s\n' "$*" >> "$VPILOT_PLAY_LOG"
+mkdir -p "$VPILOT_PLAY_DIR/share"
+[ -n "$info" ] && printf '{"id":"bdd","slot":1,"work":"%s"}' "$VPILOT_PLAY_DIR/share" > "$info"
+echo "vagent: ssh exited 255" >&2
+exit 255

@@ -10,11 +10,12 @@
 # `}` in column 0, or is one line ending in `;`.
 #
 # The gate is the baseline rounded down (80.4% on 2026-12-28, feature
-# `graph`), so coverage cannot regress; the target (Phase B of the BDD tests)
-# is 95%. Raise the gate as tests land, never lower it.
+# `graph`; 91.1% once the BDD scenarios ran, the daemons they start writing
+# profiles too: gate 90), so coverage cannot regress; the target (Phase B of
+# the BDD tests) is 95%. Raise the gate as tests land, never lower it.
 set -euo pipefail
 
-min=${1:-${COVERAGE_MIN:-80}}
+min=${1:-${COVERAGE_MIN:-90}}
 out=${COVERAGE_DIR:-target/coverage}
 mkdir -p "$out"
 

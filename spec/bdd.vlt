@@ -1,0 +1,459 @@
+-- The BDD interface of DESIGN §2, kept here until id_vbdd v0.1.0 is tagged
+-- (then these types and the runner come from id_vbdd, and this file goes):
+-- the interaction model's entries, the tree (feature, rule, scenario, steps),
+-- the Driver capability, a runner and e2e coverage.
+--
+-- A model entry is one way into the app: its stable id, its kind, its source
+-- (file:fn) and the states it applies in. A scenario's `when` steps name the
+-- entries they exercise: `id`, or `id@state` for an entry with states. An
+-- entry is covered when a passing scenario names it, each of its states once.
+
+import std::collections::BTreeMap
+import std::sync::Arc
+import std::time::Duration
+
+import id_effect::{Effect, HNil, Never, Schedule, acquire_use_release, fail, succeed}
+
+-- What kind of way in an entry is.
+@derive Debug Clone Copy PartialEq Eq Hash PartialOrd Ord
+pub data Kind
+  = Handler
+  | Event
+  | Timer
+  | Animation
+  | Cli
+
+pub kind_name : Kind -> String
+kind_name k =
+  | k is Kind::Handler   = "handler".to_string ()
+  | k is Kind::Event     = "event".to_string ()
+  | k is Kind::Timer     = "timer".to_string ()
+  | k is Kind::Animation = "animation".to_string ()
+  | k is Kind::Cli       = "cli".to_string ()
+
+-- One way into the app.
+@derive Debug Clone PartialEq Eq
+pub data Entry
+  pub id        String
+  pub kind      Kind
+  pub source    String
+  pub states    (Vec String)
+  pub keyframes (Vec String)
+
+-- An entry without keyframes.
+pub entry : Kind -> &str -> &str -> &[&str] -> Entry
+entry kind id source states = Entry {
+  id = id.to_string (),
+  kind,
+  source = source.to_string (),
+  states = (states.iter ().map (\s -> s.to_string ())).collect (),
+  keyframes = Vec::new (),
+}
+
+-- Every way into one app.
+@derive Debug Clone PartialEq Eq
+pub data Model
+  pub app     String
+  pub entries (Vec Entry)
+
+-- What a test does to the app.
+@derive Debug Clone PartialEq Eq
+pub data Action
+  = Click String
+  | Key String (Vec String)
+  | Type String
+  | Wheel String i64 bool
+  | Drag String String
+  | Drop String String
+  | Cli (Vec String)
+  | Inject String
+
+-- Click: a selector. Key: a key and its modifiers. Type: text. Wheel: a
+-- selector, the steps and whether Ctrl is held. Drag, Drop: from and to.
+-- Cli: a command line (without the program). Inject: a graph event (JSON).
+
+-- What a test reads back.
+@derive Debug Clone PartialEq Eq
+pub data Query
+  = Dump
+  | Output (Vec String)
+  | Facts (Vec String)
+
+-- Dump: the app's document (for vpilot, what its stand-ins were typed and
+-- did). Output: a CLI call's output. Facts: the graph (`graph …`).
+
+-- What must hold of a query's text.
+@derive Debug Clone PartialEq Eq
+pub data Check
+  = Has String
+  | Lacks String
+
+-- One step of a scenario.
+@derive Debug Clone PartialEq Eq
+pub data Step
+  = Given String
+  | When (Vec String) Action
+  | Refused (Vec String) Action String
+  | Then Query (Vec Check)
+
+-- Given: the fixture the driver starts. When: the model entries it
+-- exercises and the act. Refused: the same, but the act must fail with a
+-- message holding the text. Then: a query whose checks must all hold,
+-- polled until they do (up to THEN_MS).
+
+@derive Debug Clone PartialEq Eq
+pub data Scenario
+  pub slug  String
+  pub title String
+  pub steps (Vec Step)
+
+@derive Debug Clone PartialEq Eq
+pub data Rule
+  pub name      String
+  pub scenarios (Vec Scenario)
+
+@derive Debug Clone PartialEq Eq
+pub data Feature
+  pub name  String
+  pub rules (Vec Rule)
+
+-- How long a `then` waits for its checks, and how often it looks.
+pub const THEN_MS : u64 = 15000
+pub const POLL_MS : u64 = 100
+
+-- Why a step failed.
+@derive Debug Clone PartialEq Eq
+pub data BddError
+  = Unsupported String
+  | Failed String
+  | Unmet String
+
+pub message_of : &BddError -> String
+message_of e =
+  | e is BddError::Unsupported m = "unsupported: {m}"
+  | e is BddError::Failed m      = m.clone ()
+  | e is BddError::Unmet m       = m.clone ()
+
+-- What a test can do to an app; each app provides its own.
+pub class Driver
+  start : &Self -> String -> Effect () BddError HNil
+  stop : &Self -> Effect () Never HNil
+  act : &Self -> Action -> Effect String BddError HNil
+  query : &Self -> Query -> Effect String BddError HNil
+  advance : &Self -> u64 -> Effect () BddError HNil
+  snapshot : &Self -> String -> Effect () BddError HNil
+
+-- start: the fixture, by name. stop: everything start made, gone. act: the
+-- act's output. query: the text read. advance: the injected clock, in
+-- milliseconds. snapshot: pixels, to a file.
+
+pub newtype DriverTool = DriverTool (pub Arc (dyn Driver + Send + Sync))
+
+instance Clone DriverTool
+  clone : &Self -> Self
+  clone it = DriverTool $ Arc::clone $ &it.0
+
+-- A scenario's id: feature/rule/slug.
+pub scenario_id : &Feature -> &Rule -> &Scenario -> String
+scenario_id f r s = "{f.name}/{r.name}/{s.slug}"
+
+-- The model ids a scenario's steps name.
+pub named : &Scenario -> Vec String
+named s =
+  mut out = Vec::new ()
+  mut it = s.steps.iter ()
+  loop
+    Some step = it.next () else break
+    | step is Step::When ids _      = out.extend (ids.iter ().cloned ())
+    | step is Step::Refused ids _ _ = out.extend (ids.iter ().cloned ())
+    | _                             = ()
+  out
+
+-- The checks that do not hold of `text`, said.
+pub unmet : &str -> &[Check] -> Vec String
+unmet text checks =
+  mut out = Vec::new ()
+  mut it = checks.iter ()
+  loop
+    Some c = it.next () else break
+    | c is Check::Has want && !text.contains (want.as_str ())  = out.push "missing {want | ?}"
+    | c is Check::Lacks bad && text.contains (bad.as_str ())   = out.push "unexpected {bad | ?}"
+    | _                                                        = ()
+  out
+
+-- A query, read once and checked.
+checked_once : DriverTool -> Query -> Vec Check -> Effect () BddError HNil
+checked_once d q checks =
+  q2 = q.clone ()
+  (d.0.query (q.clone ())).flat_map (move \text ->
+    gaps = unmet (&text) (&checks)
+    | gaps.is_empty () = succeed (())
+    | _                = fail $ BddError::Unmet "{q2 | ?}: {gaps.join ", "}\n--- read:\n{text}")
+
+-- One step, against a started driver.
+pub stepped : DriverTool -> Step -> Effect () BddError HNil
+stepped d step =
+  | step is Step::Given _ = succeed (())
+  | step is Step::When _ a = (d.0.act (a.clone ())).map (\_ -> ())
+  | step is Step::Refused _ a want =
+    w = want.clone ()
+    a2 = a.clone ()
+    acted = ((d.0.act (a.clone ())).map (\out -> Some out)).catch (move \e -> refusal_of (&w) e)
+    acted.flat_map (move \got -> not_acted (&a2) got)
+  | step is Step::Then q checks =
+    schedule = (Schedule::spaced (Duration::from_millis POLL_MS)).intersect (Schedule::recurs (THEN_MS / POLL_MS))
+    d2 = d.clone ()
+    q2 = q.clone ()
+    c2 = checks.clone ()
+    Effect::retry (move \-> checked_once (d2.clone ()) (q2.clone ()) (c2.clone ())) schedule
+
+-- An act a Refused step expected to fail that printed instead.
+not_acted : &Action -> Option String -> Effect () BddError HNil
+not_acted a got =
+  | got is Some out = fail $ BddError::Unmet "{a | ?} should have been refused; it printed {out | ?}"
+  | _               = succeed (())
+
+-- A refusal that says `want` is what a Refused step expects.
+refusal_of : &str -> BddError -> Effect (Option String) BddError HNil
+refusal_of want e =
+  | (message_of (&e)).contains want = succeed None
+  | _                             = fail $ BddError::Unmet "refused, but not with {want | ?}: {message_of (&e)}"
+
+-- A scenario's fixture: its first `given`.
+pub fixture_of : &Scenario -> String
+fixture_of s =
+  mut it = s.steps.iter ()
+  loop
+    Some step = it.next () else break
+    | step is Step::Given f = return f.clone ()
+    | _                     = ()
+  String::new ()
+
+-- How one scenario went.
+@derive Debug Clone PartialEq Eq
+pub data Outcome
+  pub id     String
+  pub passed bool
+  pub detail String
+  pub named  (Vec String)
+
+-- Every step in turn, the first failure ending the scenario.
+stepped_all : DriverTool -> Vec Step -> Effect () BddError HNil
+stepped_all d steps =
+  mut eff = succeed (()) : Effect () BddError HNil
+  mut it = steps.into_iter ()
+  loop
+    Some step = it.next () else break
+    d2 = d.clone ()
+    eff := eff.flat_map (move \_ -> stepped d2 step)
+  eff
+
+-- A failure with the app's dump after it, read before the driver stops.
+dumped_on_failure : DriverTool -> Effect () BddError HNil -> Effect () BddError HNil
+dumped_on_failure d eff = eff.catch (move \e -> with_dump (d.clone ()) e)
+
+with_dump : DriverTool -> BddError -> Effect () BddError HNil
+with_dump d e =
+  said = message_of (&e)
+  read = (d.0.query Query::Dump).catch (\_ -> succeed (String::new ()))
+  read.flat_map (move \dump -> fail (BddError::Failed "{said}\n--- dump:\n{dump}"))
+
+-- One scenario: the driver started on its fixture, its steps, the driver
+-- stopped however they went.
+pub run_scenario : DriverTool -> String -> Scenario -> Effect Outcome Never HNil
+run_scenario d id s =
+  d1 = d.clone ()
+  d2 = d.clone ()
+  d3 = d.clone ()
+  steps = s.steps.clone ()
+  names = named (&s)
+  names2 = names.clone ()
+  id2 = id.clone ()
+  ran = acquire_use_release (d1.0.start (fixture_of (&s))) (move \_ -> dumped_on_failure (d2.clone ()) (stepped_all (d2.clone ()) (steps.clone ()))) (move \_ _kind -> d3.0.stop ())
+  (ran.map (move \_ -> Outcome {
+    id = id.clone (),
+    passed = true,
+    detail = String::new (),
+    named = names.clone (),
+  })).catch (move \e -> succeed (Outcome {
+    id = id2.clone (),
+    passed = false,
+    detail = message_of (&e),
+    named = names2.clone (),
+  }))
+
+-- The (entry, state) pairs the model asks to be covered: `id` for an entry
+-- without states, `id@state` for each state of one with.
+pub pairs_of : &Model -> Vec String
+pairs_of m =
+  mut out = Vec::new ()
+  mut it = m.entries.iter ()
+  loop
+    Some e = it.next () else break
+    | e.states.is_empty () = out.push (e.id.clone ())
+    | _                    = out.extend (e.states.iter ().map (\s -> "{e.id}@{s}"))
+  out
+
+-- The ids scenarios name that the model does not have.
+pub unknown : &Model -> &[Outcome] -> Vec String
+unknown m outcomes =
+  pairs = pairs_of m
+  mut out = Vec::new ()
+  mut it = outcomes.iter ()
+  loop
+    Some o = it.next () else break
+    mut names = o.named.iter ()
+    loop
+      Some n = names.next () else break
+      | !pairs.contains n = out.push "{o.id}: {n}"
+      | _                 = ()
+  out
+
+-- e2e coverage: the pairs a passing scenario names, and those none does.
+@derive Debug Clone PartialEq Eq
+pub data Coverage
+  pub covered (Vec String)
+  pub missing (Vec String)
+
+pub coverage : &Model -> &[Outcome] -> Coverage
+coverage m outcomes =
+  passing = ((outcomes.iter ().filter (\o -> o.passed)).flat_map (\o -> o.named.iter ().cloned ())).collect () : Vec String
+  (covered, missing) = (pairs_of m).into_iter ().partition (\p -> passing.contains p)
+  Coverage {
+    covered,
+    missing,
+  }
+
+-- The model's size per kind (the denominator of 100%), in kind order.
+pub counts : &Model -> BTreeMap Kind usize
+counts m =
+  mut out = BTreeMap::new ()
+  mut it = m.entries.iter ()
+  loop
+    Some e = it.next () else break
+    *(out.entry e.kind).or_insert 0 += 1
+  out
+
+-- The coverage report: one line per scenario, then the totals.
+pub report : &Model -> &[Outcome] -> String
+report m outcomes =
+  mut lines = ((outcomes.iter ().map (\o ->
+    | o.passed = "PASS {o.id}"
+    | _        = "FAIL {o.id}\n  {o.detail.replace "\n" "\n  "}")).collect ()) : Vec String
+  c = coverage m outcomes
+  total = c.covered.len () + c.missing.len ()
+  sizes = ((counts m).iter ().map (\(k, n) -> "{kind_name (*k)} {n}")).collect () : Vec String
+  lines.push "model {m.app}: {m.entries.len ()} entries ({sizes.join ", "}), {total} pairs"
+  lines.push "e2e coverage: {c.covered.len ()}/{total}"
+  lines.join "\n"
+
+@cfg test
+sample : Model
+sample = Model {
+  app = "probe".to_string (),
+  entries = [entry Kind::Cli "cli.ls" "src/cli.vlt:parse_args" (&[]), entry Kind::Event "api.stop" "src/api.vlt:parse_request" (&["idle", "running"])].to_vec (),
+}
+
+test "an entry with states is covered once per state"
+  assert_eq! \-> pairs_of (&sample ()) \-> ["cli.ls".to_string (), "api.stop@idle".to_string (), "api.stop@running".to_string ()].to_vec ()
+
+test "coverage counts the pairs passing scenarios name, and only those"
+  pass = Outcome {
+    id = "a/b/c".to_string (),
+    passed = true,
+    detail = String::new (),
+    named = ["cli.ls".to_string (), "api.stop@idle".to_string ()].to_vec (),
+  }
+  fail_ = Outcome {
+    id = "a/b/d".to_string (),
+    passed = false,
+    detail = "no".to_string (),
+    named = ["api.stop@running".to_string ()].to_vec (),
+  }
+  c = coverage (&sample ()) (&[pass.clone (), fail_.clone ()])
+  assert_eq! \-> c.covered \-> ["cli.ls".to_string (), "api.stop@idle".to_string ()].to_vec ()
+  assert_eq! \-> c.missing \-> ["api.stop@running".to_string ()].to_vec ()
+  assert! \-> (report (&sample ()) (&[pass, fail_])).contains "e2e coverage: 2/3"
+
+test "an id the model does not have is named as unknown"
+  o = Outcome {
+    id = "a/b/c".to_string (),
+    passed = true,
+    detail = String::new (),
+    named = ["api.stop".to_string (), "cli.nope".to_string ()].to_vec (),
+  }
+  assert_eq! \-> unknown (&sample ()) (&[o]) \-> ["a/b/c: api.stop".to_string (), "a/b/c: cli.nope".to_string ()].to_vec ()
+
+test "checks: has and lacks, each gap said"
+  assert! \-> (unmet "idle ok" (&[Check::Has ("idle".to_string ()), Check::Lacks ("error".to_string ())])).is_empty ()
+  assert_eq! \-> (unmet "error" (&[Check::Has ("idle".to_string ()), Check::Lacks ("error".to_string ())])).len () \-> 2
+
+test "counts per kind"
+  c = counts $ &sample ()
+  assert_eq! \-> c.get (&Kind::Cli) \-> Some (&1)
+  assert_eq! \-> c.get (&Kind::Event) \-> Some (&1)
+
+-- A driver in memory, for the runner's own tests: `act` prints its command
+-- line and refuses one holding "nope"; each query reads one more "tick".
+@cfg test
+@derive Clone Default
+pub data Ticks
+  pub reads (Arc (std::sync::Mutex u64))
+
+@cfg test
+ticked : &Ticks -> String
+ticked t =
+  mut n = (t.reads.lock ()).expect "ticks"
+  *n += 1
+  "tick ".repeat (*n as usize)
+
+@cfg test
+instance Driver Ticks
+  start : &Self -> String -> Effect () BddError HNil
+  start _it fixture =
+    | fixture == "broken" = fail (BddError::Failed ("no fixture".to_string ()))
+    | _                   = succeed (())
+
+  stop : &Self -> Effect () Never HNil
+  stop _it = succeed (())
+
+  act : &Self -> Action -> Effect String BddError HNil
+  act _it a =
+    | a is Action::Cli args && args.contains (&"nope".to_string ()) = fail (BddError::Failed ("refused: nope".to_string ()))
+    | a is Action::Cli args = succeed (args.join " ")
+    | _ = fail (BddError::Unsupported ("not a command line".to_string ()))
+
+  query : &Self -> Query -> Effect String BddError HNil
+  query it _q = succeed (ticked it)
+
+  advance : &Self -> u64 -> Effect () BddError HNil
+  advance _it _ms = succeed (())
+
+  snapshot : &Self -> String -> Effect () BddError HNil
+  snapshot _it _path = succeed (())
+
+@cfg test
+ran_with : Vec Step -> Outcome
+ran_with steps =
+  s = Scenario {
+    slug = "s".to_string (),
+    title = "t".to_string (),
+    steps,
+  }
+  d = DriverTool (Arc::new (Ticks::default ()))
+  exit = id_effect::testing::run_test (run_scenario d ("f/r/s".to_string ()) s)
+  | exit is id_effect::Exit::Success o = o
+  | exit is other                      = panic! \-> "the runner failed: {other | ?}"
+
+test "the runner: a then is polled until it holds, a refused act passes only when refused"
+  cli = \xs -> Action::Cli ((((xs : &[&str]).iter ()).map (\x -> x.to_string ())).collect ())
+  ok = ran_with ([Step::Given ("f".to_string ()), Step::When (["cli.ls".to_string ()].to_vec ()) (cli (&["ls"])), Step::Then Query::Dump ([Check::Has ("tick tick tick".to_string ())].to_vec ()), Step::Refused (["cli.ls".to_string ()].to_vec ()) (cli (&["nope"])) ("nope".to_string ())].to_vec ())
+  assert! \-> ok.passed \-> "{ok.detail}"
+  assert_eq! \-> ok.named \-> ["cli.ls".to_string (), "cli.ls".to_string ()].to_vec ()
+  never = ran_with ([Step::Then Query::Dump ([Check::Lacks ("tick".to_string ())].to_vec ())].to_vec ())
+  assert! \-> !never.passed
+  assert! \-> never.detail.contains "unexpected \"tick\""
+  wrong = ran_with ([Step::Refused (Vec::new ()) (cli (&["ls"])) ("nope".to_string ())].to_vec ())
+  assert! \-> wrong.detail.contains "should have been refused"
+  broken = ran_with ([Step::Given ("broken".to_string ())].to_vec ())
+  assert_eq! \-> (broken.passed, broken.detail) \-> (false, "no fixture".to_string ())

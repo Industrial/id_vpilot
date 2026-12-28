@@ -467,6 +467,31 @@ or the flake has it.
 packaging) and `check-nix` (the flake's checks, including the NixOS VM test).
 `devenv test` runs both, as CI does. See [AGENTS.md](AGENTS.md).
 
+### The interaction model and the scenarios
+
+`spec/model.vlt` lists every way into vpilot, one entry each: every
+subcommand and option (`cli.…`), what `vpilot graph` reads (`cli.graph.…`),
+every API request (`api.…`), every hook event (`hook.…`), every fact the
+daemon writes to its graph (`graph.…`), every screen the parser recognises
+(`screen.…`) and every mesh procedure (`mesh.…`). A lint (`spec/lint.vlt`)
+reads the same from the sources and fails the tests when the model misses
+one or names one that is gone.
+
+`spec/scenarios.vlt` is the scenario tree (feature, rule, scenario, steps).
+The Driver (`spec/driver.vlt`) runs the built `vpilot` against a throwaway
+daemon of its own (its own sockets, graph port and directories), whose
+`claude` and `vagent` are stand-ins (`spec/standin/`) playing a script
+(`spec/play/NAME.play`: screens to draw, hook events to send, transcript
+lines to write, keys to expect). Each `when` names the model entries it
+exercises; the test prints the e2e coverage against the whole model:
+
+```sh
+devenv shell -- cargo test --test bdd -- --nocapture
+```
+
+The BDD types and runner (`spec/bdd.vlt`) stand in for
+[id_vbdd](https://github.com/Industrial/id_vbdd)'s until its first release.
+
 ## License
 
 MIT

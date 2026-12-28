@@ -1,0 +1,6 @@
+# A session that starts, waits at its input box, and ends at /exit.
+draw  Claude stand-in|────────────────|❯ |────────────────
+hook {"session_id":"@SID@","transcript_path":"@TRANSCRIPT@","cwd":"@CWD@","hook_event_name":"SessionStart","source":"startup","model":"claude-haiku-5-5"}
+expect /exit
+hook {"session_id":"@SID@","transcript_path":"@TRANSCRIPT@","cwd":"@CWD@","hook_event_name":"SessionEnd","reason":"prompt_input_exit"}
+exit 0

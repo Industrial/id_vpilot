@@ -26,6 +26,23 @@ fn main() {
             std::process::exit(1);
         }
     }
+
+    // The BDD tree (spec/*.vlt: the interaction model, its lint, the Driver,
+    // the scenarios), for tests/bdd.rs.
+    let spec = std::path::Path::new(&out).join("spec");
+    let _ = std::fs::create_dir_all(&spec);
+    match voltaic_driver::compile_dir("spec".as_ref(), &spec) {
+        Ok(compiled) => {
+            for directive in compiled.rerun_directives() {
+                println!("{directive}");
+            }
+            println!("cargo::rerun-if-changed=spec");
+        }
+        Err(diagnostics) => {
+            eprint!("{}", voltaic_diag::render(&diagnostics, true));
+            std::process::exit(1);
+        }
+    }
 }
 
 fn git_rev() -> Option<String> {

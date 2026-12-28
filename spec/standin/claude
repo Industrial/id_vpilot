@@ -1,0 +1,98 @@
+#!/bin/sh
+# A stand-in for `claude` that plays a script: the BDD Driver's (src/driver.vlt).
+# Nothing here calls a model. The Driver rewrites the first line to the bash it
+# found on PATH and starts the daemon with:
+#   VPILOT_PLAY      the script to play
+#   VPILOT_PLAY_LOG  where to log what it was typed and what it did (the Driver's dump)
+#   VPILOT_PLAY_DIR  where to keep transcripts
+#
+# The script, one directive a line (`#` starts a comment):
+#   draw TEXT       clear the screen and draw TEXT (`|` is a line break)
+#   hook JSON       send a hook event (JSON) through vpilot's hook command
+#   log JSON        append a line to the session's transcript
+#   expect TEXT     the next line typed (up to Enter) must be TEXT: `<esc>` is
+#                   Esc, `<enter>` an Enter alone; a mismatch is logged and ends the play (exit 3)
+#   sleep SECONDS
+#   exit CODE
+# In JSON and TEXT, @SID@ is this play's Claude Code session id, @TRANSCRIPT@
+# its transcript's path and @CWD@ its directory.
+set -u
+
+settings=""
+prev=""
+for a in "$@"; do
+  [ "$prev" = "--settings" ] && settings=$a
+  prev=$a
+done
+[ -f "$settings" ] && settings=$(cat "$settings")
+# Every hook runs the same command: the first one is enough.
+hook_cmd=$(printf '%s' "$settings" | tr -d '\n' | sed -n 's/.*"command": *"\([^"]*\)".*/\1/p')
+
+sid="00000000-0000-4000-8000-$(printf '%012d' "$$")"
+mkdir -p "$VPILOT_PLAY_DIR"
+transcript="$VPILOT_PLAY_DIR/$sid.jsonl"
+: > "$transcript"
+log() { printf '%s %s\n' "$sid" "$*" >> "$VPILOT_PLAY_LOG"; }
+subst() { printf '%s' "$1" | sed -e "s|@SID@|$sid|g" -e "s|@TRANSCRIPT@|$transcript|g" -e "s|@CWD@|$PWD|g"; }
+
+esc=$(printf '\033')
+cr=$(printf '\r')
+nl='
+'
+ctrl_u=$(printf '\025')
+del=$(printf '\177')
+stty raw -echo 2>/dev/null
+
+# The next line typed: keys up to Enter, Ctrl-U clearing it; Esc alone is `<esc>`.
+typed() {
+  line=""
+  while :; do
+    IFS= read -r -n 1 -d '' k || { line="<eof>"; return; }
+    case "$k" in
+      "$esc")
+        # An escape sequence (an arrow) comes at once; a lone Esc does not.
+        if IFS= read -r -n 1 -d '' -t 0.05 k2; then
+          IFS= read -r -n 1 -d '' -t 0.05 k3
+          line="$line<esc>$k2${k3:-}"
+        else
+          [ -z "$line" ] && { line="<esc>"; return; }
+          line="$line<esc>"
+        fi ;;
+      "$cr"|"$nl") [ -z "$line" ] && line="<enter>"; return ;;
+      "$ctrl_u") line="" ;;
+      "$del") line=${line%?} ;;
+      *) line="$line$k" ;;
+    esac
+  done
+}
+
+while IFS= read -r directive <&3 || [ -n "$directive" ]; do
+  case "$directive" in ''|'#'*) continue ;; esac
+  verb=${directive%% *}
+  rest=${directive#"$verb"}
+  rest=${rest# }
+  case "$verb" in
+    draw)
+      printf '\033[2J\033[H'
+      subst "$rest" | tr '|' '\n' | while IFS= read -r l || [ -n "$l" ]; do printf '%s\r\n' "$l"; done ;;
+    hook)
+      subst "$rest" | eval "$hook_cmd"
+      log "hook $(subst "$rest" | sed -n 's/.*"hook_event_name":"\([^"]*\)".*/\1/p')" ;;
+    log)
+      subst "$rest" >> "$transcript"
+      printf '\n' >> "$transcript" ;;
+    expect)
+      want=$(subst "$rest")
+      typed
+      log "got $line"
+      if [ "$line" != "$want" ]; then
+        log "mismatch: expected $want"
+        printf '\033[2J\033[Hstand-in: expected %s, got %s\r\n' "$want" "$line"
+        exit 3
+      fi ;;
+    sleep) sleep "$rest" ;;
+    exit) log "exit $rest"; exit "$rest" ;;
+    *) log "mismatch: unknown directive $verb"; exit 4 ;;
+  esac
+done 3< "$VPILOT_PLAY"
+log "exit 0"

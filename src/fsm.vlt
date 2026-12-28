@@ -144,7 +144,9 @@ running_from s =
 
 -- An answer: deny (Esc) ends the turn; allow, always and a reason go on
 -- with it (Claude gets the reason as the tool's result). On the MCP dialog
--- only the keys.
+-- only the keys. The answer is recorded before its keys are typed: a fast
+-- tool's hooks (PostToolUse, Stop) can arrive while the keys still go in,
+-- and a turn that ends first leaves its request abandoned in the graph.
 -- `idle`: the prompt was a background subagent's, raised while the session
 -- was idle: answered, the session is idle again (no Stop follows it).
 answered : State -> Choice -> Vec String -> bool -> (State, Vec Action)
@@ -152,9 +154,9 @@ answered s choice keys idle =
   allow = matches!(choice, Choice::Allow | Choice::Always)
   always = choice == Choice::Always
   reason = reason_of $ &choice
-  | s is State::AwaitingPermission _ _ && choice == Choice::Deny = (State::Idle, [Action::Type keys, Action::Record (Fact::PermissionAnswered false false (String::new ()))].to_vec ())
-  | s is State::AwaitingPermission _ _ = (after_allow idle, [Action::Type keys, Action::Record (Fact::PermissionAnswered allow always reason)].to_vec ())
-  | s == State::Dialog ("mcp".to_string ()) = (s, [Action::Type keys, Action::Record (Fact::DialogAnswered ("mcp".to_string ()) (mcp_answer allow) ("operator".to_string ()))].to_vec ())
+  | s is State::AwaitingPermission _ _ && choice == Choice::Deny = (State::Idle, [Action::Record (Fact::PermissionAnswered false false (String::new ())), Action::Type keys].to_vec ())
+  | s is State::AwaitingPermission _ _ = (after_allow idle, [Action::Record (Fact::PermissionAnswered allow always reason), Action::Type keys].to_vec ())
+  | s == State::Dialog ("mcp".to_string ()) = (s, [Action::Record (Fact::DialogAnswered ("mcp".to_string ()) (mcp_answer allow) ("operator".to_string ())), Action::Type keys].to_vec ())
   | _ = (s, Vec::new ())
 
 mcp_answer : bool -> String
@@ -302,12 +304,12 @@ test "the MCP dialog is answered like a prompt: allow Enter, deny Esc"
   (s2, a2) = run deny
   assert_eq! \-> s2 \-> State::Dialog ("mcp".to_string ())
   assert! \-> a2.contains (&Action::Type (esc ()))
-  assert_eq! \-> a2.last () \-> Some (&answered_by "mcp" "rejected" "operator")
+  assert_eq! \-> a2.get (std::ops::RangeFrom { start = a2.len () - 2 }) \-> Some ([answered_by "mcp" "rejected" "operator", Action::Type (esc ())].as_slice ())
   mut allow = dialog.clone ()
   allow.push (Input::Answered Choice::Allow (enter ()) false)
   (_, a3) = run allow
   assert! \-> a3.contains (&Action::Type (enter ()))
-  assert_eq! \-> a3.last () \-> Some (&answered_by "mcp" "accepted" "operator")
+  assert_eq! \-> a3.get (std::ops::RangeFrom { start = a3.len () - 2 }) \-> Some ([answered_by "mcp" "accepted" "operator", Action::Type (enter ())].as_slice ())
   assert! \-> !awaiting (&State::Idle)
 
 test "an interrupt sends Esc and ends the turn; with no turn running it does nothing"
@@ -319,15 +321,31 @@ test "an interrupt sends Esc and ends the turn; with no turn running it does not
   assert_eq! \-> s2 \-> State::Idle
   assert! \-> acts2.is_empty ()
 
-test "always and a reason: the keys given, the turn goes on, the fact says which"
+test "always and a reason: the fact says which, then the keys are typed, and the turn goes on"
   waiting = State::AwaitingPermission ("Bash".to_string ()) ("touch a".to_string ())
   keys = [DOWN.to_string (), ENTER.to_string ()].to_vec ()
   (s, acts) = step (default_policy ()) (waiting.clone ()) (Input::Answered Choice::Always (keys.clone ()) false)
   assert_eq! \-> s \-> State::Running
-  assert_eq! \-> acts \-> [Action::Type keys, Action::Record (Fact::PermissionAnswered true true (String::new ()))].to_vec ()
+  assert_eq! \-> acts \-> [Action::Record (Fact::PermissionAnswered true true (String::new ())), Action::Type keys].to_vec ()
   (s2, acts2) = step (default_policy ()) waiting (Input::Answered (Choice::Because ("use b".to_string ())) (enter ()) false)
   assert_eq! \-> s2 \-> State::Running
   assert! \-> acts2.contains (&Action::Record (Fact::PermissionAnswered false false ("use b".to_string ())))
+
+-- The actions an answer to a pending prompt takes, and whether they record it
+-- first and type its keys last.
+@cfg test
+recorded_then_typed : Choice -> Vec String -> bool
+recorded_then_typed choice keys =
+  waiting = State::AwaitingPermission ("Bash".to_string ()) ("touch a".to_string ())
+  (_, acts) = step (default_policy ()) waiting (Input::Answered choice (keys.clone ()) false)
+  matches!(acts.first(), Some(Action::Record(Fact::PermissionAnswered(..)))) && acts.last () == Some (&Action::Type keys)
+
+test "an answer is recorded before its keys: a turn its tool ends at once does not leave the request abandoned"
+  assert! \-> recorded_then_typed Choice::Allow (enter ())
+  assert! \-> recorded_then_typed Choice::Deny (esc ())
+  assert! \-> recorded_then_typed (Choice::Because ("no".to_string ())) (enter ())
+  (_, mcp) = step (default_policy ()) (State::Dialog ("mcp".to_string ())) (Input::Answered Choice::Allow (enter ()) false)
+  assert! \-> matches!(mcp.first(), Some(Action::Record(Fact::DialogAnswered(..))))
 
 test "a subagent's hooks: no tool call fact, no state change; its prompts still wait"
   (s, acts) = step (default_policy ()) State::Idle (Input::HookedIn (Hook::PreToolUse ("Read".to_string ()) ("t".to_string ())))
