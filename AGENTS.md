@@ -30,6 +30,7 @@ transcript. The other subcommands are clients of its Unix-socket API.
 | `src/vm.vlt` | The VM backend: `vagent run --tty` in the PTY, hooks relayed through a file on the guest's share, the share read without following links |
 | `src/daemon.vlt` | Sessions as acquire/use/release; every request; tests against the scripted backend |
 | `src/server.vlt` | The API and hook sockets; the client's connection |
+| `src/bestof.vlt` | `best-of`: N tries of one task, the gate, the smallest passing diff; the `Pilots` and `Workspace` capabilities (socket and host, in memory) |
 | `src/cli.vlt`, `src/app.vlt` | Options and `USAGE`; the program and `main_code` |
 | `src/fixtures/` | Screens, hook events and transcripts recorded from Claude Code 2.1.330 (paths anonymised) |
 | `spec/model.vlt` | The interaction model: every way into vpilot (subcommands, options, graph queries, API requests, hook events, graph facts, screens, mesh procedures), one entry each |
