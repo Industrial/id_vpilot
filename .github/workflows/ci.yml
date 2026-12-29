@@ -2,8 +2,8 @@ name: CI
 # The gate, on every push to main and every pull request:
 #   devenv     fmt, clippy -D warnings, tests, cargo package (devenv.nix `check`)
 #   bdd        the BDD scenarios (id_vbdd): fails on FAIL or XPASS, prints coverage
-#   coverage   the tests under cargo-llvm-cov: a table per .vlt in the job
-#              summary, and a failure under the gate (bin/coverage)
+#   coverage   the tests under cargo-llvm-cov, mapped onto the .vlt by id_vcov:
+#              the table in the job summary, a failure under coverage.toml's min
 #   flake      nix flake check: the package with its tests, the NixOS VM test
 #   reproduce  the package built twice; any difference between the two fails
 #   gitleaks   no secrets anywhere in history
@@ -43,12 +43,14 @@ jobs:
       - run: devenv shell -- coverage
       - name: The table in the job summary
         if: ${{ !cancelled() }}
-        run: cat target/coverage/table.md >> "$GITHUB_STEP_SUMMARY" || true
+        shell: bash
+        run: |
+          { echo '```'; devenv shell -- id_vcov report --lcov target/cov.lcov; echo '```'; } >> "$GITHUB_STEP_SUMMARY" || true
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:
           name: coverage
-          path: target/coverage/
+          path: target/cov.lcov
           if-no-files-found: ignore
 
   # The BDD scenarios on id_vbdd: fails on a problem in the suite, a failure

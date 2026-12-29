@@ -53,7 +53,7 @@ Run everything through devenv; nothing else is assumed on PATH.
 
 ```sh
 devenv shell -- check       # fmt, clippy -D warnings, tests (under coverage), cargo package
-devenv shell -- coverage    # the tests under cargo-llvm-cov: target/coverage/table.md, the gate
+devenv shell -- coverage    # line coverage of the .vlt source (id_vcov), gated by coverage.toml
 devenv shell -- check-nix   # alejandra, nix flake check (package with tests, VM test)
 devenv test                 # both: the CI gate
 devenv shell -- bdd         # the scenarios (CI job `bdd`): report, coverage; fails on FAIL or XPASS
@@ -65,11 +65,15 @@ tag-pinned git dev-dependency in the graph block). A new area is a file in `spec
 line in `spec/suite.vlt`'s list; a new change is a file in `changes/`. Every `when` names the model
 ids it exercises. e2e coverage of the model is reported and not yet gated (Phase C gates it at 100%).
 
-Line coverage is gated (`bin/coverage`, the CI job `coverage`, feature
-`graph`): the gate is the last baseline rounded down, so it cannot drop; the
-target is 95%. Generated Rust has no line map, so each `OUT_DIR/X.rs` counts as
-`src/X.vlt`, and `#[cfg(test)]` items (test blocks, test helpers) are left
-out. Raise the gate in `bin/coverage` when tests lift the total; never lower it.
+## Coverage
+
+Line coverage of the `.vlt` source is gated in CI (the `coverage` job, run by
+[id_vcov](https://github.com/Industrial/id_vcov) at the pin of flake.nix's
+`id_vcov` input) at the ratchet value in `coverage.toml` (`min = N`, nothing else).
+The target is 95%. There are no exclusions and none may be added: no ignore
+comments, no exclude list, no path filter. A path without a test seam gets a
+capability with a live and an in-memory implementation, not an exception. The
+value may only rise. The `coverage` check is not a required one.
 
 ## Rules
 
