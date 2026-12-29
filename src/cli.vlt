@@ -445,3 +445,10 @@ test "#52: start HOST_REPO --slot N --repo URL passes the URL through to the gue
     g = (s.vm.clone ()).expect "guest"
     assert_eq! \-> (g.slot, g.repo.clone (), g.export) \-> (1, Some ("https://github.com/o/r".to_string ()), true)
   | got is other = panic! \-> "start --repo: {other | ?}"
+
+test "every named key is its bytes"
+  assert_eq! \-> key_of "up" \-> Ok ("\u{1b}[A".to_string ())
+  assert_eq! \-> key_of "down" \-> Ok ("\u{1b}[B".to_string ())
+  assert_eq! \-> key_of "tab" \-> Ok ("\t".to_string ())
+  assert_eq! \-> key_of "space" \-> Ok (" ".to_string ())
+  assert_eq! \-> key_of "backspace" \-> Ok ("\u{7f}".to_string ())

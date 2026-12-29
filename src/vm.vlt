@@ -651,3 +651,56 @@ test "#52: --repo given is what vagent clones; HOST_REPO's origin is used only w
   assert! \-> (argv.windows 2).any (\w -> w[0] == "--repo" && w[1] == "https://github.com/o/given")
   assert! \-> !(argv.iter ()).any (\a -> a.contains "origin.git")
   (fs::remove_dir_all $ &d).ok ()
+
+test "a worktree's origin is read from the common directory its .git file leads to"
+  d = scratch "worktree"
+  (fs::create_dir_all (d.join "main/.git/worktrees/w")).expect "git dirs"
+  (fs::write (d.join "main/.git/config") "[core]\n\tbare = false\n[remote \"origin\"]\n\turl = https://github.com/o/r\n").expect "config"
+  (fs::write (d.join "main/.git/worktrees/w/commondir") "../..\n").expect "commondir"
+  (fs::create_dir_all (d.join "w")).expect "worktree"
+  (fs::write (d.join "w/.git") "gitdir: {(d.join "main/.git/worktrees/w").display ()}\n").expect ".git file"
+  assert_eq! \-> origin_of (&(d.join "w").to_string_lossy ()) \-> Some ("https://github.com/o/r".to_string ())
+  assert_eq! \-> origin_of (&(d.join "nowhere").to_string_lossy ()) \-> None
+  (fs::remove_dir_all $ &d).ok ()
+
+test "a vm launch's repository, export and directory are checked"
+  d = scratch "checked"
+  l = sample $ (d.join "s").to_string_lossy ().to_string ()
+  mut quoted = l.clone ()
+  quoted.vm := Some $ Guest {
+    slot = 2,
+    base = None,
+    repo = Some $ "https://github.com/o/r$(x)".to_string (),
+    export = false,
+  }
+  assert_eq! \-> (prepared_vm quoted).expect_err "a quoted URL" \-> "https://github.com/o/r$(x): not a plain URL".to_string ()
+  mut exported = l.clone ()
+  exported.dir := String::new ()
+  exported.vm := Some $ Guest {
+    slot = 2,
+    base = None,
+    repo = None,
+    export = true,
+  }
+  assert! \-> ((prepared_vm exported).expect_err "no host repository").contains "needs the host repository"
+  mut missing = l.clone ()
+  missing.dir := (d.join "missing").to_string_lossy ().to_string ()
+  assert! \-> ((prepared_vm missing).expect_err "no directory").ends_with "is not a directory"
+  (fs::remove_dir_all $ &d).ok ()
+
+test "a VM session's transcript is read off its share, and only off it"
+  d = scratch "vm-transcript"
+  work = d.join "work"
+  (fs::create_dir_all (work.join "home/.claude/projects/p")).expect "mkdir"
+  (fs::write (work.join "home/.claude/projects/p/s.jsonl") "\u{7b}\"a\":1\u{7d}\n").expect "transcript"
+  l = sample $ (d.join "s").to_string_lossy ().to_string ()
+  (fs::create_dir_all (d.join "s")).expect "session dir"
+  (fs::write (d.join "s/info.json") (serde_json::json!({"work": work.to_string_lossy ()}).to_string ())).expect "info"
+  got = id_effect::testing::run_test ((vm ("vagent".to_string ())).transcript (l.clone ()) ("/work/home/.claude/projects/p/s.jsonl".to_string ()) 0)
+  | got is id_effect::Exit::Success (lines, at) =
+    assert_eq! \-> lines \-> ["\u{7b}\"a\":1\u{7d}".to_string ()].to_vec ()
+    assert_eq! \-> at \-> 8
+  | _ = panic! \-> "the share's transcript was not read"
+  refused = id_effect::testing::run_test ((vm ("vagent".to_string ())).transcript l ("/etc/passwd".to_string ()) 0)
+  assert! \-> !(refused is id_effect::Exit::Success _)
+  (fs::remove_dir_all $ &d).ok ()

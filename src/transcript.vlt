@@ -490,3 +490,20 @@ test "a subagent's transcript: where it is, and which call it answers"
   inside.sidechain := true
   (_, said) = facts_of inside (&opening)
   assert! \-> said.iter ().any (\p -> p.1 == Fact::Said ("assistant".to_string ()) ("found it".to_string ()))
+
+test "a time without Z or with the wrong number of parts is none"
+  assert_eq! \-> at_of "2026-12-27T13:46:55" \-> None
+  assert_eq! \-> at_of "2026-12-27T13:46Z" \-> None
+  assert_eq! \-> at_of "2026-12T13:46:55Z" \-> None
+
+test "a link that is not a pull request is no pull request"
+  assert! \-> (pulls_in "https://github.com/o/r/issues/3 https://github.com/o/r/pull/x").is_empty ()
+  assert_eq! \-> pulls_in "see https://github.com/o/r/pull/4" \-> [("https://github.com/o/r/pull/4".to_string (), 4)].to_vec ()
+
+test "parts of no known kind and content of no known shape say nothing"
+  odd = serde_json::json!({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "image"}]}}).to_string ()
+  bare = serde_json::json!({"type": "user", "message": {"role": "user", "content": 7}}).to_string ()
+  result = serde_json::json!({"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": 7}]}}).to_string ()
+  (_, facts) = facts_of (Tally::default ()) (&[odd.clone (), bare.clone (), result])
+  assert! \-> !(facts.iter ()).any (\f -> f.1 is Fact::Said _ _)
+  assert_eq! \-> opening_of (&[odd, bare]) \-> None
