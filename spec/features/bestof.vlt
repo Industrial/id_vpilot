@@ -1,0 +1,51 @@
+-- Area: best-of. N tries of one task: each candidate a session on a new
+-- worktree of a repository, the same prompt, the gate run in each worktree,
+-- the smallest passing diff the winner; the losers stopped, their worktrees
+-- kept until --clean. spec/play/bestof.play: launch 1 writes a one-line
+-- a.txt, launch 2 a three-line one.
+
+import id_vbdd::tree::{Feature, Scenario, contains, feature, given_fixture, lacks, output, rule, scenario, then}
+
+import crate::steps::{act, played, refused, shows}
+
+-- Two candidates both pass; the smaller diff wins and runs on.
+won : Scenario
+won =
+  steps = [
+    given_fixture "bestof+git",
+    refused (&["cli.best-of"]) (&["--state-dir", "$ROOT/state", "best-of", "$ROOT/run", "--n", "2", "--gate", "true", "--", "go"]),
+    then (output ()) (contains "is not a git repository"),
+    act (&["cli.best-of", "cli.flag.state-dir", "cli.flag.n", "cli.flag.gate", "cli.flag.branch-prefix", "cli.flag.timeout", "cli.flag.mode", "cli.flag.rest", "api.start", "api.watch", "api.send@idle", "api.tried", "graph.tried", "graph.picked", "api.list", "api.stop@idle"]) (&["--state-dir", "$ROOT/state", "best-of", "$WORK", "--n", "2", "--gate", "test -f a.txt", "--branch-prefix", "bdd", "--timeout", "60", "--mode", "acceptEdits", "--", "write", "a.txt"]),
+    then (output ()) (contains "SESSION\tGATE\tDIFF\tTOKENS\tSECS\tBRANCH"),
+    then (output ()) (contains "\tpass\t3\t50\t"),
+    then (output ()) (contains "\tpass\t1\t5\t"),
+    then (output ()) (contains "\t*"),
+    then (output ()) (contains "1 losing worktree(s) kept"),
+    played (contains "\"kind\":\"tried\""),
+    played (contains "\"kind\":\"picked\""),
+    played (contains "args ok *--permission-mode acceptEdits*"),
+    shows (&["ls"]) (contains "\tidle\t"),
+    act (&["cli.best-of", "cli.flag.clean"]) (&["--state-dir", "$ROOT/state", "best-of", "--clean"]),
+    then (output ()) (contains "removed 1 worktree(s) of 1 run(s)"),
+    played (lacks "mismatch"),
+  ].to_vec ()
+  scenario "won" "two candidates pass the gate: the smaller diff wins and runs on, the loser stops, --clean removes its worktree" steps
+
+-- No candidate passes: the table, then the failure; both worktrees kept.
+lost : Scenario
+lost =
+  steps = [
+    given_fixture "bestof+git",
+    refused (&["cli.best-of", "cli.flag.n", "cli.flag.gate", "api.tried", "api.stop@idle"]) (&["--state-dir", "$ROOT/state", "best-of", "$WORK", "--n", "2", "--gate", "test -f b.txt", "--timeout", "60", "--mode", "acceptEdits", "--", "write", "a.txt"]),
+    then (output ()) (contains "no candidate passed the gate"),
+    played (contains "\"kind\":\"tried\""),
+    played (lacks "\"kind\":\"picked\""),
+    act (&["cli.best-of", "cli.flag.clean"]) (&["--state-dir", "$ROOT/state", "best-of", "--clean"]),
+    then (output ()) (contains "removed 2 worktree(s) of 1 run(s)"),
+  ].to_vec ()
+  scenario "lost" "no candidate passes the gate: best-of fails after its table, and --clean removes both worktrees" steps
+
+pub area : Feature
+area = feature "best-of" "N tries of one task with a gate" ([
+    rule "best-of" "the smallest passing diff wins; the losers stop; --clean removes their worktrees" ([won (), lost ()].to_vec ()),
+  ].to_vec ())

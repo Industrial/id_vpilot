@@ -17,6 +17,7 @@
 #   args GLOB       this launch's command line must match GLOB (`!GLOB`: must
 #                   not); a mismatch is logged and ends the play (exit 3)
 # Each launch logs its command line (`argv …`).
+#   run CMD         run CMD with sh in the session's directory (its output dropped)
 #   sleep SECONDS
 #   exit CODE
 #   == N            the start of the section for the Nth launch in this daemon
@@ -57,8 +58,11 @@ log() { printf '%s %s\n' "$sid" "$*" >> "$VPILOT_PLAY_LOG"; }
 
 # This launch's number, and its section of the script (the first section's
 # when it has none of its own).
+# Launches at once (best-of) take their numbers one at a time.
+until mkdir "$VPILOT_PLAY_DIR/launches.lock" 2>/dev/null; do sleep 0.05; done
 launch=$(( $(cat "$VPILOT_PLAY_DIR/launches" 2>/dev/null || echo 0) + 1 ))
 printf '%s' "$launch" > "$VPILOT_PLAY_DIR/launches"
+rmdir "$VPILOT_PLAY_DIR/launches.lock"
 script="$VPILOT_PLAY_DIR/script.$launch"
 pick() {
   section=1
@@ -166,6 +170,10 @@ while IFS= read -r directive <&3 || [ -n "$directive" ]; do
         exit 3
       fi
       log "args ok $rest" ;;
+    run)
+      # A shell command in the session's directory (what a turn changes there).
+      sh -c "$(subst "$rest")" < /dev/null > /dev/null 2>&1
+      log "ran $rest" ;;
     sleep) sleep "$rest" ;;
     exit) log "exit $rest"; exit "$rest" ;;
     *) log "mismatch: unknown directive $verb"; exit 4 ;;

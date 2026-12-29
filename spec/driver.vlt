@@ -4,13 +4,14 @@
 -- stand-in `claude` and `vagent` binaries (spec/standin/) that play a script
 -- (spec/play/NAME.play). Nothing here starts claude or calls a model.
 --
---   start NAME[+mesh][+bare]
+--   start NAME[+mesh][+bare][+git]
 --                       the daemon, its claude playing spec/play/NAME.play;
 --                       with +mesh, also serving its API over a loopback mesh
 --                       (the mesh's directories made, and two SSH keys:
 --                       $ROOT/key, listed in $ROOT/operators, and
 --                       $ROOT/stranger, listed nowhere); with +bare, no daemon
 --                       is started: the scenario starts it (`daemon …`)
+--                       with +git, $WORK is a git repository with one commit
 --   act (Cli ARGS)      `vpilot --socket … ARGS`; it fails when vpilot does.
 --                       `start` (and fork, resume, retry, edit) binds $S (and
 --                       $S1, $S2, …) to the new session's id. In ARGS, $S…, $WORK (a directory for
@@ -111,6 +112,7 @@ play_of name = rust
       "mcp-reject" => Some(play!("mcp-reject")),
       "mcp-allow" => Some(play!("mcp-allow")),
       "work" => Some(play!("work")),
+      "bestof" => Some(play!("bestof")),
       _ => None,
   }
 
@@ -172,11 +174,12 @@ started p fixture = rust
   use std::os::unix::fs::PermissionsExt;
   let mut parts = fixture.split('+');
   let name = parts.next().unwrap_or("");
-  let (mut mesh, mut bare) = (false, false);
+  let (mut mesh, mut bare, mut git) = (false, false, false);
   for o in parts {
       match o {
           "mesh" => mesh = true,
           "bare" => bare = true,
+          "git" => git = true,
           other => return Err(format!("fixture {fixture}: no option {other}")),
       }
   }
@@ -198,6 +201,15 @@ started p fixture = rust
   let at = |rel: &str| root.join(rel).to_string_lossy().to_string();
   for d in ["bin", "run", "state", "work", "play", "mesh-d", "mesh-c"] {
       std::fs::create_dir_all(root.join(d)).map_err(|e| format!("{}: {e}", at(d)))?;
+  }
+  // +git: $WORK a repository with one commit (what best-of branches from).
+  if git {
+      for args in [vec!["init", "-q", "-b", "main"], vec!["-c", "user.name=bdd", "-c", "user.email=bdd@example.invalid", "-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "the start"]] {
+          let out = std::process::Command::new("git").arg("-C").arg(at("work")).args(&args).stdin(std::process::Stdio::null()).output().map_err(|e| format!("git in the work directory: {e}"))?;
+          if !out.status.success() {
+              return Err(format!("git {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr)));
+          }
+      }
   }
   let shell = shell_on_path();
   for b in ["claude", "vagent"] {
