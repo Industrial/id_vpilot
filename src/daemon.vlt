@@ -19,7 +19,7 @@ import id_effect::{Concurrency, Deferred, Effect, FiberHandle, HNil, Never, Queu
 
 import serde_json::{Value, json}
 
-import crate::api::{Branch, Event, Request, Start, event_json, ok_with, request_json, wanted}
+import crate::api::{Branch, Event, Request, Start, Trial, event_json, ok_with, request_json, wanted}
 import crate::backend::{BackendTool, Term}
 import crate::common::VpilotError
 import crate::common::VpilotError::{Closed, Io, Usage}
@@ -1042,6 +1042,24 @@ stop_now d id =
       removed(&d, &gone);
       journal(&life_line(&gone, "stopped by request, removed from the list"));
       ok_with(json!({"id": id, "stopped": true}))
+
+-- tried: a best-of run's verdict on one of its candidates, said in the graph
+-- (Tried, and Picked for the winner). The session must be one of this
+-- daemon's, and still running: an ended one's graph node is closed.
+pub tried : Daemon -> Trial -> Effect Value VpilotError HNil
+tried d t =
+  | cell_of (&d) (&t.id) is Err e = fail e
+  | _ =
+    id = t.id.clone ()
+    picked = t.picked
+    run = t.run.clone ()
+    d2 = d.clone ()
+    id2 = id.clone ()
+    said = record d (id.clone ()) (Fact::Tried t.run t.task t.gate t.passed t.diff)
+    won = move \_ ->
+      | picked = record d2 id2 (Fact::Picked run)
+      | _      = succeed (())
+    ((said.flat_map won).map (move \_ -> ok_with (json!({"id": id, "picked": picked})))).widen ()
 
 -- Every session stopped, for the daemon's own release.
 -- Lazy: nothing happens until the effect runs.
@@ -2340,3 +2358,39 @@ test "a start's repository: its directory, else the guest's clone URL, else none
   assert_eq! \-> repo_of (&bare) \-> None
   ran_bare = id_effect::testing::run_test (start (d.clone ()) bare)
   assert! \-> matches!(ran_bare, id_effect::Exit::Failure(_))
+
+@cfg test
+id_of_exit : id_effect::Exit Value VpilotError -> String
+id_of_exit x =
+  | x is id_effect::Exit::Success v = (v["id"].as_str ().unwrap_or ("")).to_string ()
+  | _                               = String::new ()
+
+test "a best-of verdict is said of a running session: Tried, and Picked for the winner; an unknown session is refused"
+  rec = Recorded::default ()
+  d = world (scripted ()) (rec.clone ())
+  req = Start {
+    dir = "/w".to_string (),
+    branch = None,
+    vm = None,
+    backend = "scripted".to_string (),
+    args = Vec::new (),
+  }
+  id = id_of_exit $ id_effect::testing::run_test (start (d.clone ()) req)
+  assert! \-> !id.is_empty ()
+  t = Trial {
+    id = id.clone (),
+    run = "bo-1".to_string (),
+    task = "go".to_string (),
+    gate = "true".to_string (),
+    passed = true,
+    diff = 2,
+    picked = true,
+  }
+  got = id_effect::testing::run_test (tried (d.clone ()) (t.clone ()))
+  assert! \-> matches!(got, id_effect::Exit::Success(ref v) if v["picked"] == true)
+  kinds = ((recorded_of (&rec)).iter ().map (\s -> (kind_of (&s.fact)).to_string ())).collect () : Vec String
+  assert! \-> kinds.contains (&"tried".to_string ()) && kinds.contains (&"picked".to_string ())
+  lost = Trial { picked = false, ...t.clone () }
+  assert! \-> matches!(id_effect::testing::run_test(tried(d.clone(), lost)), id_effect::Exit::Success(ref v) if v["picked"] == false)
+  e = id_effect::testing::expect_exit_failure $ id_effect::testing::run_test (tried (d.clone ()) (Trial { id = "v9".to_string (), ...t }))
+  assert_eq! \-> e.to_string () \-> "no session v9"

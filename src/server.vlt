@@ -18,7 +18,7 @@ import serde_json::Value
 import crate::api::{Request, attached, error_line, request_in}
 import crate::common::VpilotError
 import crate::common::VpilotError::{Closed, Io, Usage}
-import crate::daemon::{Daemon, answer, branch, ingest, interrupt, keys, list, screen_of, send, start, stop, turns, unwatch, watch}
+import crate::daemon::{Daemon, answer, branch, ingest, interrupt, keys, list, screen_of, send, start, stop, tried, turns, unwatch, watch}
 
 -- A connection's two halves.
 @derive Clone
@@ -116,7 +116,8 @@ replied d r =
   | r is Request::Input id t a  = send d id (attached (&t) (&a))
   | r is Request::Branched b    = branch d b
   | r is Request::Turns id      = turns d id
-  | _                           = fail $ Usage $ "watch is a stream".to_string ()
+  | r is Request::Tried t       = tried d t
+  | _                          = fail $ Usage $ "watch is a stream".to_string ()
 
 -- watch: the history, then the live events, until the session ends or the
 -- client leaves; either way the watcher is dropped.
@@ -248,6 +249,13 @@ asked c line watching =
   sent = write_line c line
   | watching = sent.flat_map (move \_ -> (((answers c2).run_for_each (\v -> printed v)).map (\_ -> Vec::new ())).catch (\e -> quiet_end e (Vec::new ())))
   | _        = sent.flat_map (move \_ -> ((answers c2).take 1).run_collect ())
+
+-- A session's events for a client that reads them itself (`best-of`): the
+-- watch's history, then each new event, until the session ends.
+pub watching : String -> String -> Effect (id_effect::Stream Value VpilotError HNil) VpilotError HNil
+watching socket id =
+  line = crate::api::request_json $ &Request::Watch id false
+  (connected socket).flat_map (move \c -> (write_line (c.clone ()) line).map (move \_ -> answers c))
 
 test "#48: a client whose stdout's reader has gone ends quietly; other failures still fail"
   gone = id_effect::testing::run_test (((written_or_gone (Ok false)).map (\_ -> 1)).catch (\e -> quiet_end e 0))

@@ -17,6 +17,8 @@
 --   {"op":"stop","id":I}
 --   {"op":"interrupt","id":I}                 (Esc: the running turn ends)
 --   {"op":"input","id":I,"text":T,"attachments":[PATH..]?}  (send, with each path as @PATH)
+--   {"op":"tried","id":I,"run":R,"task":T?,"gate":G?,"passed":bool?,"diff":N?,"picked":bool?}
+--     (a best-of run's verdict on a candidate, for the graph)
 --   A prompt sent while a turn runs is queued: held, and sent when the input
 --   box is back ({"queued":N}; the graph shows it as a Pending).
 --
@@ -49,6 +51,20 @@ pub data Request
   | Input String String (Vec String)
   | Branched Branch
   | Turns String
+  | Tried Trial
+
+-- A best-of run's verdict on one of its candidates (`vpilot best-of`), for
+-- the graph: the session, the run, its task and gate command, whether the
+-- gate passed, the diff's size in lines, and whether it won.
+@derive Debug Clone PartialEq Eq
+pub data Trial
+  pub id     String
+  pub run    String
+  pub task   String
+  pub gate   String
+  pub passed bool
+  pub diff   u64
+  pub picked bool
 
 -- A new session from another one's conversation (`from`, its vpilot id):
 -- how is fork, resume, retry or edit; turn the prompt uuid it forks at or
@@ -89,7 +105,19 @@ request_of v =
   | op == "fork" || op == "resume" || op == "retry" || op == "edit" = Ok $ Request::Branched ((branch_of v (&op))?)
   | op == "turns"  = Ok $ Request::Turns ((field v "id")?)
   | op == "input"  = Ok $ Request::Input ((field v "id")?) ((field v "text")?) (strings_of ((v.get "attachments").unwrap_or (&Value::Null)))
+  | op == "tried"  = Ok $ Request::Tried ((trial_of v)?)
   | _              = Err "unknown op \"{op}\""
+
+pub trial_of : &Value -> Result Trial String
+trial_of v = Ok Trial {
+  id = (field v "id")?,
+  run = (field v "run")?,
+  task = (field v "task").unwrap_or_default (),
+  gate = (field v "gate").unwrap_or_default (),
+  passed = flag v "passed",
+  diff = ((v.get "diff").and_then (\x -> x.as_u64 ())).unwrap_or 0,
+  picked = flag v "picked",
+}
 
 -- The backend a start names, else `vm` when it gives a slot, else `host`.
 pub default_backend : bool -> String
@@ -160,6 +188,7 @@ request_json r =
   | r is Request::Input id t a  = json!({"op": "input", "id": id, "text": t, "attachments": a})
   | r is Request::Branched b    = branch_json b
   | r is Request::Turns id      = json!({"op": "turns", "id": id})
+  | r is Request::Tried t       = json!({"op": "tried", "id": t.id, "run": t.run, "task": t.task, "gate": t.gate, "passed": t.passed, "diff": t.diff, "picked": t.picked})
 
 -- A session's id as this daemon knows it: `ID`, or `HOST/ID` with this host's
 -- name (the id the graph and a remote `ls` give: unique across hosts).
@@ -182,6 +211,10 @@ localized host r =
   | r is Request::Interrupt id    = Ok $ Request::Interrupt ((local_id host (&id))?)
   | r is Request::Input id t a    = Ok $ Request::Input ((local_id host (&id))?) t a
   | r is Request::Turns id        = Ok $ Request::Turns ((local_id host (&id))?)
+  | r is Request::Tried t         = Ok $ Request::Tried Trial {
+    id = (local_id host (&t.id))?,
+    ...t
+  }
   | r is Request::Branched b      = Ok $ Request::Branched Branch {
     from = (local_id host (&b.from))?,
     ...b
@@ -420,3 +453,20 @@ test "reading requests and acting ones"
   assert! \-> !reads (&Request::Send ("v1".to_string ()) ("x".to_string ()))
   assert! \-> !reads (&Request::Stop ("v1".to_string ()))
   assert! \-> !reads (&Request::Keys ("v1".to_string ()) ("x".to_string ()))
+
+test "a best-of verdict round-trips; it acts, and its id is made local"
+  t = Trial {
+    id = "drakkar/v1".to_string (),
+    run = "bo-1".to_string (),
+    task = "add a file".to_string (),
+    gate = "test -f a".to_string (),
+    passed = true,
+    diff = 3,
+    picked = true,
+  }
+  r = Request::Tried (t.clone ())
+  assert_eq! \-> parse_request (&((request_json (&r)).to_string ())) \-> Ok (r.clone ())
+  assert! \-> !reads (&r)
+  | localized "drakkar" r is Ok (Request::Tried got) = assert_eq! \-> got.id \-> "v1"
+  | _ = panic! \-> "tried"
+  assert! \-> (parse_request (&((json!({"op": "tried", "id": "v1"})).to_string ()))).is_err ()

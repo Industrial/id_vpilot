@@ -1,0 +1,854 @@
+-- `vpilot best-of`: N tries of one task, a gate, the smallest passing diff.
+--
+--   best-of DIR --n N --gate CMD [--branch-prefix P] [--timeout SECS] [--mode M] -- PROMPT
+--     N sessions, each on a new worktree of DIR on branch P-I (P: best-of/RUN),
+--     the same prompt typed into each, each turn waited for, the gate run in
+--     each worktree (`sh -c CMD`), and the winner picked: of the candidates
+--     whose turn ended and whose gate passed, the smallest diff against DIR's
+--     HEAD (ties: fewest tokens where known, then the first). The table says
+--     each candidate's session, gate, diff, tokens and seconds; the graph
+--     says the run (BestOf), each candidate's verdict and the winner. The
+--     losers are stopped and their worktrees kept; the winner runs on.
+--   best-of --clean
+--     every run's losing worktrees (and their branches) removed, and the
+--     runs forgotten. A winner's worktree is the operator's: never removed.
+--
+-- The runs are kept in STATE_DIR/best-of/RUN.json for --clean. Each run's
+-- gate output goes to STATE_DIR/best-of/RUN/I.gate.log.
+--
+-- Two capabilities: `Pilots` (the daemon's sessions: start, wait, type,
+-- stop, say a verdict, count tokens) and `Workspace` (the repository and the
+-- run's files: HEAD, the gate, the diff, the records), each with a live
+-- implementation and an in-memory one for the tests.
+
+import std::sync::{Arc, Mutex}
+import std::time::Duration
+
+import id_effect::{Concurrency, Effect, HNil, Never, all, effect, fail, succeed, suspend}
+
+import serde_json::{Value, json}
+
+import crate::api::{Request, Start, Trial}
+import crate::common::VpilotError
+import crate::common::VpilotError::{Io, Usage}
+import crate::common::lifted
+import crate::daemon::ClockTool
+
+-- A run as asked for.
+@derive Debug Clone PartialEq Eq
+pub data Plan
+  pub dir     String
+  pub n       u32
+  pub gate    String
+  pub prefix  (Option String)
+  pub task    String
+  pub args    (Vec String)
+  pub timeout u64
+
+-- The longest run of candidates `best-of` starts: each real session costs 1.5–2 GB.
+pub const MOST : u32 = 8
+
+-- How long a candidate's turn may take by default, in seconds.
+pub const TIMEOUT_SECS : u64 = 1800
+
+-- How long a session may take to be ready for its prompt, in seconds.
+pub const READY_SECS : u64 = 120
+
+-- One candidate, as judged. `outcome`: ended, failed (an API error ended
+-- the turn), stopped (the session ended first), timeout, or the refusal that
+-- kept it from starting or from being typed to.
+@derive Debug Clone PartialEq Eq
+pub data Candidate
+  pub n       u32
+  pub id      String
+  pub dir     String
+  pub branch  String
+  pub outcome String
+  pub passed  bool
+  pub diff    u64
+  pub tokens  (Option u64)
+  pub secs    u64
+
+@derive Debug Clone PartialEq Eq
+pub data Report
+  pub run        String
+  pub base       String
+  pub gate       String
+  pub candidates (Vec Candidate)
+  pub winner     (Option usize)
+
+-- The daemon's sessions, as best-of drives them.
+pub class Pilots
+  begun : &Self -> String -> String -> Vec String -> Effect (String, String) VpilotError HNil
+  ready : &Self -> String -> Effect String VpilotError HNil
+  typed : &Self -> String -> String -> Effect () VpilotError HNil
+  turned : &Self -> String -> Effect String VpilotError HNil
+  halted : &Self -> String -> Effect () Never HNil
+  judged : &Self -> Trial -> Effect () Never HNil
+  spent : &Self -> String -> Effect (Option u64) Never HNil
+
+-- begun: a session in a new worktree of DIR on BRANCH (claude given ARGS):
+--   its id and the worktree. ready: until it waits for a prompt (its state:
+--   idle; stopped when it ended first). typed: a prompt. turned: until the
+--   turn it runs ends (ended, failed, stopped). halted: stopped, whatever
+--   it was doing. judged: a verdict said in the graph. spent: its tokens.
+
+pub newtype PilotsTool = PilotsTool (pub Arc (dyn Pilots + Send + Sync))
+
+instance Clone PilotsTool
+  clone : &Self -> Self
+  clone it = PilotsTool $ Arc::clone $ &it.0
+
+-- The repository and the run's files.
+pub class Workspace
+  head_of : &Self -> String -> Effect String VpilotError HNil
+  gated : &Self -> String -> String -> String -> Effect bool Never HNil
+  diffed : &Self -> String -> String -> Effect u64 Never HNil
+  kept : &Self -> String -> Value -> Effect () VpilotError HNil
+  runs : &Self -> Effect (Vec (String, Value)) VpilotError HNil
+  dropped : &Self -> String -> String -> String -> Effect bool Never HNil
+  forgot : &Self -> String -> Effect () Never HNil
+
+-- head_of: DIR's HEAD commit (refused: not a repository). gated: CMD run in
+--   DIR with its output in LOG; whether it passed. diffed: the lines DIR
+--   differs from BASE by (changed, added and untracked). kept: a run's
+--   record. runs: every record kept, by run. dropped: a worktree of REPO at
+--   DIR and its BRANCH removed; whether the worktree went. forgot: a record
+--   removed.
+
+pub newtype WorkspaceTool = WorkspaceTool (pub Arc (dyn Workspace + Send + Sync))
+
+instance Clone WorkspaceTool
+  clone : &Self -> Self
+  clone it = WorkspaceTool $ Arc::clone $ &it.0
+
+-- The winner: of the candidates whose turn ended and whose gate passed, the
+-- smallest diff; ties to the fewest tokens (unknown counts as most), then the
+-- first.
+pub pick : &[Candidate] -> Option usize
+pick cs =
+  passing = ((cs.iter ().enumerate ()).filter (\p -> p.1.passed && p.1.outcome == "ended")).collect () : Vec (usize, &Candidate)
+  best = (passing.iter ()).min_by_key (\p -> (p.1.diff, p.1.tokens.unwrap_or (u64::MAX), p.0))
+  best.map (\p -> p.0)
+
+-- The run's name: `bo-` and the time it started, in milliseconds.
+pub run_of : u64 -> String
+run_of ms = "bo-{ms}"
+
+-- Candidate I's branch.
+pub branch_of : &Option String -> &str -> u32 -> String
+branch_of prefix run i =
+  | prefix is Some p = "{p}-{i}"
+  | _                = "best-of/{run}-{i}"
+
+-- What the run prints: one header line, a row per candidate (the winner
+-- marked `*`), and what became of the run.
+pub table_of : &Report -> String
+table_of r =
+  head = "run {r.run}  base {short (&r.base)}  gate {r.gate}"
+  cols = "SESSION\tGATE\tDIFF\tTOKENS\tSECS\tBRANCH"
+  rows = ((r.candidates.iter ().enumerate ()).map (\p -> row_of p.1 (r.winner == Some p.0))).collect () : Vec String
+  tail = verdict_of r
+  "{head}\n{cols}\n{rows.join "\n"}\n{tail}"
+
+short : &str -> String
+short sha = (sha.chars ().take 12).collect ()
+
+row_of : &Candidate -> bool -> String
+row_of c won =
+  id = or_dash (&c.id)
+  gate = gate_word c
+  tokens = ((c.tokens.map (\t -> t.to_string ()))).unwrap_or ("-".to_string ())
+  "{id}\t{gate}\t{c.diff}\t{tokens}\t{c.secs}\t{c.branch}{mark_of won}"
+
+or_dash : &str -> String
+or_dash s =
+  | s.is_empty () = "-".to_string ()
+  | _             = s.to_string ()
+
+mark_of : bool -> &'static str
+mark_of won =
+  | won = "\t*"
+  | _   = ""
+
+-- pass, fail, or why the gate never ran (the turn's outcome).
+gate_word : &Candidate -> String
+gate_word c =
+  | c.outcome != "ended" = c.outcome.clone ()
+  | c.passed             = "pass".to_string ()
+  | _                    = "fail".to_string ()
+
+verdict_of : &Report -> String
+verdict_of r =
+  losers = ((r.candidates.iter ().enumerate ()).filter (\p -> r.winner != Some p.0 && !p.1.dir.is_empty ())).count ()
+  kept = kept_note losers
+  | r.winner is Some w =
+    c = &r.candidates[w]
+    "winner {c.id} in {c.dir} on {c.branch} (still running){kept}"
+  | _ = "no candidate passed the gate{kept}"
+
+kept_note : usize -> String
+kept_note losers =
+  | losers > 0 = "; {losers} losing worktree(s) kept: vpilot best-of --clean removes them"
+  | _          = String::new ()
+
+-- The record `--clean` reads: the repository, and each candidate's worktree,
+-- branch and whether it won.
+pub record_of : &str -> &Report -> Value
+record_of repo r =
+  cs = ((r.candidates.iter ().enumerate ()).map (\p -> json!({"id": p.1.id, "dir": p.1.dir, "branch": p.1.branch, "won": r.winner == Some(p.0)}))).collect () : Vec Value
+  json!({"run": r.run, "repo": repo, "base": r.base, "candidates": cs})
+
+-- What `--clean` removes from a record: each losing candidate's (repo,
+-- worktree, branch); a candidate that never got a worktree has none.
+pub losers_of : &Value -> Vec (String, String, String)
+losers_of v =
+  repo = (v["repo"].as_str ().unwrap_or ("")).to_string ()
+  cs = ((v["candidates"].as_array ()).cloned ()).unwrap_or_default ()
+  (((cs.iter ()).filter (\c -> c["won"] != true && !(c["dir"].as_str ().unwrap_or ("")).is_empty ())).map (\c -> (repo.clone (), (c["dir"].as_str ().unwrap_or ("")).to_string (), (c["branch"].as_str ().unwrap_or ("")).to_string ()))).collect ()
+
+-- A watch's progress toward the end of the turn a prompt started: Waiting
+-- (the prompt not yet taken), Busy (the turn running; whether an API error
+-- ended it).
+@derive Debug Clone Copy PartialEq Eq
+pub data Phase
+  = Waiting
+  | Busy bool
+
+-- One event of a watch, for `turned`: the turn's outcome once it is over.
+pub turn_step : Phase -> &Value -> (Phase, Option String)
+turn_step phase v =
+  ev = v["event"].as_str ().unwrap_or ("")
+  state = v["state"].as_str ().unwrap_or ("")
+  failed = phase == Phase::Busy true
+  | v["ok"] == false || ev == "end"                         = (phase, Some $ "stopped".to_string ())
+  | ev == "error"                                           = (Phase::Busy true, None)
+  | ev == "state" && (state == "running" || state == "awaiting-permission") = (Phase::Busy failed, None)
+  | ev == "state" && state == "idle" && phase != Phase::Waiting =
+    | failed = (Phase::Waiting, Some $ "failed".to_string ())
+    | _      = (Phase::Waiting, Some $ "ended".to_string ())
+  | _ = (phase, None)
+
+-- One event of a watch, for `ready`: idle once the input box is there.
+pub ready_step : () -> &Value -> ((), Option String)
+ready_step _ v =
+  ev = v["event"].as_str ().unwrap_or ("")
+  | v["ok"] == false || ev == "end"                     = ((), Some $ "stopped".to_string ())
+  | ev == "state" && v["state"].as_str () == Some "idle" = ((), Some $ "idle".to_string ())
+  | _                                                   = ((), None)
+
+-- The lines `git diff --numstat` counts (added + deleted; a binary file one).
+pub numstat_lines : &str -> u64
+numstat_lines text = ((text.lines ()).map (\l -> numstat_line l)).sum ()
+
+numstat_line : &str -> u64
+numstat_line l =
+  ws = (l.split '\t').collect () : Vec &str
+  | ws.len () < 3                   = 0
+  | ws[0] == "-" || ws[1] == "-"    = 1
+  | _                               = ((ws[0].parse ()).unwrap_or 0 : u64) + ((ws[1].parse ()).unwrap_or 0 : u64)
+
+-- An untracked file's lines (at least one: an empty or binary file is a change too).
+pub lines_in : &[u8] -> u64
+lines_in bytes =
+  n = ((bytes.iter ()).filter (\b -> **b == b'\n')).count ()
+  open = usize::from (bytes.last ().is_some_and (\b -> *b != b'\n'))
+  ((u64::try_from (n + open)).unwrap_or 0).max 1
+
+-- A transcript's tokens: every model call once (its last usage line), its
+-- input, output and cache writes (cache reads are left out: they are the
+-- same context read again).
+pub tokens_in : &str -> Option u64
+tokens_in text =
+  mut by_call : std::collections::BTreeMap String u64 = std::collections::BTreeMap::new ()
+  mut lines = text.lines ()
+  loop
+    Some line = lines.next () else break
+    v = (((serde_json::from_str line) : Result Value serde_json::Error).ok ()).unwrap_or Value::Null
+    m = &v["message"]
+    id = (m["id"].as_str ().unwrap_or ("")).to_string ()
+    | !id.is_empty () && m["usage"].is_object () =
+      u = &m["usage"]
+      n = ([u["input_tokens"].as_u64 (), u["output_tokens"].as_u64 (), u["cache_creation_input_tokens"].as_u64 ()].iter ().map (\x -> x.unwrap_or 0)).sum ()
+      by_call.insert id n
+      ()
+    | _ = ()
+  | by_call.is_empty () = None
+  | _                   = Some $ (by_call.values ()).sum ()
+
+-- One candidate: started, typed to and waited for; what it did, before the gate.
+tried_one : PilotsTool -> ClockTool -> Plan -> String -> u32 -> Effect Candidate Never HNil
+tried_one p clock plan run i =
+  branch = branch_of (&plan.prefix) (&run) i
+  t0 = clock.0.now_ms ()
+  p2 = p.clone ()
+  c2 = clock.clone ()
+  b2 = branch.clone ()
+  b3 = branch.clone ()
+  plan2 = plan.clone ()
+  began = p.0.begun (plan.dir.clone ()) branch (plan.args.clone ())
+  ran = move \got -> waited (p2.clone ()) (c2.clone ()) t0 (plan2.clone ()) i (b2.clone ()) got
+  (began.flat_map ran).catch (move \e -> succeed Candidate {
+    n = i,
+    id = String::new (),
+    dir = String::new (),
+    branch = b3.clone (),
+    outcome = "refused: {e}",
+    passed = false,
+    diff = 0,
+    tokens = None,
+    secs = 0,
+  })
+
+waited : PilotsTool -> ClockTool -> u64 -> Plan -> u32 -> String -> (String, String) -> Effect Candidate VpilotError HNil
+waited p clock t0 plan i branch got = effect!
+  let (id, dir) = got;
+  let turn = turn_of(p.clone(), id.clone(), plan.task.clone(), Duration::from_secs(plan.timeout)).catch(|e| id_effect::succeed::<String, Never, HNil>(format!("refused: {e}")));
+  let outcome = ~turn;
+  let secs = clock.0.now_ms().saturating_sub(t0) / 1000;
+  Candidate { n: i, id, dir, branch, outcome, passed: false, diff: 0, tokens: None, secs }
+
+-- Ready, the prompt typed, the turn waited for (within `limit`).
+turn_of : PilotsTool -> String -> String -> Duration -> Effect String VpilotError HNil
+turn_of p id task limit = effect!
+  let readied = p.0.ready(id.clone()).timeout(Duration::from_secs(READY_SECS));
+  let at_box = ~readied;
+  let mut outcome = at_box.clone().unwrap_or_else(|| "timeout".to_string());
+  if at_box.as_deref() == Some("idle") {
+      let sent = p.0.typed(id.clone(), task);
+      ~sent;
+      let turn = p.0.turned(id.clone()).timeout(limit);
+      let over = ~turn;
+      outcome = over.unwrap_or_else(|| "timeout".to_string());
+  }
+  outcome
+
+-- A candidate whose turn ended, judged: the gate, the diff, the tokens.
+judged_one : PilotsTool -> WorkspaceTool -> String -> String -> String -> Candidate -> Effect Candidate Never HNil
+judged_one p w gate base logs c = effect!
+  let mut c = c;
+  if c.outcome == "ended" {
+      let gating = w.0.gated(c.dir.clone(), gate, format!("{logs}/{}.gate.log", c.n));
+      c.passed = ~gating;
+  }
+  if !c.dir.is_empty() {
+      let diffing = w.0.diffed(c.dir.clone(), base);
+      c.diff = ~diffing;
+  }
+  if !c.id.is_empty() {
+      let counting = p.0.spent(c.id.clone());
+      c.tokens = ~counting;
+  }
+  c
+
+-- The verdicts in the graph, then the losers stopped.
+settled : PilotsTool -> Report -> String -> String -> Effect () Never HNil
+settled p r task gate =
+  with_ids = (((r.candidates.iter ().enumerate ()).filter (\x -> !x.1.id.is_empty ())).map (\x -> (x.0, x.1.clone ()))).collect () : Vec (usize, Candidate)
+  verdicts = ((with_ids.iter ()).map (\x -> p.0.judged (Trial {
+    id = x.1.id.clone (),
+    run = r.run.clone (),
+    task = task.clone (),
+    gate = gate.clone (),
+    passed = x.1.passed,
+    diff = x.1.diff,
+    picked = r.winner == Some x.0,
+  }))).collect () : Vec (Effect () Never HNil)
+  stops = (((with_ids.iter ()).filter (\x -> r.winner != Some x.0)).map (\x -> p.0.halted (x.1.id.clone ()))).collect () : Vec (Effect () Never HNil)
+  (all verdicts Concurrency::Sequential).flat_map (move \_ -> (all stops Concurrency::Unbounded).map (\_ -> ()))
+
+-- The run: N candidates at once, then each judged in turn (one gate at a
+-- time: a gate can be a build), the winner picked, the verdicts said, the
+-- losers stopped, the run kept for --clean.
+pub best_of : PilotsTool -> WorkspaceTool -> ClockTool -> String -> Plan -> Effect Report VpilotError HNil
+best_of p w clock logs_root plan = effect!
+  let run = run_of(clock.0.now_ms());
+  let heading = w.0.head_of(plan.dir.clone());
+  let base = ~heading;
+  let tries: Vec<Effect<Candidate, Never, HNil>> = (1..=plan.n).map(|i| tried_one(p.clone(), clock.clone(), plan.clone(), run.clone(), i)).collect();
+  let trying = all(tries, Concurrency::Unbounded).widen::<VpilotError>();
+  let ran = ~trying;
+  let logs = format!("{logs_root}/{run}");
+  let judging: Vec<Effect<Candidate, Never, HNil>> = ran.into_iter().map(|c| judged_one(p.clone(), w.clone(), plan.gate.clone(), base.clone(), logs.clone(), c)).collect();
+  let gating = all(judging, Concurrency::Sequential).widen::<VpilotError>();
+  let candidates = ~gating;
+  let winner = pick(&candidates);
+  let report = Report { run: run.clone(), base, gate: plan.gate.clone(), candidates, winner };
+  let settling = settled(p.clone(), report.clone(), plan.task.clone(), plan.gate.clone()).widen::<VpilotError>();
+  ~settling;
+  let keeping = w.0.kept(run, record_of(&plan.dir, &report));
+  ~keeping;
+  report
+
+-- --clean: every run's losing worktrees removed, the runs forgotten. What it
+-- removed, one line.
+pub cleaned : WorkspaceTool -> Effect String VpilotError HNil
+cleaned w =
+  w2 = w.clone ()
+  (w.0.runs ()).flat_map (move \rs -> clean_all w2 rs)
+
+clean_all : WorkspaceTool -> Vec (String, Value) -> Effect String VpilotError HNil
+clean_all w rs =
+  gone = (((rs.iter ()).flat_map (\r -> losers_of (&r.1))).map (\l -> w.0.dropped l.0 l.1 l.2)).collect () : Vec (Effect bool Never HNil)
+  forgets = ((rs.iter ()).map (\r -> w.0.forgot (r.0.clone ()))).collect () : Vec (Effect () Never HNil)
+  runs = rs.len ()
+  removed = (all gone Concurrency::Sequential).map (\bs -> ((bs.iter ()).filter (\b -> **b)).count ())
+  ((removed.flat_map (move \n -> (all forgets Concurrency::Sequential).map (move \_ -> "removed {n} worktree(s) of {runs} run(s)"))).widen ())
+
+-- The live sessions: requests to the daemon's API socket.
+@derive Debug Clone
+pub data SocketPilots
+  pub socket String
+
+-- The one answer to a request; a refusal is its failure.
+answer_of : String -> Request -> Effect Value VpilotError HNil
+answer_of socket r = (crate::server::requested socket r).flat_map (\vs -> lifted (first_answer (&vs)))
+
+first_answer : &[Value] -> Result Value VpilotError
+first_answer vs =
+  | vs.first () is Some v && v["ok"] == false = Err $ Usage $ (v["error"].as_str ().unwrap_or ("the daemon refused")).to_string ()
+  | vs.first () is Some v                     = Ok $ v.clone ()
+  | _                                         = Err $ Io $ "the daemon gave no answer".to_string ()
+
+-- A watch read until the turn is over, or until the session is ready (else
+-- stopped: the watch ended first).
+turned_on : String -> String -> Effect String VpilotError HNil
+turned_on socket id =
+  got = (crate::server::watching socket id).flat_map (\events -> ((events.state_scan Phase::Waiting (\s v -> turn_step s (&v))).take 1).run_collect ())
+  got.map (\outs -> first_or_stopped outs)
+
+ready_on : String -> String -> Effect String VpilotError HNil
+ready_on socket id =
+  got = (crate::server::watching socket id).flat_map (\events -> ((events.state_scan (()) (\s v -> ready_step s (&v))).take 1).run_collect ())
+  got.map (\outs -> first_or_stopped outs)
+
+first_or_stopped : Vec String -> String
+first_or_stopped outs = ((outs.into_iter ()).next ()).unwrap_or ("stopped".to_string ())
+
+begun (it SocketPilots) dir branch args =
+  start = Start {
+    dir,
+    branch = Some branch,
+    backend = "host".to_string (),
+    args,
+    vm = None,
+  }
+  (answer_of (it.socket.clone ()) (Request::Begin start)).map (\v -> ((v["id"].as_str ().unwrap_or ("")).to_string (), (v["dir"].as_str ().unwrap_or ("")).to_string ()))
+ready (it SocketPilots) id = ready_on (it.socket.clone ()) id
+typed (it SocketPilots) id text = (answer_of (it.socket.clone ()) (Request::Send id text)).map (\_ -> ())
+turned (it SocketPilots) id = turned_on (it.socket.clone ()) id
+halted (it SocketPilots) id = ((answer_of (it.socket.clone ()) (Request::Stop id)).map (\_ -> ())).catch (\_ -> succeed (()))
+judged (it SocketPilots) t = ((answer_of (it.socket.clone ()) (Request::Tried t)).map (\_ -> ())).catch (\_ -> succeed (()))
+spent (it SocketPilots) id = ((answer_of (it.socket.clone ()) Request::List).map (move \v -> transcript_tokens (&v) (&id))).catch (\_ -> succeed None)
+
+-- A listed session's tokens, read from its transcript.
+transcript_tokens : &Value -> &str -> Option u64
+transcript_tokens listed id =
+  rows = ((listed["sessions"].as_array ()).cloned ()).unwrap_or_default ()
+  path = (((rows.iter ()).find (\r -> r["id"].as_str () == Some id)).and_then (\r -> (r["transcript"].as_str ()).map (\s -> s.to_string ()))).unwrap_or_default ()
+  | path.is_empty () = None
+  | _                = ((std::fs::read_to_string (&path)).ok ()).and_then (\t -> tokens_in (&t))
+
+-- The live workspace: git, sh, and the run records under STATE_DIR/best-of.
+@derive Debug Clone
+pub data HostWorkspace
+  pub git  String
+  pub dir  String
+
+-- A command's stdout, or why it failed.
+output_of : &str -> &[&str] -> Result String String
+output_of prog args =
+  out = (((((std::process::Command::new prog).args args).stdin (std::process::Stdio::null ())).output ()).map_err (\e -> "running {prog}: {e}"))?
+  | out.status.success () = Ok $ (String::from_utf8_lossy (&out.stdout)).to_string ()
+  | _                     = Err "{prog} {args.join " "}: {(String::from_utf8_lossy (&out.stderr)).trim ()}"
+
+-- `sh -c CMD` in DIR, its output to LOG; whether it exited 0.
+gate_ran : &str -> &str -> &str -> bool
+gate_ran dir cmd log =
+  | (std::path::Path::new log).parent () is Some d =
+    (std::fs::create_dir_all d).ok ()
+    ()
+  | _ = ()
+  out = (std::fs::File::create log).ok ()
+  err = (out.as_ref ()).and_then (\f -> (f.try_clone ()).ok ())
+  mut c = std::process::Command::new "sh"
+  ((((c.arg "-c").arg cmd).current_dir dir).stdin (std::process::Stdio::null ()))
+  | (out, err) is (Some o, Some e) =
+    (c.stdout o).stderr e
+    ()
+  | _ =
+    (c.stdout (std::process::Stdio::null ())).stderr (std::process::Stdio::null ())
+    ()
+  ((c.status ()).map (\s -> s.success ())).unwrap_or false
+
+-- The lines DIR differs from BASE by: tracked changes (committed or not),
+-- and every untracked file that is not ignored.
+diff_ran : &str -> &str -> &str -> u64
+diff_ran git dir base =
+  tracked = numstat_lines (&(output_of git (&["-C", dir, "diff", "--numstat", base])).unwrap_or_default ())
+  others = (output_of git (&["-C", dir, "ls-files", "--others", "--exclude-standard", "-z"])).unwrap_or_default ()
+  untracked = (((others.split '\0').filter (\f -> !f.is_empty ())).map (\f -> lines_in (&((std::fs::read ((std::path::Path::new dir).join f)).unwrap_or_default ())))).sum () : u64
+  tracked + untracked
+
+record_path : &str -> &str -> String
+record_path dir run = "{dir}/{run}.json"
+
+kept_now : &str -> &str -> &Value -> Result () String
+kept_now dir run v =
+  ((std::fs::create_dir_all dir).map_err (\e -> "creating {dir}: {e}"))?
+  (std::fs::write (record_path dir run) (v.to_string ())).map_err (\e -> "writing {record_path dir run}: {e}")
+
+runs_now : &str -> Vec (String, Value)
+runs_now dir =
+  entries = (((std::fs::read_dir dir).ok ()).map (\it -> ((it.filter_map (\e -> e.ok ())).map (\e -> e.path ())).collect ())).unwrap_or_default () : Vec std::path::PathBuf
+  mut out = ((entries.iter ()).filter_map (\p -> run_at p)).collect () : Vec (String, Value)
+  out.sort_by (\a b -> a.0.cmp (&b.0))
+  out
+
+run_at : &std::path::Path -> Option (String, Value)
+run_at p =
+  | p.extension ().and_then (\e -> e.to_str ()) != Some "json" = None
+  | _ =
+    run = (((p.file_stem ()).and_then (\s -> s.to_str ())).unwrap_or ("")).to_string ()
+    v = ((std::fs::read_to_string p).ok ()).and_then (\t -> ((serde_json::from_str (&t)) : Result Value serde_json::Error).ok ())
+    v.map (\v -> (run, v))
+
+dropped_now : &str -> &str -> &str -> &str -> bool
+dropped_now git repo dir branch =
+  gone = (output_of git (&["-C", repo, "worktree", "remove", "--force", dir])).is_ok ()
+  | !branch.is_empty () =
+    (output_of git (&["-C", repo, "branch", "-D", branch])).ok ()
+    ()
+  | _                   = ()
+  gone
+
+head_of (it HostWorkspace) dir =
+  git = it.git.clone ()
+  suspend $ move \-> lifted $ ((output_of (&git) (&["-C", dir.as_str (), "rev-parse", "HEAD"])).map (\s -> s.trim ().to_string ())).map_err (\e -> Usage "{dir} is not a git repository with a commit: {e}")
+gated (it HostWorkspace) dir cmd log = suspend $ move \-> succeed (gate_ran (&dir) (&cmd) (&log))
+diffed (it HostWorkspace) dir base =
+  git = it.git.clone ()
+  suspend $ move \-> succeed (diff_ran (&git) (&dir) (&base))
+kept (it HostWorkspace) run v =
+  d = it.dir.clone ()
+  suspend $ move \-> lifted $ (kept_now (&d) (&run) (&v)).map_err (\e -> Io e)
+runs (it HostWorkspace) =
+  d = it.dir.clone ()
+  suspend $ move \-> succeed (runs_now (&d))
+dropped (it HostWorkspace) repo dir branch =
+  git = it.git.clone ()
+  suspend $ move \-> succeed (dropped_now (&git) (&repo) (&dir) (&branch))
+forgot (it HostWorkspace) run =
+  d = it.dir.clone ()
+  suspend $ move \->
+    (std::fs::remove_file (record_path (&d) (&run))).ok ()
+    succeed (())
+
+-- In memory, for the tests: each branch's script (its turn's outcome, or a
+-- refused start), and every call made, in order.
+@derive Debug Clone Default
+pub data FakePilots
+  pub outcomes (Vec (String, String))
+  pub tokens   (Vec (String, u64))
+  pub calls    (Arc (Mutex (Vec String)))
+
+pub calls_of : &Arc (Mutex (Vec String)) -> Vec String
+calls_of c = (c.lock ().map (\v -> v.clone ())).unwrap_or_default ()
+
+noted : &Arc (Mutex (Vec String)) -> String -> ()
+noted calls line =
+  | calls.lock () is Ok held =
+    mut v = held
+    v.push line
+    ()
+  | _ = ()
+
+outcome_for : &FakePilots -> &str -> String
+outcome_for f key = (((f.outcomes.iter ()).find (\o -> o.0 == key || "s-{o.0}" == key)).map (\o -> o.1.clone ())).unwrap_or ("ended".to_string ())
+
+begun (it FakePilots) dir branch args =
+  noted (&it.calls) "begin {branch} {args.join " "}"
+  | outcome_for it (&branch) == "refused" = fail $ Usage "no worktree for {branch}"
+  | _ = succeed ("s-{branch}", "{dir}/wt/{branch}")
+ready (it FakePilots) id =
+  | outcome_for it (&id) == "gone" = succeed ("stopped".to_string ())
+  | _                              = succeed ("idle".to_string ())
+typed (it FakePilots) id text =
+  noted (&it.calls) "send {id} {text}"
+  | outcome_for it (&id) == "deaf" = fail $ Usage "{id} is starting"
+  | _                              = succeed (())
+turned (it FakePilots) id =
+  o = outcome_for it (&id)
+  | o == "slow" = (id_effect::sleep (Duration::from_secs 3600)).map (\_ -> "late".to_string ())
+  | _           = succeed o
+halted (it FakePilots) id =
+  noted (&it.calls) "stop {id}"
+  succeed (())
+judged (it FakePilots) t =
+  noted (&it.calls) "tried {t.id} passed={t.passed} diff={t.diff} picked={t.picked}"
+  succeed (())
+spent (it FakePilots) id = succeed $ ((it.tokens.iter ()).find (\t -> t.0 == id)).map (\t -> t.1)
+
+-- In memory: each worktree's gate and diff, the records, what was removed.
+@derive Debug Clone Default
+pub data FakeWorkspace
+  pub head    (Option String)
+  pub gates   (Vec (String, bool))
+  pub diffs   (Vec (String, u64))
+  pub records (Arc (Mutex (Vec (String, Value))))
+  pub calls   (Arc (Mutex (Vec String)))
+
+head_of (it FakeWorkspace) dir =
+  | it.head.as_ref () is Some h = succeed (h.clone ())
+  | _                 = fail $ Usage "{dir} is not a git repository"
+gated (it FakeWorkspace) dir cmd log =
+  noted (&it.calls) "gate {dir} {cmd} > {log}"
+  succeed $ (((it.gates.iter ()).find (\g -> g.0 == dir)).map (\g -> g.1)).unwrap_or false
+diffed (it FakeWorkspace) dir _base = succeed $ (((it.diffs.iter ()).find (\g -> g.0 == dir)).map (\g -> g.1)).unwrap_or 0
+kept (it FakeWorkspace) run v =
+  | it.records.lock () is Ok held =
+    mut rs = held
+    rs.push ((run, v))
+    succeed (())
+  | _ = fail $ Io $ "records".to_string ()
+runs (it FakeWorkspace) = succeed $ (it.records.lock ().map (\v -> v.clone ())).unwrap_or_default ()
+dropped (it FakeWorkspace) repo dir branch =
+  noted (&it.calls) "drop {repo} {dir} {branch}"
+  succeed true
+forgot (it FakeWorkspace) run =
+  noted (&it.calls) "forget {run}"
+  succeed (())
+
+@cfg test
+cand : u32 -> &str -> bool -> u64 -> Option u64 -> Candidate
+cand n outcome passed diff tokens = Candidate {
+  n,
+  id = "s{n}",
+  dir = "/wt/{n}",
+  branch = "b-{n}",
+  outcome = outcome.to_string (),
+  passed,
+  diff,
+  tokens,
+  secs = 1,
+}
+
+test "the winner: a passing gate, then the smallest diff, then the fewest tokens, then the first"
+  assert_eq! \-> pick (&[cand 1 "ended" true 9 None, cand 2 "ended" true 3 None]) \-> Some 1
+  assert_eq! \-> pick (&[cand 1 "ended" false 1 None, cand 2 "ended" true 30 None]) \-> Some 1
+  assert_eq! \-> pick (&[cand 1 "ended" true 3 (Some 500), cand 2 "ended" true 3 (Some 200)]) \-> Some 1
+  assert_eq! \-> pick (&[cand 1 "ended" true 3 None, cand 2 "ended" true 3 (Some 900)]) \-> Some 1
+  assert_eq! \-> pick (&[cand 1 "ended" true 3 (Some 7), cand 2 "ended" true 3 (Some 7)]) \-> Some 0
+  assert_eq! \-> pick (&[cand 1 "timeout" true 1 None, cand 2 "failed" true 1 None]) \-> None
+  assert_eq! \-> pick (&[]) \-> None
+
+@cfg test
+ev : &str -> &str -> Value
+ev e s = json!({"event": e, "state": s})
+
+test "a watch's events end the turn: ended, failed after an API error, stopped; the ready step waits for idle"
+  (p1, o1) = turn_step Phase::Waiting (&ev "state" "idle")
+  assert_eq! \-> (p1, o1) \-> (Phase::Waiting, None)
+  (p2, _) = turn_step Phase::Waiting (&ev "state" "running")
+  assert_eq! \-> p2 \-> Phase::Busy false
+  assert_eq! \-> turn_step p2 (&ev "state" "idle") \-> (Phase::Waiting, Some ("ended".to_string ()))
+  (p3, _) = turn_step p2 (&ev "error" "")
+  assert_eq! \-> turn_step p3 (&ev "state" "awaiting-permission") \-> (Phase::Busy true, None)
+  assert_eq! \-> turn_step p3 (&ev "state" "idle") \-> (Phase::Waiting, Some ("failed".to_string ()))
+  assert_eq! \-> (turn_step p2 (&ev "end" "")).1 \-> Some ("stopped".to_string ())
+  assert_eq! \-> (turn_step Phase::Waiting (&json!({"ok": false, "error": "no session v9"}))).1 \-> Some ("stopped".to_string ())
+  assert_eq! \-> (turn_step p2 (&ev "reply" "")).1 \-> None
+  assert_eq! \-> (ready_step (()) (&ev "state" "starting")).1 \-> None
+  assert_eq! \-> (ready_step (()) (&ev "state" "idle")).1 \-> Some ("idle".to_string ())
+  assert_eq! \-> (ready_step (()) (&ev "end" "")).1 \-> Some ("stopped".to_string ())
+  assert_eq! \-> (ready_step (()) (&json!({"ok": false}))).1 \-> Some ("stopped".to_string ())
+  assert_eq! \-> first_or_stopped (Vec::new ()) \-> "stopped"
+
+test "a diff's size: numstat's added and deleted lines, a binary file one; an untracked file its lines, at least one"
+  assert_eq! \-> numstat_lines "3\t1\tsrc/a.rs\n-\t-\tlogo.png\n10\t0\tb.md\nnot numstat" \-> 15
+  assert_eq! \-> lines_in b"a\nb\n" \-> 2
+  assert_eq! \-> lines_in b"a\nb" \-> 2
+  assert_eq! \-> lines_in b"" \-> 1
+
+test "a transcript's tokens: each call once (its last usage), cache reads left out"
+  t = [
+    json!({"type": "assistant", "message": {"id": "m1", "usage": {"input_tokens": 10, "output_tokens": 1, "cache_read_input_tokens": 999}}}).to_string (),
+    json!({"type": "assistant", "message": {"id": "m1", "usage": {"input_tokens": 10, "output_tokens": 5, "cache_creation_input_tokens": 2}}}).to_string (),
+    json!({"type": "assistant", "message": {"id": "m2", "usage": {"input_tokens": 3, "output_tokens": 4}}}).to_string (),
+    "not json".to_string (),
+  ].join "\n"
+  assert_eq! \-> tokens_in (&t) \-> Some 24
+  assert_eq! \-> tokens_in "[]" \-> None
+  listed = json!({"sessions": [{"id": "v1", "transcript": "/nonexistent/t.jsonl"}, {"id": "v2", "transcript": ""}]})
+  assert_eq! \-> transcript_tokens (&listed) "v1" \-> None
+  assert_eq! \-> transcript_tokens (&listed) "v2" \-> None
+  assert_eq! \-> transcript_tokens (&listed) "v3" \-> None
+
+test "branches: P-I with a prefix, else best-of/RUN-I"
+  assert_eq! \-> branch_of (&Some ("try".to_string ())) "bo-1" 2 \-> "try-2"
+  assert_eq! \-> branch_of (&None) "bo-1" 2 \-> "best-of/bo-1-2"
+  assert_eq! \-> run_of 42 \-> "bo-42"
+
+@cfg test
+plan_of : u32 -> u64 -> Plan
+plan_of n timeout = Plan {
+  dir = "/r".to_string (),
+  n,
+  gate = "make check".to_string (),
+  prefix = Some ("t".to_string ()),
+  task = "fix it".to_string (),
+  args = ["--permission-mode".to_string (), "acceptEdits".to_string ()].to_vec (),
+  timeout,
+}
+
+@cfg test
+clock_at : u64 -> ClockTool
+clock_at at = ClockTool (Arc::new (crate::daemon::FixedClock {
+  at,
+}))
+
+test "a run on in-memory sessions: every candidate tried, gated and judged; the smallest passing diff wins; the losers stopped; the run kept"
+  pilots = FakePilots {
+    outcomes = [("t-3".to_string (), "failed".to_string ())].to_vec (),
+    tokens = [("s-t-1".to_string (), 100)].to_vec (),
+    ...FakePilots::default ()
+  }
+  work = FakeWorkspace {
+    head = Some ("abc123".to_string ()),
+    gates = [("/r/wt/t-1".to_string (), true), ("/r/wt/t-2".to_string (), true), ("/r/wt/t-3".to_string (), true)].to_vec (),
+    diffs = [("/r/wt/t-1".to_string (), 12), ("/r/wt/t-2".to_string (), 4), ("/r/wt/t-3".to_string (), 1)].to_vec (),
+    ...FakeWorkspace::default ()
+  }
+  calls = pilots.calls.clone ()
+  gates = work.calls.clone ()
+  records = work.records.clone ()
+  ran = id_effect::testing::run_test (best_of (PilotsTool (Arc::new pilots)) (WorkspaceTool (Arc::new work)) (clock_at 7) ("/st".to_string ()) (plan_of 3 60))
+  | ran is id_effect::Exit::Success r =
+    assert_eq! \-> r.run \-> "bo-7"
+    assert_eq! \-> r.winner \-> Some 1
+    assert_eq! \-> r.candidates[0].tokens \-> Some 100
+    assert_eq! \-> r.candidates[2].outcome \-> "failed"
+    assert! \-> !r.candidates[2].passed
+    assert_eq! \-> r.candidates[2].diff \-> 1
+    text = table_of (&r)
+    assert! \-> text.starts_with "run bo-7  base abc123  gate make check\nSESSION\tGATE\tDIFF\tTOKENS\tSECS\tBRANCH\n"
+    assert! \-> text.contains "s-t-1\tpass\t12\t100\t0\tt-1\n"
+    assert! \-> text.contains "s-t-2\tpass\t4\t-\t0\tt-2\t*\n"
+    assert! \-> text.contains "s-t-3\tfailed\t1\t-\t0\tt-3\n"
+    assert! \-> text.ends_with "winner s-t-2 in /r/wt/t-2 on t-2 (still running); 2 losing worktree(s) kept: vpilot best-of --clean removes them"
+  | _ = panic! \-> "the run failed"
+  got = calls_of (&calls)
+  assert! \-> got.contains (&"begin t-1 --permission-mode acceptEdits".to_string ())
+  assert! \-> got.contains (&"send s-t-2 fix it".to_string ())
+  assert! \-> got.contains (&"tried s-t-2 passed=true diff=4 picked=true".to_string ())
+  assert! \-> got.contains (&"tried s-t-1 passed=true diff=12 picked=false".to_string ())
+  assert! \-> got.contains (&"stop s-t-1".to_string ()) && got.contains (&"stop s-t-3".to_string ())
+  assert! \-> !got.contains (&"stop s-t-2".to_string ())
+  gated = calls_of (&gates)
+  assert_eq! \-> gated.len () \-> 2
+  assert! \-> gated.contains (&"gate /r/wt/t-1 make check > /st/bo-7/1.gate.log".to_string ())
+  kept = (records.lock ().map (\v -> v.clone ())).unwrap_or_default ()
+  assert_eq! \-> kept.len () \-> 1
+  assert_eq! \-> losers_of (&kept[0].1) \-> [("/r".to_string (), "/r/wt/t-1".to_string (), "t-1".to_string ()), ("/r".to_string (), "/r/wt/t-3".to_string (), "t-3".to_string ())].to_vec ()
+
+test "a run nobody wins: a refused start, a session gone before its prompt, a refused prompt, a turn over its time"
+  pilots = FakePilots {
+    outcomes = [("t-1".to_string (), "refused".to_string ()), ("t-2".to_string (), "gone".to_string ()), ("t-3".to_string (), "deaf".to_string ()), ("t-4".to_string (), "slow".to_string ())].to_vec (),
+    ...FakePilots::default ()
+  }
+  work = FakeWorkspace {
+    head = Some ("abc".to_string ()),
+    ...FakeWorkspace::default ()
+  }
+  calls = pilots.calls.clone ()
+  ran = id_effect::testing::run_test (best_of (PilotsTool (Arc::new pilots)) (WorkspaceTool (Arc::new work)) (clock_at 1) ("/st".to_string ()) (plan_of 4 0))
+  | ran is id_effect::Exit::Success r =
+    assert_eq! \-> r.winner \-> None
+    outcomes = ((r.candidates.iter ()).map (\c -> c.outcome.clone ())).collect () : Vec String
+    assert_eq! \-> outcomes \-> ["refused: no worktree for t-1".to_string (), "stopped".to_string (), "refused: s-t-3 is starting".to_string (), "timeout".to_string ()].to_vec ()
+    text = table_of (&r)
+    assert! \-> text.contains "-\trefused: no worktree for t-1\t0\t-\t0\tt-1\n"
+    assert! \-> text.ends_with "no candidate passed the gate; 3 losing worktree(s) kept: vpilot best-of --clean removes them"
+  | _ = panic! \-> "the run failed"
+  assert! \-> (calls_of (&calls)).contains (&"stop s-t-4".to_string ())
+
+test "a run on a directory that is no repository is refused before any session starts"
+  pilots = FakePilots::default ()
+  calls = pilots.calls.clone ()
+  e = id_effect::testing::expect_exit_failure $ id_effect::testing::run_test (best_of (PilotsTool (Arc::new pilots)) (WorkspaceTool (Arc::new (FakeWorkspace::default ()))) (clock_at 1) ("/st".to_string ()) (plan_of 2 60))
+  assert_eq! \-> e.to_string () \-> "/r is not a git repository"
+  assert! \-> (calls_of (&calls)).is_empty ()
+
+test "--clean removes every run's losing worktrees, never a winner's, and forgets the runs"
+  work = FakeWorkspace::default ()
+  calls = work.calls.clone ()
+  (work.records.lock ().expect "records").push (("bo-1".to_string (), json!({"repo": "/r", "candidates": [{"dir": "/wt/1", "branch": "b-1", "won": true}, {"dir": "/wt/2", "branch": "b-2", "won": false}, {"dir": "", "branch": "b-3", "won": false}]})))
+  got = id_effect::testing::run_test (cleaned (WorkspaceTool (Arc::new work)))
+  assert! \-> matches!(got, id_effect::Exit::Success(ref s) if s == "removed 1 worktree(s) of 1 run(s)")
+  assert_eq! \-> calls_of (&calls) \-> ["drop /r /wt/2 b-2".to_string (), "forget bo-1".to_string ()].to_vec ()
+
+@cfg test
+scratch : &str -> std::path::PathBuf
+scratch name =
+  d = (std::env::temp_dir ()).join "vpilot-bestof-{name}-{std::process::id ()}"
+  (std::fs::remove_dir_all (&d)).ok ()
+  (std::fs::create_dir_all (&d)).expect "scratch"
+  d
+
+@cfg test
+git_in : &std::path::Path -> &[&str] -> String
+git_in dir args =
+  mut all_args = ["-C", ((dir.to_str ()).expect "utf-8"), "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"].to_vec ()
+  all_args.extend (args.iter ())
+  (output_of "git" (&all_args)).expect "git"
+
+test "the host workspace: HEAD, a gate's verdict and log, a diff with untracked files, records kept, listed and forgotten, a worktree dropped"
+  d = scratch "host"
+  repo = d.join "repo"
+  (std::fs::create_dir_all (&repo)).expect "repo"
+  git_in (&repo) (&["init", "-q", "-b", "main"])
+  (std::fs::write (repo.join "a.txt") "one\ntwo\n").expect "a"
+  git_in (&repo) (&["add", "."])
+  git_in (&repo) (&["commit", "-q", "-m", "first"])
+  r = ((repo.to_str ()).expect "utf-8").to_string ()
+  w = HostWorkspace {
+    git = "git".to_string (),
+    dir = (((d.join "runs").to_str ()).expect "utf-8").to_string (),
+  }
+  base = (id_effect::testing::run_test (w.head_of (r.clone ()))).into_result ().unwrap_or_default ()
+  assert_eq! \-> base.len () \-> 40
+  e = id_effect::testing::expect_exit_failure $ id_effect::testing::run_test (w.head_of ((d.join "nowhere").to_string_lossy ().to_string ()))
+  assert! \-> (e.to_string ()).contains "is not a git repository"
+  wt = d.join "wt"
+  wts = ((wt.to_str ()).expect "utf-8").to_string ()
+  git_in (&repo) (&["worktree", "add", "-q", "-b", "try-1", wts.as_str ()])
+  (std::fs::write (wt.join "a.txt") "one\n2\nthree\n").expect "edit"
+  (std::fs::write (wt.join "new.txt") "x\ny\nz").expect "new"
+  assert_eq! \-> (id_effect::testing::run_test (w.diffed (wts.clone ()) (base.clone ()))).into_result ().ok () \-> Some 6
+  log = (((d.join "logs/1.gate.log").to_str ()).expect "utf-8").to_string ()
+  passed = (id_effect::testing::run_test (w.gated (wts.clone ()) ("test -f new.txt && echo GATE-OK".to_string ()) (log.clone ()))).into_result ().ok ()
+  assert_eq! \-> passed \-> Some true
+  assert! \-> ((std::fs::read_to_string (&log)).expect "log").contains "GATE-OK"
+  assert_eq! \-> (id_effect::testing::run_test (w.gated (wts.clone ()) ("exit 3".to_string ()) (log.clone ()))).into_result ().ok () \-> Some false
+  assert_eq! \-> (id_effect::testing::run_test (w.gated (wts.clone ()) ("true".to_string ()) ("/nonexistent-dir/x/1.log".to_string ()))).into_result ().ok () \-> Some true
+  assert! \-> (id_effect::testing::run_test (w.kept ("bo-9".to_string ()) (json!({"repo": r})))) is id_effect::Exit::Success _
+  (std::fs::write ((d.join "runs").join "notes.txt") "not a run").expect "stray"
+  listed = (id_effect::testing::run_test (w.runs ())).into_result ().unwrap_or_default ()
+  assert_eq! \-> listed.len () \-> 1
+  assert_eq! \-> listed[0].0 \-> "bo-9"
+  assert_eq! \-> (id_effect::testing::run_test (w.dropped (r.clone ()) (wts.clone ()) ("try-1".to_string ()))).into_result ().ok () \-> Some true
+  assert! \-> !wt.exists ()
+  assert_eq! \-> (id_effect::testing::run_test (w.dropped (r.clone ()) (wts.clone ()) (String::new ()))).into_result ().ok () \-> Some false
+  id_effect::testing::run_test (w.forgot ("bo-9".to_string ()))
+  assert! \-> ((id_effect::testing::run_test (w.runs ())).into_result ().unwrap_or_default ()).is_empty ()
+  bad = HostWorkspace {
+    git = "git".to_string (),
+    dir = "/proc/vpilot-no".to_string (),
+  }
+  assert! \-> matches!(id_effect::testing::run_test(bad.kept("bo-1".to_string(), json!({}))), id_effect::Exit::Failure(_))
+  (std::fs::remove_dir_all (&d)).ok ()
+
+test "a daemon's answer: the first line, a refusal its words, none an error"
+  assert_eq! \-> first_answer (&[json!({"ok": true, "id": "v1"})]) \-> Ok (json!({"ok": true, "id": "v1"}))
+  assert_eq! \-> first_answer (&[json!({"ok": false, "error": "no session v9"})]) \-> Err (Usage ("no session v9".to_string ()))
+  assert! \-> matches!(first_answer (&[]), Err(Io(_)))

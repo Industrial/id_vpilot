@@ -61,6 +61,7 @@ model = model_of $ [
     cli "cli.resume" (&[]),
     cli "cli.retry" (&[]),
     cli "cli.edit" (&[]),
+    cli "cli.best-of" (&[]),
     -- Options.
     cli "cli.flag.rest" (&[]),
     cli "cli.flag.h" (&[]),
@@ -92,6 +93,12 @@ model = model_of $ [
     cli "cli.flag.key" (&[]),
     cli "cli.flag.session" (&[]),
     cli "cli.flag.screen" (&[]),
+    cli "cli.flag.n" (&[]),
+    cli "cli.flag.gate" (&[]),
+    cli "cli.flag.branch-prefix" (&[]),
+    cli "cli.flag.timeout" (&[]),
+    cli "cli.flag.mode" (&[]),
+    cli "cli.flag.clean" (&[]),
     -- What `vpilot graph` reads.
     query "cli.graph.sessions",
     query "cli.graph.turns",
@@ -114,6 +121,7 @@ model = model_of $ [
     api "api.edit" (&[]),
     api "api.turns" (&[]),
     api "api.input" (&[]),
+    api "api.tried" (&[]),
     -- Claude Code's hook events.
     hook "hook.SessionStart",
     hook "hook.UserPromptSubmit",
@@ -153,6 +161,8 @@ model = model_of $ [
     fact "graph.prompted",
     fact "graph.forked",
     fact "graph.dialog_answered",
+    fact "graph.tried",
+    fact "graph.picked",
     -- The screens the parser recognises.
     screen "screen.trust" (&["starting"]),
     screen "screen.mcp" (&["starting"]),

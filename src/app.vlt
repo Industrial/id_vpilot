@@ -178,6 +178,38 @@ remote_client m r =
   table = r == Request::List
   (crate::mesh::remote_requested m r).flat_map (move \answers -> shown table answers)
 
+
+-- best-of: the run against the daemon on `socket`, its table on stdout; no
+-- winner fails the command (after the table).
+best_of_run : String -> String -> crate::bestof::Plan -> Effect () VpilotError HNil
+best_of_run socket records plan =
+  p = crate::bestof::PilotsTool $ Arc::new crate::bestof::SocketPilots {
+    socket,
+  }
+  w = host_workspace (records.clone ())
+  clock = ClockTool (Arc::new SystemClock)
+  (crate::bestof::best_of p w clock records plan).flat_map (\r -> best_of_shown r)
+
+host_workspace : String -> crate::bestof::WorkspaceTool
+host_workspace records = crate::bestof::WorkspaceTool $ Arc::new crate::bestof::HostWorkspace {
+  git = "git".to_string (),
+  dir = records,
+}
+
+best_of_shown : crate::bestof::Report -> Effect () VpilotError HNil
+best_of_shown r =
+  text = crate::bestof::table_of $ &r
+  won = r.winner.is_some ()
+  (printed (Ok (Some text))).flat_map (move \_ -> best_of_verdict won)
+
+best_of_verdict : bool -> Effect () VpilotError HNil
+best_of_verdict won =
+  | won = succeed (())
+  | _   = fail $ Usage $ "best-of: no candidate passed the gate".to_string ()
+
+-- best-of --clean: what it removed, one line.
+best_of_clean : String -> Effect () VpilotError HNil
+best_of_clean records = (crate::bestof::cleaned (host_workspace records)).flat_map (\line -> printed (Ok (Some line)))
 -- The program for a parsed command line (or the usage error).
 pub program : Result Command String -> Effect () VpilotError HNil
 program parsed =
@@ -192,6 +224,8 @@ program parsed =
   | parsed is Ok (Command::MeshId dir)        = crate::mesh::mesh_id dir
   | parsed is Ok (Command::RemoteGraph m what) = crate::mesh::remote_graph m what
   | parsed is Ok (Command::GraphQuery at token what) = graph_query at token what
+  | parsed is Ok (Command::BestOf socket records plan) = best_of_run socket records plan
+  | parsed is Ok (Command::BestOfClean records) = best_of_clean records
 
 -- On a fiber of the runtime's executor: `run_main` polls its root outside
 -- the executor's context, and the sockets need the reactor. Ctrl-C (and
