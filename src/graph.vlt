@@ -1206,3 +1206,50 @@ test "#49: a start-up dialog's answer is said of the session once, with who answ
   assert_eq! \-> plans[2] \-> [named "s:v1/dialog:imports" "s:v1" "dialog" (text "imports: declined by policy")].to_vec ()
   assert! \-> plans[3].is_empty ()
   assert! \-> (predicates ()).iter ().any (\p -> p.name == "dialog" && p.domain == "Session" && !p.one)
+
+test "lines and facts with nothing to hang on say little: a prompt before any turn, an empty thought, an unknown agent, call or queue entry"
+  facts = [
+    at 1 (Fact::SessionStarted ("/w".to_string ()) ("host".to_string ()) None None None),
+    at 2 (Fact::Said ("user".to_string ()) ("early".to_string ())),
+    at 3 (Fact::Thought (String::new ()) 5),
+    at 4 (Fact::Spawned ("t9".to_string ()) ("ag9".to_string ())),
+    at 5 (Fact::Dequeued 7),
+    at 6 (Fact::TurnEnded ("no turn".to_string ())),
+    at 7 (Fact::Forked ("gone".to_string ()) (String::new ()) ("fork".to_string ()) (String::new ())),
+  ].to_vec ()
+  (plans, _) = replay facts
+  assert! \-> !(plans[1].iter ()).any (\o -> o is Op::Alias _ _)
+  assert! \-> plans[2].contains (&make "s:v1/item" "Thinking")
+  assert! \-> !(plans[2].iter ()).any (\o -> o is Op::Keep _ _)
+  assert! \-> plans[3].is_empty ()
+  assert! \-> plans[4].is_empty ()
+  assert! \-> plans[5].is_empty ()
+  assert! \-> !(plans[6].iter ()).any (\o -> matches!(o, Op::Say(_, _, p, _) if p == "forked_from"))
+
+test "an edit, a web fetch, a commit and a pull request said twice: the thing once, the act each time; a fork from a session"
+  facts = [
+    at 1 (Fact::SessionStarted ("/w".to_string ()) ("host".to_string ()) (Some ("/w".to_string ())) None None),
+    at 2 (Fact::TurnStarted ("go".to_string ())),
+    at 3 (Fact::ToolUsed ("e1".to_string ()) ("Edit".to_string ()) (serde_json::json!({"file_path": "/w/a.rs"}).to_string ())),
+    at 4 (Fact::ToolUsed ("f1".to_string ()) ("WebFetch".to_string ()) (serde_json::json!({"url": "https://x.test/"}).to_string ())),
+    at 5 (Fact::Committed ("abc".to_string ()) ("first".to_string ())),
+    at 6 (Fact::Committed ("abc".to_string ()) ("first".to_string ())),
+    at 7 (Fact::Opened ("https://x.test/pr/1".to_string ()) 1),
+    at 8 (Fact::Opened ("https://x.test/pr/1".to_string ()) 1),
+  ].to_vec ()
+  (plans, known) = replay facts
+  assert! \-> plans[2].contains (&say "s:v1/tool:e1" "edited" (to "file:/w/a.rs"))
+  assert! \-> plans[3].contains (&say "s:v1/tool:f1" "fetched" (to "url:https://x.test/"))
+  assert! \-> plans[4].contains (&say "commit:abc" "subject" (text "first"))
+  assert! \-> !plans[5].contains (&say "commit:abc" "subject" (text "first"))
+  assert! \-> plans[5].contains (&say "s:v1" "committed" (to "commit:abc"))
+  assert! \-> plans[6].contains (&say "pr:https://x.test/pr/1" "number" (Obj::Number 1))
+  assert! \-> !plans[7].contains (&say "pr:https://x.test/pr/1" "number" (Obj::Number 1))
+  assert! \-> plans[7].contains (&say "s:v1" "opened" (to "pr:https://x.test/pr/1"))
+  fork = plan_of (&known) "drakkar" (&Stamped {
+    session = "v1".to_string (),
+    at_ms = 9,
+    agent = String::new (),
+    fact = Fact::Forked ("v1".to_string ()) (String::new ()) ("fork".to_string ()) (String::new ()),
+  })
+  assert! \-> fork.contains (&say "s:v1" "forked_from" (to "session:v1"))

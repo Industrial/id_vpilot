@@ -5,6 +5,7 @@
   rustPlatform,
   aws-lc,
   bash,
+  git,
   openssh,
   pkg-config,
   # The git revision `vpilot --version` prints after the version ("": none).
@@ -37,7 +38,7 @@ in
     # ssh-keygen, for the mesh operators' keys and their signed acts).
     # Nothing starts claude.
     doCheck = true;
-    nativeCheckInputs = [bash openssh];
+    nativeCheckInputs = [bash git openssh];
     env.VPILOT_GIT_REV = rev;
     meta = {
       inherit (manifest) description;

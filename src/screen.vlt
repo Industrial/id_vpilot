@@ -372,3 +372,11 @@ test "the reply being written is read off the screen, not the tool rows or the i
   assert_eq! \-> partial_of shown \-> Some ("There are three lines:\nalpha, beta\nand gamma".to_string ())
   assert_eq! \-> partial_of "❯ hi\n\n● Bash(ls)\n\n────\n❯ \n" \-> None
   assert_eq! \-> partial_of "❯ hi\n\n● Reading 1 file…\n\n● Counting lines\n  ⎿  $ wc -l notes.txt\n\n────\n❯ \n" \-> None
+
+test "allow is Enter, deny Esc; a device attributes query gets its answer; a numbered row needs a number"
+  assert_eq! \-> permission_keys true \-> ENTER.to_string ()
+  assert_eq! \-> permission_keys false \-> ESC.to_string ()
+  assert_eq! \-> replies b"\x1b[c" (0, 0) \-> b"\x1b[?1;2c".to_vec ()
+  assert! \-> (replies b"plain" (0, 0)).is_empty ()
+  (rows, _) = permission_options "Do you want to proceed?\n❯ 1. Yes\n  a. not a row\n  2. No\n"
+  assert_eq! \-> rows \-> ["Yes".to_string (), "No".to_string ()].to_vec ()

@@ -258,3 +258,6 @@ test "#48: a client whose stdout's reader has gone ends quietly; other failures 
   assert_eq! \-> e.to_string () \-> "disk full"
   other = id_effect::testing::expect_exit_failure $ id_effect::testing::run_test ((fail (Closed ("the terminal closed".to_string ())) : Effect () VpilotError HNil).catch (\e -> quiet_end e (())))
   assert_eq! \-> other.to_string () \-> "the terminal closed"
+
+test "a line is said on stderr and never fails"
+  assert! \-> (id_effect::testing::run_test (said ("a test line".to_string ()))) is id_effect::Exit::Success _

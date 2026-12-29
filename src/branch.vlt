@@ -299,3 +299,9 @@ test "plans: a fork at the end or at a turn, a resume, a retry and an edit"
   assert_eq! \-> (edit.resume.as_str (), edit.copy, edit.redo.as_str (), edit.prompt.as_str ()) \-> ("", false, "u1", "say CHERRY")
   assert! \-> (plan_args (&edit) "").is_empty ()
   assert! \-> (planned "fork" "nope" "" "S" (&t)).is_err ()
+
+test "a retry of the first turn starts afresh with its prompt; an unknown way is refused"
+  t = two_turns ()
+  first = (planned "retry" "u1" "" "S" (&t)).expect "retry u1"
+  assert_eq! \-> (first.resume.as_str (), first.fork, first.redo.as_str (), first.prompt.as_str ()) \-> ("", false, "u1", "say APPLE")
+  assert! \-> (planned "merge" "" "" "S" (&t)).is_err ()

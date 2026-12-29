@@ -888,3 +888,12 @@ test "over the mesh: a pinned node with the cookie reads and watches; only an op
   assert_eq! \-> again \-> json!({"ok": false, "error": "the act was used already"})
   assert! \-> !other_cookie
   assert! \-> !unpinned
+
+test "an act with a short nonce, missing a field or not JSON is refused"
+  g = a_gate ()
+  stop = (json!({"op": "stop", "id": "v1"})).to_string ()
+  line = stop.as_str ()
+  short = an_act (&test_key ()) "drakkar" 1000000 "0123" line
+  assert_eq! \-> checked_act (&g) 1000000 (&short) \-> Err ("the act's nonce is too short".to_string ())
+  assert_eq! \-> checked_act (&g) 1000000 "\u{7b}\u{7d}" \-> Err ("the act has no \"request\"".to_string ())
+  assert! \-> (checked_act (&g) 1000000 "nope").is_err ()
