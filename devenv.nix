@@ -2,32 +2,43 @@
 #
 #   devenv shell          a shell with the toolchain; installs the git hooks, runs none
 #   devenv shell -- CMD   one command with the toolchain, no interactive shell
-#   devenv shell -- coverage   the tests under coverage, a table per .vlt, the gate
+#   devenv shell -- coverage   line coverage of the .vlt source, gated by coverage.toml
 #   devenv test           the gate CI runs: `check`, then `check-nix`
 #
 # The gate is split so a quick loop needs no VM: `check` is cargo only,
 # `check-nix` builds the flake's checks (the package and the NixOS VM test).
-{pkgs, ...}: {
+{pkgs, ...}: let
+  # llvm-cov and llvm-profdata must read the profiles rustc writes, so they come
+  # from the LLVM rustc itself was built with, not from whatever llvm is newest.
+  inherit (pkgs.rustc.llvmPackages) llvm;
+  # id_vcov at the pin of flake.nix's `id_vcov` input (equilibrium moves it
+  # there), built by its overlay on this environment's nixpkgs.
+  vcovLock = (builtins.fromJSON (builtins.readFile ./flake.lock)).nodes.id_vcov.locked;
+  vcov = builtins.getFlake "github:${vcovLock.owner}/${vcovLock.repo}/${vcovLock.rev}?narHash=${vcovLock.narHash}";
+  inherit (vcov.overlays.default pkgs pkgs) id_vcov;
+in {
   languages.rust.enable = true;
 
   packages = [
     pkgs.alejandra
     pkgs.gitleaks
     pkgs.gh
-    # Line coverage (`coverage`): nixpkgs' rustc has the profiler runtime, and
-    # llvm-cov/llvm-profdata must come from its own LLVM.
+    # Line coverage (`coverage`): nixpkgs' rustc has the profiler runtime.
     pkgs.cargo-llvm-cov
+    id_vcov
   ];
 
-  env.LLVM_COV = "${pkgs.rustc.llvm}/bin/llvm-cov";
-  env.LLVM_PROFDATA = "${pkgs.rustc.llvm}/bin/llvm-profdata";
+  env = {
+    LLVM_COV = "${llvm}/bin/llvm-cov";
+    LLVM_PROFDATA = "${llvm}/bin/llvm-profdata";
+  };
 
   scripts = {
     check.exec = ''
       set -euo pipefail
       cargo fmt --check
       cargo clippy --locked --all-targets -- -D warnings
-      # The tests, run once: under coverage with its gate (bin/coverage), or
+      # The tests, run once: under coverage with its gate (`coverage`), or
       # plain with CHECK_COVERAGE=0 (CI, where the coverage job is the gate).
       if [ "''${CHECK_COVERAGE:-1}" = 0 ]; then
         cargo test --locked
@@ -40,10 +51,18 @@
       bin/crates-io cargo test
       bin/crates-io cargo package --allow-dirty --quiet
     '';
-    # Line coverage per .vlt (target/coverage/table.md); fails under the gate.
+    # Voltaic's generated Rust lives in OUT_DIR, under target/, which
+    # cargo-llvm-cov's default ignore pattern hides; the report keeps it and
+    # drops only the toolchain and dependencies. id_vcov then maps the
+    # generated lines onto the .vlt lines and gates on coverage.toml's `min`.
     coverage.exec = ''
+      set -euo pipefail
       cd "$DEVENV_ROOT"
-      exec bin/coverage "$@"
+      cargo llvm-cov --locked --no-report
+      cargo llvm-cov report --no-default-ignore-filename-regex \
+        --ignore-filename-regex '/rustc/|/\.cargo/(registry|git)/|/nix/store/' \
+        --lcov --output-path target/cov.lcov
+      id_vcov check --lcov target/cov.lcov
     '';
     # The BDD scenarios (tests/vbdd.rs, spec/suite.vlt): with no arguments
     # the whole tree, its report and coverage, failing on a failure or an
