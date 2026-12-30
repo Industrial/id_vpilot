@@ -13,7 +13,7 @@ won : Scenario
 won =
   steps = [
     given_fixture "bestof+git",
-    refused (&["cli.best-of"]) (&["--state-dir", "$ROOT/state", "best-of", "$ROOT/run", "--n", "2", "--gate", "true", "--", "go"]),
+    refused (&["cli.best-of"]) (&["--state-dir", "$ROOT/state", "best-of", "$ROOT/nowhere", "--n", "2", "--gate", "true", "--", "go"]),
     then (output ()) (contains "is not a git repository"),
     act (&["cli.best-of", "cli.flag.state-dir", "cli.flag.n", "cli.flag.gate", "cli.flag.branch-prefix", "cli.flag.timeout", "cli.flag.mode", "cli.flag.rest", "api.start", "api.watch", "api.send@idle", "api.tried", "graph.tried", "graph.picked", "api.list", "api.stop@idle"]) (&["--state-dir", "$ROOT/state", "best-of", "$WORK", "--n", "2", "--gate", "test -f a.txt", "--branch-prefix", "bdd", "--timeout", "60", "--mode", "acceptEdits", "--", "write", "a.txt"]),
     then (output ()) (contains "SESSION\tGATE\tDIFF\tTOKENS\tSECS\tBRANCH"),
