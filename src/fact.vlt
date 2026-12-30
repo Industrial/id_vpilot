@@ -40,6 +40,8 @@ pub data Fact
   | Prompted String
   | Forked String String String String
   | DialogAnswered String String String
+  | Tried String String String bool u64
+  | Picked String
 
 -- SessionStarted: the directory it runs in, the backend, the repository it
 -- was started from (a directory or a URL), the branch and the slot, where known. TurnStarted: the prompt.
@@ -73,6 +75,10 @@ pub data Fact
 -- DialogAnswered: a start-up dialog answered (trust, mcp, imports), how
 -- (accepted, rejected, declined) and by whom (policy: vpilot's start-up
 -- policy, by itself; operator: `vpilot answer` / `reject-mcp`).
+--
+-- From `vpilot best-of` (src/bestof.vlt): Tried: the session was one of a
+-- best-of run's candidates (the run, its task, its gate command, whether the
+-- gate passed, the diff's size in lines). Picked: it won that run.
 
 -- A fact about one vpilot session, at a time (milliseconds since the epoch).
 @derive Debug Clone PartialEq Eq
@@ -113,6 +119,8 @@ kind_of f =
   | f is Fact::Prompted _              = "prompted"
   | f is Fact::Forked _ _ _ _          = "forked"
   | f is Fact::DialogAnswered _ _ _    = "dialog_answered"
+  | f is Fact::Tried _ _ _ _ _         = "tried"
+  | f is Fact::Picked _                = "picked"
 
 fields_of : &Fact -> serde_json::Value
 fields_of f =
@@ -143,6 +151,8 @@ fields_of f =
   | f is Fact::Prompted uuid                = serde_json::json!({"prompt_uuid": uuid})
   | f is Fact::Forked from at how turn      = serde_json::json!({"from": from, "at": at, "how": how, "turn": turn})
   | f is Fact::DialogAnswered dialog how by = serde_json::json!({"dialog": dialog, "answer": how, "by": by})
+  | f is Fact::Tried run task gate passed diff = serde_json::json!({"run": run, "task": task, "gate": gate, "passed": passed, "diff_lines": diff})
+  | f is Fact::Picked run                   = serde_json::json!({"run": run})
 
 -- A fact as one JSON object: `{"session", "at_ms", "kind", ...fields}`.
 pub fact_json : &Stamped -> serde_json::Value
