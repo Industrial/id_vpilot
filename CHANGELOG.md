@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.10.0
+
+### Features
+
+- feat: vpilot best-of: N tries of one task with a gate (#66) (b3a0df9)
+- feat: graph facts ID; BDD scenarios for dialogs, facts and cli (#59) (c2ab4b9)
+
+### Fixes and other changes
+
+- test: .vlt line coverage to 95% (2592/2723), gate ratcheted to 95 (#64) (69ada13)
+- ci: gate .vlt line coverage with id_vcov at the 92% baseline (#63) (5f28629)
+- test: scenarios for lifecycle, stop, vm and remote; every pair of those areas covered (#61) (080fda0)
+- chore: id_vbdd by its tag v0.2.0, not the release commit's rev (#60) (ff7d9d2)
+- test: BDD scenarios for turns and branch (#58) (2f36451)
+- test: the BDD tree on id_vbdd 0.2.0, one file per area, and a bdd CI job (#57) (28a31c8)
+
 ## 0.9.0 (2026-12-28)
 
 - A permission prompt that was allowed is recorded as allowed (#55). Before,
