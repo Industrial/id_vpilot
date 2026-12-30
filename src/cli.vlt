@@ -12,13 +12,15 @@
 --   vpilot [--socket P] screen ID
 --   vpilot [--socket P] watch ID [--screen]
 --   vpilot [--socket P] stop ID
+--   vpilot [--socket P] best-of DIR --n N --gate CMD [--branch-prefix P] [--timeout SECS] [--mode M] -- PROMPT
+--   vpilot [--socket P] best-of --clean
 
 import serde_json::{Value, json}
 
 import crate::api::{Request, start_of}
 import crate::screen::Choice
 
-pub const USAGE : &str = "usage: vpilot daemon [--socket P] [--hook-socket P] [--claude PROG] [--vagent PROG] [--state-dir D] [--runtime-dir D] [--facts FILE]\n                     [--graph DIR|off] [--graph-listen ADDR|off] [--graph-token FILE]\n                     [--host NAME] [--mesh-listen IP:PORT|off] [--mesh-dir D] [--operators FILE]\n       vpilot [--socket P] ls\n       vpilot [--socket P] start DIR [--branch B] [--backend host] [-- CLAUDE_ARGS...]\n       vpilot [--socket P] start [HOST_REPO] --slot N --branch B [--base REF] [--repo URL] [--export] [-- CLAUDE_ARGS...]\n       vpilot [--socket P] send ID TEXT... [--attach PATH]...   (queued while a turn runs)\n       vpilot [--socket P] interrupt ID   (Esc: the running turn ends)\n       vpilot [--socket P] answer ID allow|always|deny [REASON...]   (a permission prompt, or the MCP dialog; deny REASON: no, and why)\n       vpilot [--socket P] keys ID KEY...   (enter, esc, up, down, tab, space, backspace, or text; no backslash escapes)\n       vpilot [--socket P] reject-mcp ID    (the MCP dialog: Esc, reject every server; answer ID allow takes them)\n       vpilot [--socket P] screen ID\n       vpilot [--socket P] watch ID [--screen]\n       vpilot [--socket P] stop ID\n       vpilot [--socket P] turns ID   (its turns: prompt uuid, prompt)\n       vpilot [--socket P] fork ID [TURN] | resume ID | retry ID TURN | edit ID TURN TEXT... [--slot N] [--branch B]   (a new session from ID's conversation; a VM one's in slot N on branch B)\n       vpilot hook --socket P --session ID  (what Claude Code's hooks run)\n       vpilot [--graph-listen ADDR] [--graph-token FILE] graph sessions | turns ID | messages ID | permissions ID | facts ID\n       vpilot --remote HOST[:PORT] [--mesh-dir D] [--key SSH_KEY] ls | start | send | answer | ... (every client command but watch)\n       vpilot [--mesh-dir D] mesh-id   (this node's certificate fingerprint, for the other hosts' MESH_DIR/peers)\n       vpilot --version | -V | version   (the version, and the git revision it was built from when known)\n  daemon  drive claude sessions; serve the API on --socket ($XDG_RUNTIME_DIR/vpilot/api.sock);\n          keep the sessions' facts as a graph in --graph (STATE_DIR/graph), served read-only over\n          WebSocket on --graph-listen (127.0.0.1:7817) to the bearer of --graph-token (RUNTIME_DIR/graph.token);\n          with --mesh-listen (loopback or tailnet only; off by default), the API and the graph to other\n          hosts over id_effect's mesh: pinned certificates and the cookie in --mesh-dir (STATE_DIR/mesh),\n          reads for any peer, acts only signed by a key in --operators (MESH_DIR/operators)\n  --remote  the command to HOST's daemon over the mesh; acts are signed with --key (~/.ssh/id_ed25519)\n  ls      the sessions and their states\n  start   claude in DIR (or a new worktree of DIR on --branch), typed for and read by the daemon;\n          with --slot, in vagent's microVM N on a new branch B (--export pushes it from HOST_REPO)\n  send    a prompt; answer  the pending permission prompt; keys  raw keys\n  screen  the terminal as it is; watch  the session's events as JSON lines; stop  /exit, then hang up\n  fork    a new session with ID's conversation, all of it or up to and including TURN; resume  ID's own\n          Claude Code session, ended, again; retry, edit  a fork up to the turn before TURN, its prompt\n          typed again or TEXT instead\n  graph   the daemon's graph, as its reader (the token file's bearer) sees it: JSON lines"
+pub const USAGE : &str = "usage: vpilot daemon [--socket P] [--hook-socket P] [--claude PROG] [--vagent PROG] [--state-dir D] [--runtime-dir D] [--facts FILE]\n                     [--graph DIR|off] [--graph-listen ADDR|off] [--graph-token FILE]\n                     [--host NAME] [--mesh-listen IP:PORT|off] [--mesh-dir D] [--operators FILE]\n       vpilot [--socket P] ls\n       vpilot [--socket P] start DIR [--branch B] [--backend host] [-- CLAUDE_ARGS...]\n       vpilot [--socket P] start [HOST_REPO] --slot N --branch B [--base REF] [--repo URL] [--export] [-- CLAUDE_ARGS...]\n       vpilot [--socket P] send ID TEXT... [--attach PATH]...   (queued while a turn runs)\n       vpilot [--socket P] interrupt ID   (Esc: the running turn ends)\n       vpilot [--socket P] answer ID allow|always|deny [REASON...]   (a permission prompt, or the MCP dialog; deny REASON: no, and why)\n       vpilot [--socket P] keys ID KEY...   (enter, esc, up, down, tab, space, backspace, or text; no backslash escapes)\n       vpilot [--socket P] reject-mcp ID    (the MCP dialog: Esc, reject every server; answer ID allow takes them)\n       vpilot [--socket P] screen ID\n       vpilot [--socket P] watch ID [--screen]\n       vpilot [--socket P] stop ID\n       vpilot [--socket P] turns ID   (its turns: prompt uuid, prompt)\n       vpilot [--socket P] fork ID [TURN] | resume ID | retry ID TURN | edit ID TURN TEXT... [--slot N] [--branch B]   (a new session from ID's conversation; a VM one's in slot N on branch B)\n       vpilot [--socket P] best-of DIR --n N --gate CMD [--branch-prefix P] [--timeout SECS] [--mode M] -- PROMPT | best-of --clean\n       vpilot hook --socket P --session ID  (what Claude Code's hooks run)\n       vpilot [--graph-listen ADDR] [--graph-token FILE] graph sessions | turns ID | messages ID | permissions ID | facts ID\n       vpilot --remote HOST[:PORT] [--mesh-dir D] [--key SSH_KEY] ls | start | send | answer | ... (every client command but watch)\n       vpilot [--mesh-dir D] mesh-id   (this node's certificate fingerprint, for the other hosts' MESH_DIR/peers)\n       vpilot --version | -V | version   (the version, and the git revision it was built from when known)\n  daemon  drive claude sessions; serve the API on --socket ($XDG_RUNTIME_DIR/vpilot/api.sock);\n          keep the sessions' facts as a graph in --graph (STATE_DIR/graph), served read-only over\n          WebSocket on --graph-listen (127.0.0.1:7817) to the bearer of --graph-token (RUNTIME_DIR/graph.token);\n          with --mesh-listen (loopback or tailnet only; off by default), the API and the graph to other\n          hosts over id_effect's mesh: pinned certificates and the cookie in --mesh-dir (STATE_DIR/mesh),\n          reads for any peer, acts only signed by a key in --operators (MESH_DIR/operators)\n  --remote  the command to HOST's daemon over the mesh; acts are signed with --key (~/.ssh/id_ed25519)\n  ls      the sessions and their states\n  start   claude in DIR (or a new worktree of DIR on --branch), typed for and read by the daemon;\n          with --slot, in vagent's microVM N on a new branch B (--export pushes it from HOST_REPO)\n  send    a prompt; answer  the pending permission prompt; keys  raw keys\n  screen  the terminal as it is; watch  the session's events as JSON lines; stop  /exit, then hang up\n  fork    a new session with ID's conversation, all of it or up to and including TURN; resume  ID's own\n          Claude Code session, ended, again; retry, edit  a fork up to the turn before TURN, its prompt\n          typed again or TEXT instead\n  graph   the daemon's graph, as its reader (the token file's bearer) sees it: JSON lines\n  best-of N sessions on new worktrees of DIR, the prompt typed into each, the gate (sh -c CMD) run in\n          each worktree once its turn ends; the smallest passing diff wins (ties: fewest tokens) and runs on,\n          the losers stop; --clean removes the losers' worktrees (--mode M: claude's --permission-mode)"
 
 -- What `vpilot --version` prints: the crate's version, and the git revision
 -- it was built from when the build knew it (build.rs: VPILOT_GIT_REV).
@@ -65,6 +67,56 @@ pub data Command
   | Remote crate::mesh::Remote Request
   | MeshId String
   | RemoteGraph crate::mesh::Remote (Vec String)
+  | BestOf String String crate::bestof::Plan
+  | BestOfClean String
+
+-- BestOf: the API socket, the run records' directory (STATE_DIR/best-of)
+-- and the run. BestOfClean: the records' directory.
+
+-- What `best-of` was given, besides DIR and the prompt.
+@derive Debug Clone Default PartialEq Eq
+data BestOfFlags
+  n       (Option String)
+  gate    (Option String)
+  prefix  (Option String)
+  timeout (Option String)
+  mode    (Option String)
+  clean   bool
+
+-- best-of's command, from its words and flags.
+best_of_of : &DaemonOptions -> &[String] -> &[String] -> &BestOfFlags -> Option u32 -> Result Command String
+best_of_of o words rest f slot =
+  records = "{o.state_dir}/best-of"
+  | o.remote.is_some () =
+    Err $ "best-of runs on the daemon's host, not over --remote".to_string ()
+  | slot.is_some () =
+    Err $ "best-of --slot: VM candidates are not supported yet (Industrial/id_vpilot#65); best-of runs host worktrees".to_string ()
+  | f.clean = Ok $ Command::BestOfClean records
+  | _ =
+    dir = (((words.get 1).cloned ()).ok_or ("best-of needs DIR, the repository".to_string ()))?
+    n_text = ((f.n.clone ()).ok_or ("best-of needs --n N".to_string ()))?
+    n = ((n_text.parse ()).map_err (\_ -> "--n {n_text}: not a number"))? : u32
+    gate = (f.gate.clone ()).unwrap_or_default ()
+    task = rest.join " "
+    t_text = (f.timeout.clone ()).unwrap_or ("{crate::bestof::TIMEOUT_SECS}")
+    timeout = ((t_text.parse ()).map_err (\_ -> "--timeout {t_text}: not a number of seconds"))? : u64
+    | !((1 ..= crate::bestof::MOST).contains (&n)) =
+      return Err "--n {n}: from 1 to {crate::bestof::MOST} (each session costs 1.5–2 GB)"
+    | gate.trim ().is_empty () =
+      return Err $ "best-of needs --gate CMD, the command a candidate must pass".to_string ()
+    | task.trim ().is_empty () =
+      return Err $ "best-of needs the prompt after --".to_string ()
+    | _ = ()
+    args = ((f.mode.clone ()).map (\m -> ["--permission-mode".to_string (), m].to_vec ())).unwrap_or_default ()
+    Ok $ Command::BestOf (o.socket.clone ()) records crate::bestof::Plan {
+      dir,
+      n,
+      gate,
+      prefix = f.prefix.clone (),
+      task,
+      args,
+      timeout,
+    }
 
 -- The defaults, from $XDG_RUNTIME_DIR, $XDG_STATE_HOME and $HOME.
 pub defaults : Option String -> Option String -> Option String -> DaemonOptions
@@ -192,6 +244,7 @@ parse_args args base =
   mut screens = false
   mut attach = Vec::new ()
   mut session = String::new ()
+  mut best = BestOfFlags::default ()
   mut rest = false
   mut it = args.iter ()
   loop
@@ -231,6 +284,12 @@ parse_args args base =
     | a.as_str () is "--key"        = o.key := (value (it.next ()) "--key")?
     | a.as_str () is "--session"    = session := (value (it.next ()) "--session")?
     | a.as_str () is "--screen"     = screens := true
+    | a.as_str () is "--n"          = best.n := Some (value (it.next ()) "--n")?
+    | a.as_str () is "--gate"       = best.gate := Some (value (it.next ()) "--gate")?
+    | a.as_str () is "--branch-prefix" = best.prefix := Some (value (it.next ()) "--branch-prefix")?
+    | a.as_str () is "--timeout"    = best.timeout := Some (value (it.next ()) "--timeout")?
+    | a.as_str () is "--mode"       = best.mode := Some (value (it.next ()) "--mode")?
+    | a.as_str () is "--clean"      = best.clean := true
     | a.starts_with "--"            =
       return Err "unknown option: {a}"
     | _                             = words.push (a.clone ())
@@ -253,6 +312,7 @@ parse_args args base =
   | verb == "hook" && session.is_empty () = Err $ "hook needs --session".to_string ()
   | verb == "hook"   = Ok $ Command::Hook (o.socket.clone ()) session
   | verb == "ls"     = client Request::List
+  | verb == "best-of" = best_of_of (&o) (&words) (&passthrough) (&best) slot
   | verb == "start"  =
     dir = (words.get 1).cloned ()
     fields = json!({"dir": dir, "branch": branch, "backend": backend, "slot": slot, "base": base, "repo": repo, "export": export, "args": passthrough})
@@ -445,3 +505,38 @@ test "#52: start HOST_REPO --slot N --repo URL passes the URL through to the gue
     g = (s.vm.clone ()).expect "guest"
     assert_eq! \-> (g.slot, g.repo.clone (), g.export) \-> (1, Some ("https://github.com/o/r".to_string ()), true)
   | got is other = panic! \-> "start --repo: {other | ?}"
+
+test "every named key is its bytes"
+  assert_eq! \-> key_of "up" \-> Ok ("\u{1b}[A".to_string ())
+  assert_eq! \-> key_of "down" \-> Ok ("\u{1b}[B".to_string ())
+  assert_eq! \-> key_of "tab" \-> Ok ("\t".to_string ())
+  assert_eq! \-> key_of "space" \-> Ok (" ".to_string ())
+  assert_eq! \-> key_of "backspace" \-> Ok ("\u{7f}".to_string ())
+
+test "best-of: DIR, --n, --gate and the prompt; --branch-prefix, --timeout and --mode; --clean; what it refuses"
+  got = parse_args (&strs (&["--socket", "/s", "best-of", "/r", "--n", "2", "--gate", "make check", "--branch-prefix", "try", "--timeout", "60", "--mode", "acceptEdits", "--", "add", "a", "file"])) (opts ())
+  expected = Command::BestOf ("/s".to_string ()) ("/home/u/.local/state/vpilot/best-of".to_string ()) crate::bestof::Plan {
+    dir = "/r".to_string (),
+    n = 2,
+    gate = "make check".to_string (),
+    prefix = Some ("try".to_string ()),
+    task = "add a file".to_string (),
+    args = strs (&["--permission-mode", "acceptEdits"]),
+    timeout = 60,
+  }
+  assert_eq! \-> got \-> Ok expected
+  | parse_args (&strs (&["best-of", "/r", "--n", "3", "--gate", "true", "--", "go"])) (opts ()) is Ok (Command::BestOf _ _ p) =
+    assert_eq! \-> (p.prefix.clone (), p.timeout, p.args.is_empty ()) \-> (None, crate::bestof::TIMEOUT_SECS, true)
+  | _ = panic! \-> "best-of defaults"
+  assert_eq! \-> parse_args (&strs (&["best-of", "--clean"])) (opts ()) \-> Ok (Command::BestOfClean ("/home/u/.local/state/vpilot/best-of".to_string ()))
+  refused = \args -> (parse_args (&strs (args)) (opts ())).expect_err "refused"
+  assert_eq! \-> refused (&["best-of", "--n", "2", "--gate", "true", "--", "go"]) \-> "best-of needs DIR, the repository"
+  assert_eq! \-> refused (&["best-of", "/r", "--gate", "true", "--", "go"]) \-> "best-of needs --n N"
+  assert_eq! \-> refused (&["best-of", "/r", "--n", "two", "--gate", "true", "--", "go"]) \-> "--n two: not a number"
+  assert! \-> (refused (&["best-of", "/r", "--n", "0", "--gate", "true", "--", "go"])).starts_with "--n 0: from 1 to 8"
+  assert! \-> (refused (&["best-of", "/r", "--n", "9", "--gate", "true", "--", "go"])).starts_with "--n 9: from 1 to 8"
+  assert_eq! \-> refused (&["best-of", "/r", "--n", "2", "--", "go"]) \-> "best-of needs --gate CMD, the command a candidate must pass"
+  assert_eq! \-> refused (&["best-of", "/r", "--n", "2", "--gate", "true"]) \-> "best-of needs the prompt after --"
+  assert_eq! \-> refused (&["best-of", "/r", "--n", "2", "--gate", "true", "--timeout", "soon", "--", "go"]) \-> "--timeout soon: not a number of seconds"
+  assert! \-> (refused (&["best-of", "/r", "--n", "2", "--gate", "true", "--slot", "1", "--", "go"])).contains "not supported yet"
+  assert! \-> (refused (&["--remote", "muninn", "best-of", "--clean"])).contains "not over --remote"

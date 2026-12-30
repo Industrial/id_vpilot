@@ -297,6 +297,8 @@ pub data Scripted
   pub reads    (Arc (Mutex (Vec String)))
   -- What it is called (`vm` stands in for the VM backend).
   pub named    String
+  -- Every transcript read fails (one that cannot be read).
+  pub unreadable bool
 
 pub scripted : Scripted
 scripted = Scripted {
@@ -311,6 +313,7 @@ scripted = Scripted {
   relay = None,
   reads = Arc::new $ Mutex::new $ Vec::new (),
   named = "scripted".to_string (),
+  unreadable = false,
 }
 
 pub launched_of : &Scripted -> Vec Launch
@@ -334,6 +337,9 @@ transcript (it Scripted) l path offset =
   | it.reads.lock () is Ok held =
     mut v = held
     v.push (l.id.clone ())
+  | _ = ()
+  | it.unreadable =
+    return fail $ Io $ "scripted: the transcript cannot be read".to_string ()
   | _ = ()
   named = (it.files.lock ().ok ()).and_then (\v -> ((v.iter ()).find (\f -> f.0 == path)).map (\f -> f.1.clone ()))
   lines = named.unwrap_or_else (\-> (it.lines.lock ().map (\v -> v.clone ())).unwrap_or_default ())
@@ -384,4 +390,53 @@ test "the host writes a private settings file with only the hooks"
   assert! \-> text.contains "vpilot hook"
   mode = ((fs::metadata (dir.join "s")).expect "meta").permissions ().mode ()
   assert_eq! \-> mode % 512 \-> 448
+  (fs::remove_dir_all $ &dir).ok ()
+
+test "a launch on a branch gets a worktree of its directory: a new branch from HEAD, or the one that is there"
+  dir = (std::env::temp_dir ()).join "vpilot-worktree-{std::process::id ()}"
+  (fs::remove_dir_all $ &dir).ok ()
+  repo = dir.join "repo"
+  (fs::create_dir_all $ &repo).expect "scratch"
+  r = repo.to_string_lossy ().to_string ()
+  git = \args -> (((std::process::Command::new "git").args (["-C", r.as_str (), "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"].iter ())).args (args)).output ()
+  assert! \-> ((git (["init", "-q"].to_vec ())).expect "git init").status.success ()
+  assert! \-> ((git (["commit", "-q", "--allow-empty", "-m", "first"].to_vec ())).expect "git commit").status.success ()
+  state = (dir.join "state").to_string_lossy ().to_string ()
+  l = crate::launch::Launch {
+    id = "v1-1".to_string (),
+    dir = r.clone (),
+    branch = Some $ "probe".to_string (),
+    vm = None,
+    backend = "host".to_string (),
+    claude = "claude".to_string (),
+    args = Vec::new (),
+    settings = (dir.join "s/settings.json").to_string_lossy ().to_string (),
+    hook_command = "vpilot hook".to_string (),
+    rows = 40,
+    cols = 120,
+    restore = None,
+  }
+  made = (prepared (host (state.clone ()) ("git".to_string ())) (l.clone ())).expect "a new branch"
+  first_path = "{state}/worktrees/v1-1"
+  assert_eq! \-> made.dir \-> first_path
+  assert! \-> ((std::path::Path::new (&made.dir)).join ".git").exists ()
+  (git (["worktree", "remove", "--force", made.dir.as_str ()].to_vec ())).expect "git worktree remove"
+  mut again = l.clone ()
+  again.id := "v1-2".to_string ()
+  existing = (prepared (host (state.clone ()) ("git".to_string ())) again).expect "the branch that is there"
+  second_path = "{state}/worktrees/v1-2"
+  assert_eq! \-> existing.dir \-> second_path
+  mut taken = l.clone ()
+  taken.id := "v1-3".to_string ()
+  assert! \-> ((prepared (host (state.clone ()) ("git".to_string ())) taken).expect_err "checked out elsewhere").contains "worktree"
+  mut nodir = l.clone ()
+  nodir.dir := (dir.join "missing").to_string_lossy ().to_string ()
+  assert! \-> ((prepared (host (state.clone ()) ("git".to_string ())) nodir).expect_err "no directory").ends_with "is not a directory"
+  mut bad = l.clone ()
+  bad.branch := Some $ "-x".to_string ()
+  assert! \-> (prepared (host (state.clone ()) ("git".to_string ())) bad).is_err ()
+  mut nogit = l.clone ()
+  nogit.id := "v1-4".to_string ()
+  nogit.branch := Some $ "other".to_string ()
+  assert! \-> ((prepared (host state ("/nonexistent/git".to_string ())) nogit).expect_err "no git").starts_with "running /nonexistent/git"
   (fs::remove_dir_all $ &dir).ok ()

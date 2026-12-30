@@ -18,7 +18,7 @@ import serde_json::Value
 import crate::api::{Request, attached, error_line, request_in}
 import crate::common::VpilotError
 import crate::common::VpilotError::{Closed, Io, Usage}
-import crate::daemon::{Daemon, answer, branch, ingest, interrupt, keys, list, screen_of, send, start, stop, turns, unwatch, watch}
+import crate::daemon::{Daemon, answer, branch, ingest, interrupt, keys, list, screen_of, send, start, stop, tried, turns, unwatch, watch}
 
 -- A connection's two halves.
 @derive Clone
@@ -116,7 +116,8 @@ replied d r =
   | r is Request::Input id t a  = send d id (attached (&t) (&a))
   | r is Request::Branched b    = branch d b
   | r is Request::Turns id      = turns d id
-  | _                           = fail $ Usage $ "watch is a stream".to_string ()
+  | r is Request::Tried t       = tried d t
+  | _                          = fail $ Usage $ "watch is a stream".to_string ()
 
 -- watch: the history, then the live events, until the session ends or the
 -- client leaves; either way the watcher is dropped.
@@ -249,6 +250,13 @@ asked c line watching =
   | watching = sent.flat_map (move \_ -> (((answers c2).run_for_each (\v -> printed v)).map (\_ -> Vec::new ())).catch (\e -> quiet_end e (Vec::new ())))
   | _        = sent.flat_map (move \_ -> ((answers c2).take 1).run_collect ())
 
+-- A session's events for a client that reads them itself (`best-of`): the
+-- watch's history, then each new event, until the session ends.
+pub watching : String -> String -> Effect (id_effect::Stream Value VpilotError HNil) VpilotError HNil
+watching socket id =
+  line = crate::api::request_json $ &Request::Watch id false
+  (connected socket).flat_map (move \c -> (write_line (c.clone ()) line).map (move \_ -> answers c))
+
 test "#48: a client whose stdout's reader has gone ends quietly; other failures still fail"
   gone = id_effect::testing::run_test (((written_or_gone (Ok false)).map (\_ -> 1)).catch (\e -> quiet_end e 0))
   assert! \-> matches!(gone, id_effect::Exit::Success(0))
@@ -258,3 +266,6 @@ test "#48: a client whose stdout's reader has gone ends quietly; other failures 
   assert_eq! \-> e.to_string () \-> "disk full"
   other = id_effect::testing::expect_exit_failure $ id_effect::testing::run_test ((fail (Closed ("the terminal closed".to_string ())) : Effect () VpilotError HNil).catch (\e -> quiet_end e (())))
   assert_eq! \-> other.to_string () \-> "the terminal closed"
+
+test "a line is said on stderr and never fails"
+  assert! \-> (id_effect::testing::run_test (said ("a test line".to_string ()))) is id_effect::Exit::Success _

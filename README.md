@@ -96,6 +96,36 @@ States: `starting` → `dialog:trust` / `dialog:mcp` → `idle` ⇄ `running` �
 `awaiting-permission` → (`running` on allow, `idle` on deny; `idle` on allow too when a background
 subagent asked while the session was idle) … → `stopped`.
 
+### best-of: N tries of one task
+
+```sh
+vpilot best-of ~/src/thing --n 2 --gate 'cargo test' --mode acceptEdits -- fix the failing test
+# run bo-1798…  base 3f2a…  gate cargo test
+# SESSION        GATE  DIFF  TOKENS  SECS  BRANCH
+# v1798…-1       pass  14    5210    48    best-of/bo-1798…-1
+# v1798…-2       pass  6     4980    51    best-of/bo-1798…-2   *
+# winner v1798…-2 in …/worktrees/v1798…-2 on best-of/bo-1798…-2 (still running); 1 losing worktree(s) kept: …
+vpilot best-of --clean                             # removed 1 worktree(s) of 1 run(s)
+```
+
+`best-of DIR --n N --gate CMD [--branch-prefix P] [--timeout SECS] [--mode M] -- PROMPT`
+starts N host sessions (N from 1 to 8; each real session costs 1.5–2 GB), each
+in a new worktree of `DIR` on branch `P-I` (default `best-of/RUN-I`), types the
+same prompt into each, and waits for each turn to end (`--timeout`, default
+1800 s). It then runs the gate, `sh -c CMD`, in each worktree whose turn ended,
+one at a time (its output in `STATE_DIR/best-of/RUN/I.gate.log`), and picks the
+winner: of the passing candidates, the smallest diff against `DIR`'s HEAD
+(changed, added and untracked lines), ties to the fewest tokens (input, output
+and cache writes from the transcript), then the first. `--mode M` starts claude
+with `--permission-mode M`, so a candidate is not left at a permission prompt.
+
+The winner keeps running; the losers are stopped and their worktrees kept until
+`best-of --clean` removes them (and their branches). No passing candidate fails
+the command after its table. The graph says the run as a `BestOf` (its task and
+gate), each candidate's `tried_in`, `gate_passed` and `diff_lines`, and the
+winner as the run's `picked`, so vatlas shows them (API: `{"op":"tried",…}`).
+VM candidates (`--slot`) are not supported yet (#65).
+
 ## API
 
 Newline-delimited JSON on a Unix socket, `$XDG_RUNTIME_DIR/vpilot/api.sock`
@@ -109,6 +139,7 @@ line back, or, for `watch`, one line per event until the session ends.
 | `{"op":"start","slot":N,"branch":B,"backend":"vm"?,"base":REF?,"repo":URL?,"export":false?,"dir":HOST_REPO?,"args":[…]?}` | `{"id","dir","backend"}` (`vm` is the default when `slot` is given; `export` needs `dir`) |
 | `{"op":"send","id":I,"text":T}` | `{"ok":true,"id"}` when `idle`; `{"ok":true,"id","queued":N}` while a turn runs or waits for a permission: held, and typed when the input box is back (a `Pending` in the graph); refused otherwise |
 | `{"op":"input","id":I,"text":T,"attachments":[PATH…]?}` | as `send`, each path added as an `@PATH` mention (Claude Code attaches files and images that way) |
+| `{"op":"tried","id":I,"run":R,"task":T?,"gate":G?,"passed":B?,"diff":N?,"picked":B?}` | a best-of verdict on a running session, for the graph (`best-of` sends it) |
 | `{"op":"interrupt","id":I}` | `{"ok":true,"id"}`: Esc; the turn ends as `interrupted` (refused with no turn running) |
 | `{"op":"answer","id":I,"allow":true\|false,"always":true?,"reason":R?}` | `{"ok":true,"id","allow","always"?,"reason"?}`: a permission prompt, or the MCP dialog (allow Enter, deny Esc); refused with neither up. On a permission prompt, `always` takes its "Yes, and always allow …" / "Yes, and don't ask again …" option (straight or curly apostrophe, with or without `for:`) and `reason` (with `allow:false`) its "No", amended (Tab) with the reason: Claude gets it as the tool's result and the turn goes on. The keys are read off the prompt as drawn (`vpilot ls` lists its `options`); refused when it has no such option |
 | `{"op":"keys","id":I,"keys":K}` | `{"ok":true,"id"}`: `K` is written as it is (the CLI turns the names below into bytes) |
@@ -261,6 +292,7 @@ end, and writes the whole conversation in:
 | `Commit` | `sha`, `subject`; `Session` `committed` / `pushed` → Commit (read off `git commit` / `git push` output) |
 | `PullRequest` | `url`, `number`; `Session` `opened` → PullRequest (read off `gh pr create` output) |
 | `Pending` | `part_of` → Session, `text` or `text_ref`, `status` (`sent`; `unsent`: the session ended first, 0.8.3); `Session` `queued` → Pending, open until it is sent or the session ends |
+| `BestOf` | `name` (the run), `task` or `task_ref` (the prompt), `gate` (the command), `picked` → Session (the winner); `Session` `tried_in` → BestOf, `gate_passed`, `diff_lines` |
 
 `at` is milliseconds since the epoch, the transcript line's own time (and
 the statements' valid time). `File`, `Command`, `URL`, `Commit` and

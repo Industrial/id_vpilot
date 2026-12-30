@@ -288,3 +288,17 @@ test "a hook a subagent's tool call fired names the agent"
 test "a MessageDisplay batch"
   text = serde_json::json!({"session_id": "s", "transcript_path": "/t.jsonl", "hook_event_name": "MessageDisplay", "turn_id": "t", "message_id": "m1", "index": 2, "final": true, "delta": "end"}).to_string ()
   assert_eq! \-> ((parse_hook (&text)).expect "hook").hook \-> Hook::MessageDisplay ("m1".to_string ()) 2 true ("end".to_string ())
+
+test "a permission request's summary: the command, else the file, else the input; a failure's details"
+  read = serde_json::json!({"hook_event_name": "PermissionRequest", "tool_name": "Read", "tool_input": {"file_path": "/a"}}).to_string ()
+  assert_eq! \-> ((parse_hook (&read)).expect "p").hook \-> Hook::PermissionRequest ("Read".to_string ()) ("/a".to_string ())
+  other = serde_json::json!({"hook_event_name": "PermissionRequest", "tool_name": "X", "tool_input": {"q": 1}}).to_string ()
+  assert_eq! \-> ((parse_hook (&other)).expect "p").hook \-> Hook::PermissionRequest ("X".to_string ()) ("\u{7b}\"q\":1\u{7d}".to_string ())
+  details = serde_json::json!({"hook_event_name": "StopFailure", "error": "overloaded", "error_details": "529"}).to_string ()
+  assert_eq! \-> ((parse_hook (&details)).expect "p").hook \-> Hook::StopFailure ("overloaded".to_string ()) ("529".to_string ())
+
+test "an assistant line's plain text is a reply; content of another shape says nothing"
+  reply = (parse_entry "\u{7b}\"type\":\"assistant\",\"message\":\u{7b}\"role\":\"assistant\",\"content\":\"hi\"\u{7d}\u{7d}").expect "entry"
+  assert_eq! \-> reply.said \-> [Said::Reply ("hi".to_string ())].to_vec ()
+  odd = (parse_entry "\u{7b}\"type\":\"user\",\"message\":\u{7b}\"role\":\"user\",\"content\":7\u{7d}\u{7d}").expect "entry"
+  assert! \-> odd.said.is_empty ()

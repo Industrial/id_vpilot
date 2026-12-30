@@ -44,6 +44,12 @@
 --   Pending            part_of Session, text | text_ref, status (sent, unsent: the session ended first);
 --                      Session queued Pending (open until it is sent)
 --
+-- From `vpilot best-of`:
+--
+--   BestOf             name (the run), task | task_ref (the prompt), gate (the command),
+--                      picked Session (the winner);
+--                      Session tried_in BestOf, gate_passed, diff_lines
+--
 -- `at` is milliseconds since the epoch. Text over INLINE bytes is kept beside
 -- the graph by its SHA-256 (`*_ref`, hex), fetched with GET /blobs/HEX.
 --
@@ -60,7 +66,7 @@
 -- prompt uuid is said), `s:ID/tt` the turn the transcript is in (set by
 -- each prompt line), `…/perm/rule` the request's open `always_rule`, `s:ID/item` a statement's
 -- subject made and dropped in one plan. `file:P`, `cmd:C`, `url:U`,
--- `commit:SHA`, `pr:URL` are this host's, across sessions.
+-- `commit:SHA`, `pr:URL`, `bestof:RUN` are this host's, across sessions.
 
 import std::collections::BTreeSet
 
@@ -70,9 +76,10 @@ import sha2::{Digest, Sha256}
 import crate::fact::{Fact, Stamped}
 
 -- The kinds vpilot writes.
-pub const KINDS : [&str; 20] = [
+pub const KINDS : [&str; 21] = [
   "Host", "Slot", "Repository", "Branch", "Session", "Turn", "ToolCall", "PermissionRequest",
   "Message", "Thinking", "ToolResult", "Subagent", "Todo", "Usage", "File", "Command", "URL", "Commit", "PullRequest", "Pending",
+  "BestOf",
 ]
 
 -- Text longer than this (bytes) is kept by hash beside the graph.
@@ -172,6 +179,13 @@ predicates = [
   spec "edits" "Turn" "kind:Turn" true,
   spec "retries" "Turn" "kind:Turn" true,
   spec "dialog" "Session" "str" false,
+  spec "task" "BestOf" "str" true,
+  spec "task_ref" "BestOf" "str" true,
+  spec "gate" "BestOf" "str" true,
+  spec "tried_in" "Session" "kind:BestOf" true,
+  spec "gate_passed" "Session" "bool" true,
+  spec "diff_lines" "Session" "int" true,
+  spec "picked" "BestOf" "kind:Session" true,
 ].to_vec ()
 
 -- What a statement points at: something with a key, or a value.
@@ -292,6 +306,8 @@ plan_in known host s =
   | f is Fact::Prompted uuid                  = prompted known (&me) uuid
   | f is Fact::Forked from at how turn        = forked known (&me) from at how turn
   | f is Fact::DialogAnswered name how by     = dialog_answered known (&me) name how by
+  | f is Fact::Tried run task gate passed diff = tried known (&me) run task gate (*passed) (*diff)
+  | f is Fact::Picked run                     = picked known (&me) run
   | f is Fact::ModeSet mode                   = replaced known (&"{me}/mode") (&me) "permission_mode" (text mode)
   | f is Fact::ModelSet model effort          = [replaced known (&"{me}/model") (&me) "model" (text model), replaced known (&"{me}/effort") (&me) "effort" (text effort)].concat ()
   | _                                        = Vec::new ()
@@ -429,6 +445,30 @@ forked known me from at how turn =
   | !edge.is_empty () && known.contains (&redo) = ops.push (Op::Alias "{me}/{edge}" redo)
   | _ = ()
   ops
+
+-- A best-of run's candidate: the run (made once, with its task and gate),
+-- the session tried in it, its gate's verdict and its diff's size.
+tried : &BTreeSet String -> &str -> &str -> &str -> &str -> bool -> u64 -> Vec Op
+tried known me run task gate passed diff =
+  key = "bestof:{run}"
+  mut ops = Vec::new ()
+  | !known.contains (&key) =
+    ops.push (make (&key) "BestOf")
+    ops.push (say (&key) "name" (text run))
+    ops.extend (long (&key) "task" task)
+    ops.push (say (&key) "gate" (text gate))
+  | _ = ()
+  ops.push (say me "tried_in" (to (&key)))
+  ops.push (say me "gate_passed" (Obj::Flag passed))
+  ops.push (say me "diff_lines" (Obj::Number ((i64::try_from diff).unwrap_or (i64::MAX))))
+  ops
+
+-- The run's winner; nothing for a run the graph never saw.
+picked : &BTreeSet String -> &str -> &str -> Vec Op
+picked known me run =
+  key = "bestof:{run}"
+  | known.contains (&key) = [say (&key) "picked" (to me)].to_vec ()
+  | _                     = Vec::new ()
 
 how_edge : &str -> &str
 how_edge how =
@@ -1206,3 +1246,72 @@ test "#49: a start-up dialog's answer is said of the session once, with who answ
   assert_eq! \-> plans[2] \-> [named "s:v1/dialog:imports" "s:v1" "dialog" (text "imports: declined by policy")].to_vec ()
   assert! \-> plans[3].is_empty ()
   assert! \-> (predicates ()).iter ().any (\p -> p.name == "dialog" && p.domain == "Session" && !p.one)
+
+test "lines and facts with nothing to hang on say little: a prompt before any turn, an empty thought, an unknown agent, call or queue entry"
+  facts = [
+    at 1 (Fact::SessionStarted ("/w".to_string ()) ("host".to_string ()) None None None),
+    at 2 (Fact::Said ("user".to_string ()) ("early".to_string ())),
+    at 3 (Fact::Thought (String::new ()) 5),
+    at 4 (Fact::Spawned ("t9".to_string ()) ("ag9".to_string ())),
+    at 5 (Fact::Dequeued 7),
+    at 6 (Fact::TurnEnded ("no turn".to_string ())),
+    at 7 (Fact::Forked ("gone".to_string ()) (String::new ()) ("fork".to_string ()) (String::new ())),
+  ].to_vec ()
+  (plans, _) = replay facts
+  assert! \-> !(plans[1].iter ()).any (\o -> o is Op::Alias _ _)
+  assert! \-> plans[2].contains (&make "s:v1/item" "Thinking")
+  assert! \-> !(plans[2].iter ()).any (\o -> o is Op::Keep _ _)
+  assert! \-> plans[3].is_empty ()
+  assert! \-> plans[4].is_empty ()
+  assert! \-> plans[5].is_empty ()
+  assert! \-> !(plans[6].iter ()).any (\o -> matches!(o, Op::Say(_, _, p, _) if p == "forked_from"))
+
+test "an edit, a web fetch, a commit and a pull request said twice: the thing once, the act each time; a fork from a session"
+  facts = [
+    at 1 (Fact::SessionStarted ("/w".to_string ()) ("host".to_string ()) (Some ("/w".to_string ())) None None),
+    at 2 (Fact::TurnStarted ("go".to_string ())),
+    at 3 (Fact::ToolUsed ("e1".to_string ()) ("Edit".to_string ()) (serde_json::json!({"file_path": "/w/a.rs"}).to_string ())),
+    at 4 (Fact::ToolUsed ("f1".to_string ()) ("WebFetch".to_string ()) (serde_json::json!({"url": "https://x.test/"}).to_string ())),
+    at 5 (Fact::Committed ("abc".to_string ()) ("first".to_string ())),
+    at 6 (Fact::Committed ("abc".to_string ()) ("first".to_string ())),
+    at 7 (Fact::Opened ("https://x.test/pr/1".to_string ()) 1),
+    at 8 (Fact::Opened ("https://x.test/pr/1".to_string ()) 1),
+  ].to_vec ()
+  (plans, known) = replay facts
+  assert! \-> plans[2].contains (&say "s:v1/tool:e1" "edited" (to "file:/w/a.rs"))
+  assert! \-> plans[3].contains (&say "s:v1/tool:f1" "fetched" (to "url:https://x.test/"))
+  assert! \-> plans[4].contains (&say "commit:abc" "subject" (text "first"))
+  assert! \-> !plans[5].contains (&say "commit:abc" "subject" (text "first"))
+  assert! \-> plans[5].contains (&say "s:v1" "committed" (to "commit:abc"))
+  assert! \-> plans[6].contains (&say "pr:https://x.test/pr/1" "number" (Obj::Number 1))
+  assert! \-> !plans[7].contains (&say "pr:https://x.test/pr/1" "number" (Obj::Number 1))
+  assert! \-> plans[7].contains (&say "s:v1" "opened" (to "pr:https://x.test/pr/1"))
+  fork = plan_of (&known) "drakkar" (&Stamped {
+    session = "v1".to_string (),
+    at_ms = 9,
+    agent = String::new (),
+    fact = Fact::Forked ("v1".to_string ()) (String::new ()) ("fork".to_string ()) (String::new ()),
+  })
+  assert! \-> fork.contains (&say "s:v1" "forked_from" (to "session:v1"))
+
+test "best-of: the run is made once, each candidate tried in it with its gate and diff, the winner picked"
+  facts = [
+    at 1 (Fact::SessionStarted ("/w".to_string ()) ("host".to_string ()) (Some ("/w".to_string ())) None None),
+    at 2 (Fact::Tried ("bo-1".to_string ()) ("add a file".to_string ()) ("test -f a".to_string ()) true 3),
+    at 3 (Fact::Tried ("bo-1".to_string ()) ("add a file".to_string ()) ("test -f a".to_string ()) false 9),
+    at 4 (Fact::Picked ("bo-1".to_string ())),
+  ].to_vec ()
+  (plans, known) = replay facts
+  assert! \-> plans[1].contains (&make "bestof:bo-1" "BestOf")
+  assert! \-> plans[1].contains (&say "bestof:bo-1" "task" (text "add a file"))
+  assert! \-> plans[1].contains (&say "bestof:bo-1" "gate" (text "test -f a"))
+  assert! \-> plans[1].contains (&say "s:v1" "tried_in" (to "bestof:bo-1"))
+  assert! \-> plans[1].contains (&say "s:v1" "gate_passed" (Obj::Flag true))
+  assert! \-> plans[1].contains (&say "s:v1" "diff_lines" (Obj::Number 3))
+  assert! \-> !plans[2].contains (&make "bestof:bo-1" "BestOf")
+  assert! \-> plans[3].contains (&say "bestof:bo-1" "picked" (to "s:v1"))
+  assert! \-> known.contains "bestof:bo-1"
+  assert! \-> (picked (&BTreeSet::new ()) "s:v1" "bo-9").is_empty ()
+  long_task = "x".repeat (INLINE + 1)
+  ops = tried (&BTreeSet::new ()) "s:v1" "bo-2" (&long_task) "true" true 0
+  assert! \-> ops.iter ().any (\o -> matches!(o, Op::Say(_, _, p, _) if p == "task_ref"))
