@@ -79,7 +79,7 @@ id_effect_cli = { git = "https://github.com/Industrial/id_effect", rev = "5b883f
 [dev-dependencies.id_vbdd]
 git = "https://github.com/Industrial/id_vbdd"
 # 0.3.1: the unit layer (id_vbdd::unit), id_effect 0.14.0.
-tag = "v0.3.1"
+tag = "v0.4.0"
 
 # The scenario runner, `cargo test --test vbdd [-- vbdd ARGS]` (spec/suite.vlt): its own main.
 [[test]]
