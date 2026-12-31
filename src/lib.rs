@@ -51,6 +51,7 @@ macro_rules! voltaic {
 
 voltaic!(common);
 voltaic!(screen);
+voltaic!(dirs);
 voltaic!(event);
 voltaic!(sysinfo);
 voltaic!(fact);

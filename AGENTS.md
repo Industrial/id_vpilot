@@ -15,6 +15,7 @@ transcript. The other subcommands are clients of its Unix-socket API.
 |------|------|
 | `src/common.vlt` | The error type |
 | `src/screen.vlt` | Pure: dialog recognisers over the vt100 screen's text, the keys that answer them |
+| `src/dirs.vlt` | Pure: `add-dir`: the line typed, a directory's name in a guest, what the transcript says Claude Code made of an `/add-dir` |
 | `src/event.vlt` | Pure: hook events, transcript lines, the hook envelope |
 | `src/fsm.vlt` | Pure: the session state machine (inputs → state, actions) |
 | `src/launch.vlt` | Pure: the claude command line, the clean environment, vpilot's hooks-only settings |
@@ -28,7 +29,7 @@ transcript. The other subcommands are clients of its Unix-socket API.
 | `src/store_off.vlt` | The same API without the graph: the crates.io build |
 | `bin/crates-io` | A cargo command on the crates.io manifest (the graph's git dependencies stripped) |
 | `src/backend.vlt` | The `Backend` and `Terminal` capabilities: host (PTY) and scripted |
-| `src/vm.vlt` | The VM backend: `vagent run --tty` in the PTY, hooks relayed through a file on the guest's share, the share read without following links |
+| `src/vm.vlt` | The VM backend: `vagent run --tty` in the PTY, hooks relayed through a file on the guest's share, the share read without following links; a host directory cloned onto the share for `add-dir` |
 | `src/daemon.vlt` | Sessions as acquire/use/release; every request; tests against the scripted backend |
 | `src/server.vlt` | The API and hook sockets; the client's connection |
 | `src/bestof.vlt` | `best-of`: N tries of one task, the gate, the smallest passing diff; the `Pilots` and `Workspace` capabilities (socket and host, in memory) |
@@ -60,6 +61,7 @@ devenv shell -- check-nix   # alejandra, nix flake check (package with tests, VM
 devenv test                 # both: the CI gate
 devenv shell -- bdd         # the scenarios (CI job `bdd`): report, coverage; fails on FAIL or XPASS
 devenv shell -- bdd ARGS    # id_vbdd's `vbdd ARGS`: run --filter ID, coverage, tree, change new SLUG
+devenv shell -- ci          # every job of .github/workflows/ci.yml, in order: run it before a push
 ```
 
 The BDD tree is id_vbdd's ([Industrial/id_vbdd](https://github.com/Industrial/id_vbdd), a

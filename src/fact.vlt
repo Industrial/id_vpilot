@@ -43,6 +43,8 @@ pub data Fact
   | Tried String String String bool u64
   | Picked String
   | HostSampled (Vec (String, String)) (Vec String)
+  | DirsAdded (Vec (String, String))
+  | DirRefused String String
 
 -- SessionStarted: the directory it runs in, the backend, the repository it
 -- was started from (a directory or a URL), the branch and the slot, where known. TurnStarted: the prompt.
@@ -76,6 +78,11 @@ pub data Fact
 -- DialogAnswered: a start-up dialog answered (trust, mcp, imports), how
 -- (accepted, rejected, declined) and by whom (policy: vpilot's start-up
 -- policy, by itself; operator: `vpilot answer` / `reject-mcp`).
+-- DirsAdded: the directories added to the session since it started
+-- (`vpilot add-dir`), all of them, each the host's directory and the path the
+-- session has it at (the same on the host; /work/dirs/NAME in a VM); said
+-- when Claude Code's transcript says one was added. DirRefused: one that was
+-- not (the host's directory, and why: Claude Code's words).
 --
 -- From `vpilot best-of` (src/bestof.vlt): Tried: the session was one of a
 -- best-of run's candidates (the run, its task, its gate command, whether the
@@ -128,6 +135,8 @@ kind_of f =
   | f is Fact::Tried _ _ _ _ _         = "tried"
   | f is Fact::Picked _                = "picked"
   | f is Fact::HostSampled _ _         = "host_sampled"
+  | f is Fact::DirsAdded _             = "dirs_added"
+  | f is Fact::DirRefused _ _          = "dir_refused"
 
 fields_of : &Fact -> serde_json::Value
 fields_of f =
@@ -161,10 +170,16 @@ fields_of f =
   | f is Fact::Tried run task gate passed diff = serde_json::json!({"run": run, "task": task, "gate": gate, "passed": passed, "diff_lines": diff})
   | f is Fact::Picked run                   = serde_json::json!({"run": run})
   | f is Fact::HostSampled set gone         = serde_json::json!({"props": props_json(set), "gone": gone})
+  | f is Fact::DirsAdded dirs               = serde_json::json!({"dirs": dirs_json(dirs)})
+  | f is Fact::DirRefused dir reason        = serde_json::json!({"dir": dir, "reason": reason})
 
 -- Figures as one JSON object, each a string.
 props_json : &[(String, String)] -> serde_json::Value
 props_json props = serde_json::Value::Object (((props.iter ()).map (\p -> (p.0.clone (), serde_json::Value::from (p.1.clone ())))).collect ())
+
+-- Added directories as JSON: each `{"dir": the host's, "path": the session's}`.
+pub dirs_json : &[(String, String)] -> serde_json::Value
+dirs_json dirs = serde_json::Value::Array (((dirs.iter ()).map (\p -> serde_json::json!({"dir": p.0, "path": p.1}))).collect ())
 
 -- A fact as one JSON object: `{"session", "at_ms", "kind", ...fields}`.
 pub fact_json : &Stamped -> serde_json::Value

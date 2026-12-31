@@ -1,0 +1,33 @@
+-- A directory added to a running session: `vpilot add-dir ID PATH`
+-- (`{"op":"add-dir","id":I,"path":P}`), PATH a directory of the host's.
+--
+-- Before, a client typed `/add-dir PATH` itself (`send`) and took the send
+-- for the add. Two things were wrong with that. A VM session does not have
+-- the host's paths: Claude Code answered that the path was not found. And
+-- whether Claude Code added a directory was never read: a refused one looked
+-- added.
+--
+-- - On the host the path is typed as it is. In a VM the daemon first makes
+--   the directory the guest's: a private clone of its repository on the
+--   share, `/work/dirs/NAME`, on the session's branch, its origin the https
+--   form of the host repository's (the model of /work/repo: a copy, changes
+--   come back by push; the host's directory is never mounted). vagent runs
+--   no command in a guest that is up, so the daemon makes the clone: beside
+--   the share (out of the guest's reach), then moved onto it whole, the
+--   share's own entries never followed. A directory that is no repository
+--   with an https or ssh origin is refused, and nothing is typed.
+-- - Claude Code 2.1.330 asks about a directory it can add ("Add directory to
+--   workspace"): the daemon takes "Yes, for this session".
+-- - No hook fires for a local command. The transcript line Claude Code
+--   writes (`<local-command-stdout>Added PATH as a working directory …`, or
+--   its refusal) is what confirms the add: the daemon reads the transcript
+--   until that line is there. Then, and only then, the directory is one of
+--   the session's: the fact `dirs_added` (the session's added directories,
+--   each the host's path and the path the session has it at), `added_dirs`
+--   in `ls` and in the graph. A refusal is `dir_refused`, in Claude Code's
+--   words (`dir_refused` in `ls` and in the graph).
+
+import id_vbdd::change::{Change, adds, implemented}
+
+pub change : Change
+change = adds (implemented "0303-add-dir" "add-dir: a host directory added to a running session, a VM's as a clone on its share, confirmed by Claude Code's own word" "A VM session was typed the host's path, which its guest does not have, and an add Claude Code refused still counted as added: nothing read what Claude Code answered") (&["dirs/add/added", "dirs/add/not-found", "dirs/add/no-directory"])

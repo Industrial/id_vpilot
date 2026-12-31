@@ -1,0 +1,23 @@
+# A session at its input box that is given two directories with /add-dir, as
+# Claude Code 2.1.330 answers them (src/fixtures/screens/add-dir.txt,
+# src/fixtures/transcripts/add-dir.jsonl): the first it asks about (its
+# dialog, Enter on "Yes, for this session") and adds; the second it does not
+# find. No hook fires for either: the transcript line is its only word.
+# Both directories are made first: vpilot types only a directory the host has
+# (the second is one Claude Code no longer finds when it looks).
+run mkdir -p extra other
+draw  Claude stand-in|────────────────|❯ |────────────────
+hook {"session_id":"@SID@","transcript_path":"@TRANSCRIPT@","cwd":"@CWD@","hook_event_name":"SessionStart","source":"startup","model":"claude-haiku-5-5"}
+expect /add-dir @CWD@/extra
+draw  Claude stand-in|────────────────|  Add directory to workspace||  @CWD@/extra||  Claude Code will be able to read files in this directory and make edits when auto-accept edits is on.||  ❯ 1. Yes, for this session|    2. Yes, and remember this directory|    3. No||  Enter to confirm · Esc to cancel
+key <enter>
+log {"parentUuid":null,"isSidechain":false,"promptId":"p-1","type":"user","message":{"role":"user","content":"<command-name>/add-dir</command-name>\n            <command-message>add-dir</command-message>\n            <command-args>@CWD@/extra</command-args>"},"uuid":"u-1","timestamp":"2026-12-31T18:08:22.672Z","cwd":"@CWD@","sessionId":"@SID@"}
+log {"parentUuid":"u-1","isSidechain":false,"promptId":"p-1","type":"user","message":{"role":"user","content":"<local-command-stdout>Added \u001b[1m@CWD@/extra\u001b[22m as a working directory for this session \u001b[2m· /permissions to manage\u001b[22m</local-command-stdout>"},"uuid":"u-2","timestamp":"2026-12-31T18:08:22.672Z","cwd":"@CWD@","sessionId":"@SID@"}
+draw  Claude stand-in|❯ /add-dir @CWD@/extra|  ⎿  Added @CWD@/extra as a working directory for this session · /permissions to manage|────────────────|❯ |────────────────
+expect /add-dir @CWD@/other
+log {"parentUuid":"u-2","isSidechain":false,"promptId":"p-2","type":"user","message":{"role":"user","content":"<command-name>/add-dir</command-name>\n            <command-message>add-dir</command-message>\n            <command-args>@CWD@/other</command-args>"},"uuid":"u-3","timestamp":"2026-12-31T18:08:25.946Z","cwd":"@CWD@","sessionId":"@SID@"}
+log {"parentUuid":"u-3","isSidechain":false,"promptId":"p-2","type":"user","message":{"role":"user","content":"<local-command-stdout>Path \u001b[1m@CWD@/other\u001b[22m was not found.</local-command-stdout>"},"uuid":"u-4","timestamp":"2026-12-31T18:08:25.946Z","cwd":"@CWD@","sessionId":"@SID@"}
+draw  Claude stand-in|❯ /add-dir @CWD@/other|  ⎿  Path @CWD@/other was not found.|────────────────|❯ |────────────────
+expect /exit
+hook {"session_id":"@SID@","transcript_path":"@TRANSCRIPT@","cwd":"@CWD@","hook_event_name":"SessionEnd","reason":"prompt_input_exit"}
+exit 0

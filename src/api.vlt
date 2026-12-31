@@ -19,6 +19,10 @@
 --   {"op":"input","id":I,"text":T,"attachments":[PATH..]?}  (send, with each path as @PATH)
 --   {"op":"tried","id":I,"run":R,"task":T?,"gate":G?,"passed":bool?,"diff":N?,"picked":bool?}
 --     (a best-of run's verdict on a candidate, for the graph)
+--   {"op":"add-dir","id":I,"path":P}
+--     (P a directory of this host's, `~` its home: typed into the session as
+--     `/add-dir`, by the path the session has it at; {"dir":P,"path":SEEN}.
+--     It is the session's once Claude Code says so: `added_dirs` in list)
 --   A prompt sent while a turn runs is queued: held, and sent when the input
 --   box is back ({"queued":N}; the graph shows it as a Pending).
 --
@@ -52,6 +56,7 @@ pub data Request
   | Branched Branch
   | Turns String
   | Tried Trial
+  | AddDir String String
 
 -- A best-of run's verdict on one of its candidates (`vpilot best-of`), for
 -- the graph: the session, the run, its task and gate command, whether the
@@ -106,6 +111,7 @@ request_of v =
   | op == "turns"  = Ok $ Request::Turns ((field v "id")?)
   | op == "input"  = Ok $ Request::Input ((field v "id")?) ((field v "text")?) (strings_of ((v.get "attachments").unwrap_or (&Value::Null)))
   | op == "tried"  = Ok $ Request::Tried ((trial_of v)?)
+  | op == "add-dir" = Ok $ Request::AddDir ((field v "id")?) ((field v "path")?)
   | _              = Err "unknown op \"{op}\""
 
 pub trial_of : &Value -> Result Trial String
@@ -189,6 +195,7 @@ request_json r =
   | r is Request::Branched b    = branch_json b
   | r is Request::Turns id      = json!({"op": "turns", "id": id})
   | r is Request::Tried t       = json!({"op": "tried", "id": t.id, "run": t.run, "task": t.task, "gate": t.gate, "passed": t.passed, "diff": t.diff, "picked": t.picked})
+  | r is Request::AddDir id p   = json!({"op": "add-dir", "id": id, "path": p})
 
 -- A session's id as this daemon knows it: `ID`, or `HOST/ID` with this host's
 -- name (the id the graph and a remote `ls` give: unique across hosts).
@@ -211,6 +218,7 @@ localized host r =
   | r is Request::Interrupt id    = Ok $ Request::Interrupt ((local_id host (&id))?)
   | r is Request::Input id t a    = Ok $ Request::Input ((local_id host (&id))?) t a
   | r is Request::Turns id        = Ok $ Request::Turns ((local_id host (&id))?)
+  | r is Request::AddDir id p     = Ok $ Request::AddDir ((local_id host (&id))?) p
   | r is Request::Tried t         = Ok $ Request::Tried Trial {
     id = (local_id host (&t.id))?,
     ...t
@@ -470,3 +478,11 @@ test "a best-of verdict round-trips; it acts, and its id is made local"
   | localized "drakkar" r is Ok (Request::Tried got) = assert_eq! \-> got.id \-> "v1"
   | _ = panic! \-> "tried"
   assert! \-> (parse_request (&((json!({"op": "tried", "id": "v1"})).to_string ()))).is_err ()
+
+test "add-dir names a session and a directory of the host's; it acts, and its id is made local"
+  line = json!({"op": "add-dir", "id": "drakkar/v1", "path": "/data/Code/rust/voltaic"}).to_string ()
+  r = (request_in "drakkar" (&line)).expect "add-dir is a request"
+  assert_eq! \-> request_json (&r) \-> json!({"op": "add-dir", "id": "v1", "path": "/data/Code/rust/voltaic"})
+  assert! \-> !reads (&r)
+  assert_eq! \-> parse_request (&json!({"op": "add-dir", "id": "v1"}).to_string ()) \-> Err ("\"path\" is required and must be a string".to_string ())
+  assert! \-> (request_in "drakkar" (&json!({"op": "add-dir", "id": "muninn/v1", "path": "/x"}).to_string ())).is_err ()

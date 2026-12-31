@@ -342,14 +342,130 @@ share_lines l parts offset max =
 relay_parts : &str -> Vec String
 relay_parts id = [".vpilot".to_string (), relay_name id].to_vec ()
 
+-- Where a session's added directories are: `dirs` on the share,
+-- /work/dirs/NAME in the guest.
+pub const DIRS : &str = "dirs"
+pub const GUEST_DIRS : &str = "/work/dirs"
+
+-- How many directories of one name a share takes (NAME, NAME-2, …).
+pub const NAMES_MAX : u32 = 99
+
+-- A host directory made the guest's: a private clone of its repository on
+-- the share, `/work/dirs/NAME` in the guest, on the session's branch, its
+-- origin the https form of the host repository's (never a host path): the
+-- same as /work/repo, a copy whose changes come back by push. The path the
+-- guest knows it by.
+--
+-- vagent runs no command in a guest that is up, so the daemon makes the
+-- clone. The share is the guest's, and not trusted: the clone is made beside
+-- the share (the slot's directory, which the guest cannot reach), and moved
+-- onto it whole, by a rename that follows no link and replaces nothing. The
+-- host's directory is only read; it is never mounted or linked.
+pub shared_vm : &str -> &Launch -> &str -> Result String String
+shared_vm git l host =
+  url = ((origin_of host).and_then (\u -> https_of (&u))).filter (\r -> (valid_repo r).is_ok ())
+  | !(std::path::Path::new host).is_dir () = Err "{host} is not a directory"
+  | url.is_none ()                         = Err "{host} is not a git repository with a remote the guest can clone (an https or ssh origin)"
+  | _                                      =
+    branch = ((l.branch.clone ()).ok_or ("a vm session needs a branch".to_string ()))?
+    work = (((work_of $ &info_path l)?).ok_or "{l.id}: the slot's share is not there yet")?
+    cloned_onto git host (&url.unwrap_or_default ()) (&branch) (&work) (&crate::dirs::guest_name host)
+
+-- `git ARGS` with a umask that leaves what it makes to the share's group
+-- (the guest) as well, and to nobody else.
+grouped : &str -> &[&str] -> Result () String
+grouped git args = rust
+  let out = std::process::Command::new("/bin/sh")
+      .args(["-c", "umask 007 && exec \"$@\"", "sh", git])
+      .args(args)
+      .env("GIT_TERMINAL_PROMPT", "0")
+      .stdin(std::process::Stdio::null())
+      .output()
+      .map_err(|e| format!("running {git}: {e}"))?;
+  if out.status.success() {
+      Ok(())
+  } else {
+      Err(format!("{git} {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim()))
+  }
+
+-- The share's `dirs`, made if it is not there, opened without following a
+-- link (the guest may have put anything in its place).
+dirs_of : &str -> Result std::os::fd::OwnedFd String
+dirs_of work = rust
+  use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+  let opened = |at: i32, name: &str| -> Result<OwnedFd, String> {
+      let c = std::ffi::CString::new(name).map_err(|_| format!("{name}: a NUL in a path"))?;
+      // SAFETY: openat(2) with a NUL-terminated path; the fd it returns is ours alone.
+      let fd = unsafe { libc::openat(at, c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
+      if fd < 0 {
+          return Err(format!("opening {name} (the share's, no link followed): {}", std::io::Error::last_os_error()));
+      }
+      // SAFETY: fd is a fresh descriptor nothing else owns.
+      Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+  };
+  let share = opened(libc::AT_FDCWD, work)?;
+  let name = std::ffi::CString::new(DIRS).map_err(|_| "a NUL in a path".to_string())?;
+  // SAFETY: mkdirat(2) with a NUL-terminated name, beneath a directory we hold open.
+  let made = unsafe { libc::mkdirat(share.as_raw_fd(), name.as_ptr(), 0o770) } == 0;
+  let dirs = opened(share.as_raw_fd(), DIRS)?;
+  if made {
+      // Ours: the share's group (the guest) may use it whatever the daemon's umask.
+      // SAFETY: fchmod(2) on a descriptor we own.
+      unsafe { libc::fchmod(dirs.as_raw_fd(), 0o2770) };
+  }
+  Ok(dirs)
+
+-- The clone, made beside the share and moved onto it under the first free
+-- name; what was made beside the share is gone afterwards, however it went.
+cloned_onto : &str -> &str -> &str -> &str -> &str -> &str -> Result String String
+cloned_onto git host url branch work name = rust
+  use std::os::fd::AsRawFd;
+  use std::os::unix::ffi::OsStrExt;
+  use std::os::unix::fs::DirBuilderExt;
+  static STAGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+  let dirs = dirs_of(work)?;
+  let slot = std::path::Path::new(work).parent().ok_or_else(|| format!("{work}: nothing beside the share"))?;
+  let n = STAGED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+  let stage = slot.join(format!(".vpilot-dir-{}-{n}", std::process::id()));
+  let _ = fs::remove_dir_all(&stage);
+  fs::DirBuilder::new().mode(0o700).create(&stage).map_err(|e| format!("{}: {e}", stage.display()))?;
+  let clone = stage.join("clone");
+  let at = clone.to_string_lossy().to_string();
+  let placed = grouped(git, &["clone", "-q", "--no-hardlinks", "--", host, &at])
+      .and_then(|_| grouped(git, &["-C", &at, "remote", "set-url", "origin", url]))
+      .and_then(|_| grouped(git, &["-C", &at, "checkout", "-q", "-B", branch]))
+      .and_then(|_| std::ffi::CString::new(clone.as_os_str().as_bytes()).map_err(|_| format!("{at}: a NUL in a path")))
+      .and_then(|from| {
+          (1..=NAMES_MAX)
+              .map(|i| if i == 1 { name.to_string() } else { format!("{name}-{i}") })
+              .find_map(|target| {
+                  let to = std::ffi::CString::new(target.as_str()).ok()?;
+                  // SAFETY: renameat2(2) with NUL-terminated names; RENAME_NOREPLACE
+                  // fails rather than replace (or follow) whatever is there.
+                  let moved = unsafe { libc::syscall(libc::SYS_renameat2, libc::AT_FDCWD, from.as_ptr(), dirs.as_raw_fd(), to.as_ptr(), libc::RENAME_NOREPLACE) };
+                  let e = std::io::Error::last_os_error();
+                  match (moved, e.raw_os_error()) {
+                      (0, _) => Some(Ok(format!("{GUEST_DIRS}/{target}"))),
+                      (_, Some(libc::EEXIST)) => None,
+                      _ => Some(Err(format!("moving the clone onto the share as {target}: {e}"))),
+                  }
+              })
+              .unwrap_or_else(|| Err(format!("{name}: the share has {NAMES_MAX} directories of that name already")))
+      });
+  let _ = fs::remove_dir_all(&stage);
+  placed
+
 -- vagent's microVMs.
 @derive Debug Clone
 pub data Vm
   pub vagent String
+  -- The git that clones a host directory for a guest.
+  pub git    String
 
 pub vm : String -> Vm
 vm vagent = Vm {
   vagent,
+  git = "git".to_string (),
 }
 
 vm_spawn : &Vm -> Launch -> Effect Term VpilotError HNil
@@ -386,6 +502,11 @@ instance Backend Vm
 
   release : &Self -> Launch -> Effect () Never HNil
   release _it l = released_settings l
+
+  shared : &Self -> Launch -> String -> Effect String VpilotError HNil
+  shared it l dir =
+    git = it.git.clone ()
+    suspend $ move \-> lifted $ (shared_vm (&git) (&l) (&dir)).map_err (\e -> Usage e)
 
 @cfg test
 sample : String -> Launch
@@ -703,4 +824,105 @@ test "a VM session's transcript is read off its share, and only off it"
   | _ = panic! \-> "the share's transcript was not read"
   refused = id_effect::testing::run_test ((vm ("vagent".to_string ())).transcript l ("/etc/passwd".to_string ()) 0)
   assert! \-> !(refused is id_effect::Exit::Success _)
+  -- A directory to add goes through the same checks as a session's own.
+  unshared = id_effect::testing::expect_exit_failure $ id_effect::testing::run_test ((vm ("vagent".to_string ())).shared (sample (d.to_string_lossy ().to_string ())) ("/nonexistent/dir".to_string ()))
+  assert_eq! \-> unshared.to_string () \-> "/nonexistent/dir is not a directory"
+  (fs::remove_dir_all $ &d).ok ()
+
+@cfg test
+git_in : &std::path::Path -> &[&str] -> ()
+git_in dir args = rust
+  let out = std::process::Command::new("git")
+      .arg("-C")
+      .arg(dir)
+      .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false"])
+      .args(args)
+      .output()
+      .expect("git");
+  assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr))
+
+-- A host repository with one commit and `origin`, a slot's share, and the
+-- session's launch (its --info naming the share): (repository, share, launch).
+@cfg test
+slot_with : &std::path::Path -> &str -> (String, std::path::PathBuf, Launch)
+slot_with d origin = rust
+  let repo = d.join("host/voltaic");
+  fs::create_dir_all(&repo).expect("repository");
+  git_in(&repo, &["init", "-q", "-b", "main"]);
+  fs::write(repo.join("a.txt"), "alpha\n").expect("a file");
+  git_in(&repo, &["add", "a.txt"]);
+  git_in(&repo, &["commit", "-q", "-m", "first"]);
+  if !origin.is_empty() {
+      git_in(&repo, &["remote", "add", "origin", origin]);
+  }
+  let work = d.join("slot/work");
+  fs::create_dir_all(&work).expect("share");
+  fs::create_dir_all(d.join("s")).expect("session dir");
+  fs::write(d.join("s/info.json"), serde_json::json!({"work": work.to_string_lossy()}).to_string()).expect("info");
+  let l = sample(d.join("s").to_string_lossy().to_string());
+  (repo.to_string_lossy().to_string(), work, l)
+
+@cfg test
+mode_of : &std::path::Path -> u32
+mode_of p = (std::os::unix::fs::PermissionsExt::mode (&((fs::metadata p).expect "meta").permissions ())) & 0o777
+
+-- Whether anything is left beside the share from a clone being made.
+@cfg test
+staged : &std::path::Path -> bool
+staged slot = ((fs::read_dir slot).expect "slot").any (\e -> (e.expect "entry").file_name () != "work")
+
+test "a host directory is the guest's as a private clone on the share: /work/dirs/NAME, on the session's branch, origin in https form"
+  d = scratch "shared"
+  (repo, work, l) = slot_with (&d) "git@github.com:Industrial/voltaic.git"
+  assert_eq! \-> shared_vm "git" (&l) (&repo) \-> Ok ("/work/dirs/voltaic".to_string ())
+  clone = work.join "dirs/voltaic"
+  assert_eq! \-> (fs::read_to_string (clone.join "a.txt")).ok () \-> Some ("alpha\n".to_string ())
+  -- A copy on the session's branch; its origin the https URL, never the host's path.
+  assert_eq! \-> (fs::read_to_string (clone.join ".git/HEAD")).ok () \-> Some ("ref: refs/heads/probe\n".to_string ())
+  assert_eq! \-> origin_of (&clone.to_string_lossy ()) \-> Some ("https://github.com/Industrial/voltaic.git".to_string ())
+  assert! \-> !((fs::read_to_string (clone.join ".git/config")).expect "config").contains (repo.as_str ())
+  -- The share's group (the guest) reads and writes it; nobody else does.
+  assert_eq! \-> mode_of (&clone) & 0o077 \-> 0o070
+  assert_eq! \-> mode_of (&clone.join "a.txt") & 0o077 \-> 0o060
+  assert_eq! \-> mode_of (&clone.join ".git") & 0o077 \-> 0o070
+  -- The host repository is only read: no writable mount, nothing of the guest's in it.
+  assert_eq! \-> origin_of (&repo) \-> Some ("git@github.com:Industrial/voltaic.git".to_string ())
+  assert! \-> !staged (&d.join "slot")
+  -- The same directory again (or another of that name) gets a name of its own.
+  assert_eq! \-> shared_vm "git" (&l) (&repo) \-> Ok ("/work/dirs/voltaic-2".to_string ())
+  assert! \-> (work.join "dirs/voltaic-2/a.txt").is_file ()
+  (fs::remove_dir_all $ &d).ok ()
+
+test "a directory the guest cannot clone is refused, and nothing is made on the share"
+  d = scratch "unshared"
+  (repo, work, l) = slot_with (&d) ""
+  missing = (d.join "host/nowhere").to_string_lossy ().to_string ()
+  assert! \-> ((shared_vm "git" (&l) (&missing)).expect_err "no directory").ends_with "is not a directory"
+  -- A repository with no remote, one whose origin is a path, and a directory that is no repository.
+  no_remote = (shared_vm "git" (&l) (&repo)).expect_err "no remote"
+  assert! \-> no_remote.starts_with (repo.as_str ()) && no_remote.contains "is not a git repository with a remote the guest can clone"
+  git_in (std::path::Path::new (&repo)) (&["remote", "add", "origin", "/srv/git/voltaic"])
+  assert! \-> ((shared_vm "git" (&l) (&repo)).expect_err "a path origin").contains "a remote the guest can clone"
+  plain = (d.join "host").to_string_lossy ().to_string ()
+  assert! \-> ((shared_vm "git" (&l) (&plain)).expect_err "no repository").contains "is not a git repository"
+  assert! \-> !(work.join "dirs").exists () && !staged (&d.join "slot")
+  -- A slot that is not up yet has no share to clone into.
+  (fs::remove_file (d.join "s/info.json")).expect "rm"
+  git_in (std::path::Path::new (&repo)) (&["remote", "set-url", "origin", "https://github.com/o/voltaic"])
+  assert! \-> ((shared_vm "git" (&l) (&repo)).expect_err "no share yet").contains "share"
+  (fs::remove_dir_all $ &d).ok ()
+
+test "the share is the guest's: a link where /work/dirs should be is not followed, and a clone that fails leaves nothing"
+  d = scratch "shared-link"
+  (repo, work, l) = slot_with (&d) "https://github.com/o/voltaic"
+  (fs::create_dir_all (d.join "secret")).expect "mkdir"
+  (std::os::unix::fs::symlink (d.join "secret") (work.join "dirs")).expect "symlink"
+  assert! \-> (shared_vm "git" (&l) (&repo)).is_err ()
+  assert_eq! \-> ((fs::read_dir (d.join "secret")).expect "secret").count () \-> 0
+  assert! \-> !staged (&d.join "slot")
+  (fs::remove_file (work.join "dirs")).expect "rm"
+  -- No git: said, and neither a half clone on the share nor one beside it.
+  failed = (shared_vm "/nonexistent/git" (&l) (&repo)).expect_err "no git"
+  assert! \-> failed.contains "/nonexistent/git"
+  assert! \-> !(work.join "dirs/voltaic").exists () && !staged (&d.join "slot")
   (fs::remove_dir_all $ &d).ok ()
