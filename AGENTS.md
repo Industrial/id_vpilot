@@ -60,6 +60,7 @@ devenv shell -- check-nix   # alejandra, nix flake check (package with tests, VM
 devenv test                 # both: the CI gate
 devenv shell -- bdd         # the scenarios (CI job `bdd`): report, coverage; fails on FAIL or XPASS
 devenv shell -- bdd ARGS    # id_vbdd's `vbdd ARGS`: run --filter ID, coverage, tree, change new SLUG
+devenv shell -- ci          # every job of .github/workflows/ci.yml, in order: run it before a push
 ```
 
 The BDD tree is id_vbdd's ([Industrial/id_vbdd](https://github.com/Industrial/id_vbdd), a
