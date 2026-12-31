@@ -126,6 +126,46 @@ gate), each candidate's `tried_in`, `gate_passed` and `diff_lines`, and the
 winner as the run's `picked`, so vatlas shows them (API: `{"op":"tried",…}`).
 VM candidates (`--slot`) are not supported yet (#65).
 
+## Added directories
+
+```sh
+vpilot add-dir v1 ~/src/other      # {"ok":true,"id":"v1","dir":"/home/op/src/other","path":"/home/op/src/other"}
+```
+
+`add-dir ID PATH` gives a running session another directory, with Claude
+Code's own `/add-dir`. `PATH` is always a directory of the daemon's host (`~`
+is the daemon's home). What is typed into the session is the path the
+*session* has it at:
+
+- a host session: the directory itself (its real path, links resolved);
+- a VM session: a clone of the directory's repository on the guest's share,
+  `/work/dirs/NAME` (`NAME` the directory's name; `NAME-2`, … when taken), on
+  the session's branch, its `origin` the https form of the host repository's.
+  It is a copy, as `/work/repo` is: changes come back by push; the host's
+  directory is never mounted. vagent runs no command in a guest that is up,
+  so the daemon makes the clone: beside the share (where the guest cannot
+  reach), then moved onto it whole, without following or replacing anything
+  the guest put there. A directory that is no repository with an https or
+  ssh `origin` is refused, and nothing is typed.
+
+Claude Code (2.1.330) asks about a directory it can add ("Add directory to
+workspace"); vpilot takes "Yes, for this session" (a `dialog_answered` fact,
+`add-dir`). No hook fires for a local command, so the transcript is what
+confirms it: vpilot reads it until Claude Code's line about the directory is
+there (`Added PATH as a working directory …`, or why not: `Path PATH was not
+found.`). Only then is the directory the session's:
+
+- `list` gives each session `added_dirs` (`[{"dir": the host's, "path": the
+  session's}]`) and `dir_refused` (`{"at_ms","dir","reason"}`, the last add
+  Claude Code refused, in its words; null after the next `add-dir`);
+- the facts `dirs_added` (`dirs`: all of them) and `dir_refused` (`dir`,
+  `reason`), and on the graph's `Session` `added_dirs` (one line a directory,
+  `HOST_DIR<tab>PATH`) and `dir_refused` (`AT_MS<tab>HOST_DIR<tab>REASON`),
+  both in `vpilot graph sessions`.
+
+A directory asked for while a turn runs is queued like a prompt; one asked
+for again while it is being added is refused; one never answered within two
+minutes is refused, saying so.
 ## API
 
 Newline-delimited JSON on a Unix socket, `$XDG_RUNTIME_DIR/vpilot/api.sock`
@@ -140,6 +180,7 @@ line back, or, for `watch`, one line per event until the session ends.
 | `{"op":"send","id":I,"text":T}` | `{"ok":true,"id"}` when `idle`; `{"ok":true,"id","queued":N}` while a turn runs or waits for a permission: held, and typed when the input box is back (a `Pending` in the graph); refused otherwise |
 | `{"op":"input","id":I,"text":T,"attachments":[PATH…]?}` | as `send`, each path added as an `@PATH` mention (Claude Code attaches files and images that way) |
 | `{"op":"tried","id":I,"run":R,"task":T?,"gate":G?,"passed":B?,"diff":N?,"picked":B?}` | a best-of verdict on a running session, for the graph (`best-of` sends it) |
+| `{"op":"add-dir","id":I,"path":P}` | `{"ok":true,"id","dir","path"}`: `P` is a directory of the daemon's host (`dir`: it, absolute), `path` where the session has it; `"queued":N` while a turn runs, `"added":true` when the session has it already; see *Added directories* (0.12) |
 | `{"op":"interrupt","id":I}` | `{"ok":true,"id"}`: Esc; the turn ends as `interrupted` (refused with no turn running) |
 | `{"op":"answer","id":I,"allow":true\|false,"always":true?,"reason":R?}` | `{"ok":true,"id","allow","always"?,"reason"?}`: a permission prompt, or the MCP dialog (allow Enter, deny Esc); refused with neither up. On a permission prompt, `always` takes its "Yes, and always allow …" / "Yes, and don't ask again …" option (straight or curly apostrophe, with or without `for:`) and `reason` (with `allow:false`) its "No", amended (Tab) with the reason: Claude gets it as the tool's result and the turn goes on. The keys are read off the prompt as drawn (`vpilot ls` lists its `options`); refused when it has no such option |
 | `{"op":"keys","id":I,"keys":K}` | `{"ok":true,"id"}`: `K` is written as it is (the CLI turns the names below into bytes) |

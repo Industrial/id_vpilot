@@ -27,7 +27,7 @@
 --   in `ls` and in the graph. A refusal is `dir_refused`, in Claude Code's
 --   words (`dir_refused` in `ls` and in the graph).
 
-import id_vbdd::change::{Change, adds, proposed}
+import id_vbdd::change::{Change, adds, implemented}
 
 pub change : Change
-change = adds (proposed "0303-add-dir" "add-dir: a host directory added to a running session, a VM's as a clone on its share, confirmed by Claude Code's own word" "A VM session was typed the host's path, which its guest does not have, and an add Claude Code refused still counted as added: nothing read what Claude Code answered") (&["dirs/add/added", "dirs/add/not-found", "dirs/add/no-directory"])
+change = adds (implemented "0303-add-dir" "add-dir: a host directory added to a running session, a VM's as a clone on its share, confirmed by Claude Code's own word" "A VM session was typed the host's path, which its guest does not have, and an add Claude Code refused still counted as added: nothing read what Claude Code answered") (&["dirs/add/added", "dirs/add/not-found", "dirs/add/no-directory"])

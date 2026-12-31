@@ -42,7 +42,8 @@ not_found =
     act (&["cli.add-dir", "api.add-dir", "graph.dir_refused"]) (&["add-dir", "$S", "$WORK/other"]),
     played (contains "\"kind\":\"dir_refused\""),
     played (contains "/other was not found."),
-    facts (&["sessions"]) (lacks "/other\\t"),
+    facts (&["sessions"]) (contains "/other\\tPath "),
+    facts (&["sessions"]) (lacks "/other\\t/"),
     played (lacks "mismatch"),
     act (&["cli.stop", "api.stop@idle"]) (&["stop", "$S"]),
   ].to_vec ()

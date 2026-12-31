@@ -13,6 +13,9 @@
 --                      part_of Host (for good), dir, backend, ended (the reason)
 --                      permission_mode, model, effort (from the transcript; one open each)
 --                      dialog (a start-up dialog answered: `mcp: rejected by policy`; one per dialog)
+--                      added_dirs (the directories added since it started, `add-dir`: one line
+--                      each, `HOST_DIR<tab>PATH_IN_THE_SESSION`; one open)
+--                      dir_refused (the last add Claude Code refused: `AT_MS<tab>HOST_DIR<tab>WHY`)
 --                      runs_on Host     (open while the session lives; `via`: the backend)
 --                      runs_in Slot     (a VM session; open while it lives)
 --                      on_branch Branch
@@ -183,6 +186,8 @@ session_predicates = [
   spec "edits" "Turn" "kind:Turn" true,
   spec "retries" "Turn" "kind:Turn" true,
   spec "dialog" "Session" "str" false,
+  spec "added_dirs" "Session" "str" true,
+  spec "dir_refused" "Session" "str" true,
   spec "task" "BestOf" "str" true,
   spec "task_ref" "BestOf" "str" true,
   spec "gate" "BestOf" "str" true,
@@ -314,6 +319,8 @@ plan_in known host s =
   | f is Fact::Tried run task gate passed diff = tried known (&me) run task gate (*passed) (*diff)
   | f is Fact::Picked run                     = picked known (&me) run
   | f is Fact::ModeSet mode                   = replaced known (&"{me}/mode") (&me) "permission_mode" (text mode)
+  | f is Fact::DirsAdded dirs                 = replaced known (&"{me}/added_dirs") (&me) "added_dirs" (text (&dirs_text dirs))
+  | f is Fact::DirRefused dir reason          = replaced known (&"{me}/dir_refused") (&me) "dir_refused" (text (&"{s.at_ms}\t{dir}\t{reason}"))
   | f is Fact::ModelSet model effort          = [replaced known (&"{me}/model") (&me) "model" (text model), replaced known (&"{me}/effort") (&me) "effort" (text effort)].concat ()
   | _                                        = Vec::new ()
 
@@ -760,6 +767,11 @@ spawned known me id agent =
 -- A one-valued statement that changes: the open one ended, the new one said.
 replaced : &BTreeSet String -> &str -> &str -> &str -> Obj -> Vec Op
 replaced known st subject pred o = [closed known st, [named st subject pred o].to_vec ()].concat ()
+
+-- A session's added directories as one value: a line each, the host's
+-- directory, a tab, the path the session has it at.
+pub dirs_text : &[(String, String)] -> String
+dirs_text dirs = ((dirs.iter ().map (\d -> "{d.0}\t{d.1}")).collect () : Vec String).join "\n"
 
 -- A start-up dialog answered (#49): `NAME: HOW by BY` on the Session, once
 -- per dialog (a dialog answered again, as MCP's after the imports one is, says nothing new).
@@ -1361,3 +1373,18 @@ test "a host sample needs no session: the Host is made once, each figure one ope
 test "every figure of the host is a predicate of the Host: a string, one open at a time"
   ps = predicates ()
   assert! \-> (crate::sysinfo::PROPS.iter ()).all (\name -> (ps.iter ()).any (\p -> p.name == *name && p.domain == "Host" && p.range == "str" && p.one))
+
+test "a session's added directories: the whole list as one open value; the last refusal with its time"
+  one = ("/data/voltaic".to_string (), "/work/dirs/voltaic".to_string ())
+  two = ("/home/op/notes".to_string (), "/work/dirs/notes".to_string ())
+  facts = [
+    at 1 (Fact::SessionStarted ("/w".to_string ()) ("vm".to_string ()) None None None),
+    at 2 (Fact::DirsAdded ([one.clone ()].to_vec ())),
+    at 3 (Fact::DirsAdded ([one, two].to_vec ())),
+    at 4 (Fact::DirRefused ("/data/gone".to_string ()) ("Path /work/dirs/gone was not found.".to_string ())),
+  ].to_vec ()
+  (plans, _) = replay facts
+  assert_eq! \-> plans[1] \-> [named "s:v1/added_dirs" "s:v1" "added_dirs" (text "/data/voltaic\t/work/dirs/voltaic")].to_vec ()
+  assert_eq! \-> plans[2] \-> [Op::End ("s:v1/added_dirs".to_string ()), Op::Forget ("s:v1/added_dirs".to_string ()), named "s:v1/added_dirs" "s:v1" "added_dirs" (text "/data/voltaic\t/work/dirs/voltaic\n/home/op/notes\t/work/dirs/notes")].to_vec ()
+  assert_eq! \-> plans[3] \-> [named "s:v1/dir_refused" "s:v1" "dir_refused" (text "4\t/data/gone\tPath /work/dirs/gone was not found.")].to_vec ()
+  assert! \-> (predicates ()).iter ().any (\p -> p.name == "added_dirs" && p.domain == "Session" && p.one)

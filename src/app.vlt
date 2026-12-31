@@ -46,6 +46,7 @@ daemon_for o exe graph =
     state_dir = o.state_dir.clone (),
     policy = default_policy (),
     host = crate::cli::host_of (&o),
+    home = (std::env::var "HOME").unwrap_or_default (),
   }
   facts = facts_for (&o.facts) graph
   backends = [BackendTool (Arc::new (host (o.state_dir.clone ()) ("git".to_string ()))), BackendTool (Arc::new (vm (o.vagent.clone ())))].to_vec ()
