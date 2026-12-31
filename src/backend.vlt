@@ -54,6 +54,7 @@ pub class Backend
   transcript : &Self -> Launch -> String -> usize -> Effect (Vec String, usize) VpilotError HNil
   hooks : &Self -> Launch -> usize -> Effect (Option (Vec String, usize)) VpilotError HNil
   release : &Self -> Launch -> Effect () Never HNil
+  shared : &Self -> Launch -> String -> Effect String VpilotError HNil
 
 -- name: what `start --backend` calls it.
 -- prepare: the session's workspace (a git worktree for a branch) and settings
@@ -65,6 +66,9 @@ pub class Backend
 --   daemon's hook socket themselves.
 -- release: whatever prepare made that is the session's alone (the settings),
 --   however the session ended. A worktree is the operator's work and stays.
+-- shared: a directory of the host's made the running session's to add
+--   (`add-dir`): the path the session has it at. On the host that is the
+--   directory itself; a VM gets a clone of it on its share.
 
 pub newtype BackendTool = BackendTool (pub Arc (dyn Backend + Send + Sync))
 
@@ -149,6 +153,16 @@ transcript (it Host) _l path offset = suspend $ move \-> lifted $ (read_from (&p
 hooks (it Host) _l _offset = succeed None
 
 release (it Host) l = released_settings l
+
+shared (it Host) _l dir = suspend $ move \-> lifted $ (host_dir dir).map_err (\e -> Usage e)
+
+-- A directory of this machine's, for a session on it: itself, by its real
+-- path (links resolved: the path Claude Code answers about).
+pub host_dir : String -> Result String String
+host_dir dir =
+  real = (fs::canonicalize (&dir)).map (\p -> p.to_string_lossy ().to_string ())
+  | (std::path::Path::new (&dir)).is_dir () && real is Ok path = Ok path
+  | _                                                         = Err "{dir} is not a directory"
 
 -- The settings' directory (and whatever else the session kept there), removed.
 pub released_settings : Launch -> Effect () Never HNil
@@ -354,6 +368,13 @@ hooks (it Scripted) _l offset =
   | _ = succeed None
 
 release (it Scripted) _l = succeed (())
+
+-- As the VM backend would have it (`vm`): under the guest's /work/dirs. A
+-- directory named `norepo` is one no guest could clone.
+shared (it Scripted) _l dir =
+  | dir.ends_with "/norepo" = fail $ Usage "{dir} is not a git repository with a remote the guest can clone"
+  | it.named == "vm"        = succeed "/work/dirs/{crate::dirs::guest_name (&dir)}"
+  | _                       = succeed dir
 
 test "a transcript is read in complete lines from an offset"
   dir = (std::env::temp_dir ()).join "vpilot-transcript-{std::process::id ()}"
