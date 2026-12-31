@@ -1710,7 +1710,7 @@ dependencies = [
 
 [[package]]
 name = "id_vpilot"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "axum",
  "id_effect",
