@@ -23,7 +23,8 @@
 -- A transaction that fails is said on stderr and dropped: the session goes on.
 -- At start the keys of the host, slots, repositories and branches already in
 -- the graph are found again, and edges a previous daemon left open (it was
--- killed) are closed.
+-- killed) are closed; so are the host's figures (`sys.*`) it said last: they
+-- are said anew by this daemon's first sample.
 
 import std::collections::{BTreeSet, HashMap}
 import std::sync::Arc
@@ -288,6 +289,11 @@ recovered graph host blobs = rust
       });
   }
   let q_open = Query::find([v("st"), v("pred"), v("s")]).when(kind(v("s"), "Session")).when(edge_as(v("st"), v("s"), v("pred"), v("_o")));
+  // The host's figures (`sys.*`) a previous daemon left open: they were of its last sample.
+  let q_figures = Query::find([v("st"), v("pred")])
+      .when(kind(v("h"), "Host"))
+      .when(edge(v("h"), "name", Value::Str(host.clone())))
+      .when(edge_as(v("st"), v("h"), v("pred"), v("_o")));
   let g = graph.clone();
   graph
       .query(q_host)
@@ -295,9 +301,10 @@ recovered graph host blobs = rust
       .zip(graph.query(q_repo))
       .zip(graph.query(q_branch))
       .zip(graph.query(q_open))
+      .zip(graph.query(q_figures))
       .map_err(|e| Io(format!("reading the graph: {e}")))
       .zip(things)
-      .flat_map(move |(((((hosts, slots), repos), branches), open), shared)| {
+      .flat_map(move |((((((hosts, slots), repos), branches), open), figures), shared)| {
           let text = |d: &Datum| match d {
               Datum::Value(Value::Str(s)) => Some(s.clone()),
               Datum::Value(Value::Int(n)) => Some(n.to_string()),
@@ -342,6 +349,13 @@ recovered graph host blobs = rust
               if pred == "runs_on" {
                   if let Some(s) = reference(&r.0[2]) {
                       stale.assert(s, "ended", "daemon_stopped");
+                  }
+              }
+          }
+          for r in &figures.rows {
+              if text(&r.0[1]).is_some_and(|p| p.starts_with("sys.")) {
+                  if let Some(st) = reference(&r.0[0]) {
+                      stale.retract(st.id().clone());
                   }
               }
           }
@@ -950,6 +964,56 @@ test "a graph a killed daemon left is found again, and what it left open is clos
     assert_eq! \-> ended \-> ["\"daemon_stopped\"".to_string ()].to_vec ()
     assert! \-> had_host
   | got is other = panic! \-> "the reopened graph: {other | ?}"
+
+-- The host's figures in a graph: two samples (one figure changed, one gone,
+-- one kept), read now and as of the first, then the graph opened again.
+@cfg test
+host_figures : String -> Effect (Vec String, Vec String, Vec String, Vec String, Vec String) VpilotError HNil
+host_figures dir = rust
+  use id_effect_graph::{AsOf, Query, Timestamp, edge, kind, v};
+  let sample = |at: u64, set: &[(&str, &str)], gone: &[&str]| Stamped {
+      session: String::new(),
+      at_ms: at,
+      agent: String::new(),
+      fact: Fact::HostSampled(set.iter().map(|(k, x)| (k.to_string(), x.to_string())).collect(), gone.iter().map(|k| k.to_string()).collect()),
+  };
+  let figure = |name: &str| Query::find([v("x")]).when(kind(v("h"), "Host")).when(edge(v("h"), "name", "drakkar")).when(edge(v("h"), name, v("x")));
+  let d2 = dir.clone();
+  graph_facts(dir, "drakkar".to_string()).flat_map(move |g| {
+      let graph = g.graph.clone();
+      let facts = vec![
+          sample(1000, &[("sys.load1", "0.52"), ("sys.cpu", "1.0"), ("sys.mem_total", "1024")], &[]),
+          sample(3000, &[("sys.load1", "0.60")], &["sys.cpu"]),
+      ];
+      published(g, facts).widen().flat_map(move |_| {
+          let (g1, g2, g3) = (graph.clone(), graph.clone(), graph.clone());
+          let (load, cpu, mem) = (figure("sys.load1"), figure("sys.cpu"), figure("sys.mem_total"));
+          let earlier = load.clone().as_of(AsOf::valid_at(Timestamp(2000)));
+          let again = mem.clone();
+          rows_of(graph, load).flat_map(move |now| {
+              rows_of(g1, earlier).flat_map(move |before| {
+                  rows_of(g2, cpu).flat_map(move |cpu| {
+                      rows_of(g3, mem).flat_map(move |mem| {
+                          graph_facts(d2, "drakkar".to_string()).flat_map(move |opened| rows_of(opened.graph.clone(), again).map(move |after| (now, before, cpu, mem, after)))
+                      })
+                  })
+              })
+          })
+      })
+  })
+
+test "the host's figures in the graph: one open value each, the earlier one in its time, a gone one closed; a daemon starting again closes the last one's"
+  dir = (std::env::temp_dir ()).join "vpilot-figures-{std::process::id ()}"
+  (std::fs::remove_dir_all $ &dir).ok ()
+  got = id_effect::testing::run_test (host_figures (dir.to_string_lossy ().to_string ()))
+  (std::fs::remove_dir_all $ &dir).ok ()
+  | got is id_effect::Exit::Success (now, before, cpu, mem, after) =
+    assert_eq! \-> now \-> ["\"0.60\"".to_string ()].to_vec ()
+    assert_eq! \-> before \-> ["\"0.52\"".to_string ()].to_vec ()
+    assert! \-> cpu.is_empty ()
+    assert_eq! \-> mem \-> ["\"1024\"".to_string ()].to_vec ()
+    assert! \-> after.is_empty ()
+  | got is other = panic! \-> "the host's figures: {other | ?}"
 
 -- The Graph service on loopback: the token's bearer queries the daemon's
 -- sessions, watches them, and resumes after its last cursor; a wrong token
