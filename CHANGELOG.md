@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.12.0
+
+### Features
+
+- feat: add-dir, a host directory added to a running session, confirmed by Claude Code (#80) (03faef9)
+
 ## 0.11.1
 
 ### Fixes and other changes
