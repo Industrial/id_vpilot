@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.11.0
+
+### Features
+
+- feat: the host's figures: sysinfo, the fact HostSampled and the graph's host_sampled (#75) (8d002ec)
+
 ## 0.10.3
 
 ### Fixes and other changes
