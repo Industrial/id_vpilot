@@ -29,8 +29,8 @@ build = "build.rs"
 
 [dependencies]
 # One id_effect version per build (types do not unify across versions): pinned exactly.
-id_effect = "=0.13.0"
-id_effect_cli = "=0.13.0"
+id_effect = "=0.14.0"
+id_effect_cli = "=0.14.0"
 # The reactor id_effect's runtime already runs on: Unix sockets and the PTY's async I/O.
 tokio = { version = "1", features = ["net", "io-util", "sync", "time"] }
 # The terminal: a PTY with the child on its other end, and a screen model of what it shows.
@@ -79,7 +79,7 @@ id_effect_cli = { git = "https://github.com/Industrial/id_effect", rev = "69ed69
 [dev-dependencies.id_vbdd]
 git = "https://github.com/Industrial/id_vbdd"
 # 0.2.0: a factory's patience.
-tag = "v0.2.0"
+tag = "v0.3.1"
 
 # The scenario runner, `cargo test --test vbdd [-- vbdd ARGS]` (spec/suite.vlt): its own main.
 [[test]]

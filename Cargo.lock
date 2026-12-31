@@ -1443,11 +1443,27 @@ source = "git+https://github.com/Industrial/id_effect?rev=69ed6993aac902f680fa10
 dependencies = [
  "flume 0.12.0",
  "futures",
- "id_effect_macro",
- "id_effect_proc_macro",
+ "id_effect_macro 0.13.0",
+ "id_effect_proc_macro 0.13.0",
  "jiff",
  "rayon",
  "serde_json",
+ "sysinfo",
+ "tokio",
+]
+
+[[package]]
+name = "id_effect"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d8f2a76e74c3595746342026f08925c8d9ce4c330227bf8248f8a0c2f3fde6f1"
+dependencies = [
+ "flume 0.12.0",
+ "futures",
+ "id_effect_macro 0.14.0",
+ "id_effect_proc_macro 0.14.0",
+ "jiff",
+ "rayon",
  "sysinfo",
  "tokio",
 ]
@@ -1458,7 +1474,7 @@ version = "0.13.0"
 source = "git+https://github.com/Industrial/id_effect?rev=69ed6993aac902f680fa10801408478bf3c19f82#69ed6993aac902f680fa10801408478bf3c19f82"
 dependencies = [
  "axum",
- "id_effect",
+ "id_effect 0.13.0",
  "id_effect_axum",
  "serde",
  "serde_json",
@@ -1481,7 +1497,7 @@ dependencies = [
  "httpdate",
  "hyper",
  "hyper-util",
- "id_effect",
+ "id_effect 0.13.0",
  "id_effect_config",
  "id_effect_platform",
  "id_effect_resilience",
@@ -1501,11 +1517,12 @@ dependencies = [
 
 [[package]]
 name = "id_effect_cli"
-version = "0.13.0"
-source = "git+https://github.com/Industrial/id_effect?rev=69ed6993aac902f680fa10801408478bf3c19f82#69ed6993aac902f680fa10801408478bf3c19f82"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7acdc2b78b3813b425e3d9e119d866a58c565dbfe05d83413120cf3768577035"
 dependencies = [
  "clap",
- "id_effect",
+ "id_effect 0.14.0",
  "tokio",
 ]
 
@@ -1515,7 +1532,7 @@ version = "0.13.0"
 source = "git+https://github.com/Industrial/id_effect?rev=69ed6993aac902f680fa10801408478bf3c19f82#69ed6993aac902f680fa10801408478bf3c19f82"
 dependencies = [
  "figment",
- "id_effect",
+ "id_effect 0.13.0",
  "pear",
  "serde",
  "subtle",
@@ -1528,7 +1545,7 @@ name = "id_effect_events"
 version = "0.13.0"
 source = "git+https://github.com/Industrial/id_effect?rev=69ed6993aac902f680fa10801408478bf3c19f82#69ed6993aac902f680fa10801408478bf3c19f82"
 dependencies = [
- "id_effect",
+ "id_effect 0.13.0",
  "id_effect_sql",
  "serde",
  "serde_json",
@@ -1541,7 +1558,7 @@ name = "id_effect_graph"
 version = "0.13.0"
 source = "git+https://github.com/Industrial/id_effect?rev=69ed6993aac902f680fa10801408478bf3c19f82#69ed6993aac902f680fa10801408478bf3c19f82"
 dependencies = [
- "id_effect",
+ "id_effect 0.13.0",
  "id_effect_authz",
  "id_effect_events",
  "id_effect_rpc",
@@ -1557,6 +1574,12 @@ version = "0.13.0"
 source = "git+https://github.com/Industrial/id_effect?rev=69ed6993aac902f680fa10801408478bf3c19f82#69ed6993aac902f680fa10801408478bf3c19f82"
 
 [[package]]
+name = "id_effect_macro"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "92bbd946747f454752b49597de65f9741e56c01bb8b47b623c4a374ea4212b24"
+
+[[package]]
 name = "id_effect_node"
 version = "0.13.0"
 source = "git+https://github.com/Industrial/id_effect?rev=69ed6993aac902f680fa10801408478bf3c19f82#69ed6993aac902f680fa10801408478bf3c19f82"
@@ -1566,7 +1589,7 @@ dependencies = [
  "flume 0.11.1",
  "foca",
  "hmac",
- "id_effect",
+ "id_effect 0.13.0",
  "id_effect_platform",
  "id_effect_process",
  "postcard",
@@ -1587,7 +1610,7 @@ source = "git+https://github.com/Industrial/id_effect?rev=69ed6993aac902f680fa10
 dependencies = [
  "bytes",
  "http",
- "id_effect",
+ "id_effect 0.13.0",
  "quinn",
  "quinn-proto",
  "rcgen",
@@ -1615,11 +1638,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "id_effect_proc_macro"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5da06095bf68f5ce2c2631f33855521020118dd0d69250bced38bde72f0f0c73"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "id_effect_process"
 version = "0.13.0"
 source = "git+https://github.com/Industrial/id_effect?rev=69ed6993aac902f680fa10801408478bf3c19f82#69ed6993aac902f680fa10801408478bf3c19f82"
 dependencies = [
- "id_effect",
+ "id_effect 0.13.0",
 ]
 
 [[package]]
@@ -1627,7 +1661,7 @@ name = "id_effect_resilience"
 version = "0.13.0"
 source = "git+https://github.com/Industrial/id_effect?rev=69ed6993aac902f680fa10801408478bf3c19f82#69ed6993aac902f680fa10801408478bf3c19f82"
 dependencies = [
- "id_effect",
+ "id_effect 0.13.0",
 ]
 
 [[package]]
@@ -1640,7 +1674,7 @@ dependencies = [
  "futures-util",
  "http",
  "http-body-util",
- "id_effect",
+ "id_effect 0.13.0",
  "id_effect_axum",
  "id_effect_config",
  "id_effect_node",
@@ -1678,8 +1712,8 @@ name = "id_effect_sql"
 version = "0.13.0"
 source = "git+https://github.com/Industrial/id_effect?rev=69ed6993aac902f680fa10801408478bf3c19f82#69ed6993aac902f680fa10801408478bf3c19f82"
 dependencies = [
- "id_effect",
- "id_effect_proc_macro",
+ "id_effect 0.13.0",
+ "id_effect_proc_macro 0.13.0",
  "jiff",
  "rust_decimal",
  "serde",
@@ -1692,16 +1726,16 @@ name = "id_effect_tokio"
 version = "0.13.0"
 source = "git+https://github.com/Industrial/id_effect?rev=69ed6993aac902f680fa10801408478bf3c19f82#69ed6993aac902f680fa10801408478bf3c19f82"
 dependencies = [
- "id_effect",
+ "id_effect 0.13.0",
  "tokio",
 ]
 
 [[package]]
 name = "id_vbdd"
-version = "0.2.0"
-source = "git+https://github.com/Industrial/id_vbdd?tag=v0.2.0#6e413dfd4344aee5d46a2ec98779dd347c78e4aa"
+version = "0.3.1"
+source = "git+https://github.com/Industrial/id_vbdd?tag=v0.3.1#0e99f40c230e63916f765afb1a2756ccf49b0d1b"
 dependencies = [
- "id_effect",
+ "id_effect 0.14.0",
  "id_effect_cli",
  "serde_json",
  "voltaic-diag",
@@ -1713,7 +1747,7 @@ name = "id_vpilot"
 version = "0.10.0"
 dependencies = [
  "axum",
- "id_effect",
+ "id_effect 0.14.0",
  "id_effect_authz",
  "id_effect_axum",
  "id_effect_cli",
@@ -4303,3 +4337,8 @@ name = "zmij"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
+
+[[patch.unused]]
+name = "id_effect_cli"
+version = "0.13.0"
+source = "git+https://github.com/Industrial/id_effect?rev=69ed6993aac902f680fa10801408478bf3c19f82#69ed6993aac902f680fa10801408478bf3c19f82"
