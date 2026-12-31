@@ -1,0 +1,763 @@
+-- The host's own figures: load, CPU, memory, disk, IO, network, uptime.
+--
+-- Pure parsers over the text of the kernel's files (`load_of`, `cpu_of`,
+-- `cores_of`, `mem_of`, `io_of`, `net_of`, `uptime_of`, `mount_of`), one
+-- `Reading` of them all through the `Probe` capability (files, directories,
+-- statvfs, the clock, $HOME: `HostProbe` is this machine, `FakeProbe` is in
+-- memory), and the figures two readings make (`props_of`): the rates (CPU
+-- busy, IO and network bytes per second) come from the reading before and
+-- the time between the two.
+--
+-- The figures are the `sys.*` properties of `PROPS`, every value a string:
+--
+--   sys.at                              the reading's time, ms since the epoch
+--   sys.cores                           logical CPUs (the cpuN lines of /proc/stat)
+--   sys.load1, sys.load5, sys.load15    /proc/loadavg, two decimals
+--   sys.cpu                             busy % since the reading before, one decimal
+--                                       (busy = total - idle - iowait, /proc/stat)
+--   sys.mem_used, sys.mem_total         bytes; used = MemTotal - MemAvailable
+--   sys.swap_used, sys.swap_total       bytes; used = SwapTotal - SwapFree
+--   sys.disk_used, sys.disk_total       bytes of the filesystem holding $HOME (statvfs)
+--   sys.disk_mount                      its mount point (/proc/self/mounts)
+--   sys.io_read, sys.io_write           bytes/second since the reading before, whole
+--                                       disks only (/proc/diskstats rows named in
+--                                       /sys/block, less loop*, ram*, zram*, dm-*, md*)
+--   sys.net_rx, sys.net_tx              bytes/second since the reading before, over the
+--                                       interfaces with /sys/class/net/IF/device (no lo,
+--                                       no virtual ones)
+--   sys.uptime                          seconds
+--
+-- A figure that cannot be read is left out. The first reading has no rates.
+-- A counter that went back (a wrap, a reset, a device gone) or no time
+-- between two readings gives no rate, never a negative or a made-up one.
+--
+-- `Sampler` keeps the reading before and the figures said last: `sampled`
+-- is one sample's figures, `changed` only what differs from the sample
+-- before (and what is no longer read).
+
+import std::collections::{BTreeMap, BTreeSet}
+import std::sync::atomic::{AtomicU64, Ordering}
+import std::sync::{Arc, Mutex}
+
+import id_effect::{Effect, HNil, Never, succeed, suspend}
+
+-- Every figure's name, in the order `props_of` gives them.
+pub const PROPS : [&str; 18] = [
+  "sys.at", "sys.cores", "sys.load1", "sys.load5", "sys.load15", "sys.cpu",
+  "sys.mem_used", "sys.mem_total", "sys.swap_used", "sys.swap_total",
+  "sys.disk_used", "sys.disk_total", "sys.disk_mount",
+  "sys.io_read", "sys.io_write", "sys.net_rx", "sys.net_tx", "sys.uptime",
+]
+
+-- /sys/block names that are no disk of their own: loop and RAM devices, and
+-- the mapped ones (dm-*, md*), whose IO is their disks' IO again.
+pub const NOT_DISKS : [&str; 5] = ["loop", "ram", "zram", "dm-", "md"]
+
+-- The load averages, in hundredths.
+@derive Debug Clone Copy PartialEq Eq
+pub data Load
+  pub one     u64
+  pub five    u64
+  pub fifteen u64
+
+-- The CPU's time so far, in ticks: all of it, and the idle part (idle and iowait).
+@derive Debug Clone Copy PartialEq Eq
+pub data CpuTimes
+  pub total u64
+  pub idle  u64
+
+-- Memory and swap, in bytes; each as far as /proc/meminfo has it.
+@derive Debug Clone Copy PartialEq Eq Default
+pub data Mem
+  pub total      (Option u64)
+  pub available  (Option u64)
+  pub swap_total (Option u64)
+  pub swap_free  (Option u64)
+
+-- The filesystem holding $HOME: its size and what is used, in bytes.
+@derive Debug Clone PartialEq Eq
+pub data Disk
+  pub mount (Option String)
+  pub total u64
+  pub used  u64
+
+-- Bytes read from and written to the whole disks, so far.
+@derive Debug Clone Copy PartialEq Eq
+pub data IoBytes
+  pub read    u64
+  pub written u64
+
+-- Bytes received and sent over the physical interfaces, so far.
+@derive Debug Clone Copy PartialEq Eq
+pub data NetBytes
+  pub rx u64
+  pub tx u64
+
+-- One reading of the host: every figure and counter that could be read, at a time.
+@derive Debug Clone PartialEq Eq Default
+pub data Reading
+  pub at_ms  u64
+  pub cores  (Option u64)
+  pub load   (Option Load)
+  pub cpu    (Option CpuTimes)
+  pub mem    Mem
+  pub disk   (Option Disk)
+  pub io     (Option IoBytes)
+  pub net    (Option NetBytes)
+  pub uptime (Option u64)
+
+num : &str -> Option u64
+num t = ((t.parse ()) : Result u64 std::num::ParseIntError).ok ()
+
+-- "0.52" as 52: a decimal number, in hundredths.
+hundredths : &str -> Option u64
+hundredths t =
+  x = ((t.parse ()) : Result f64 std::num::ParseFloatError).ok ()
+  | x is Some v && v.is_finite () && v >= 0.0 = Some (((v * 100.0).round ()) as u64)
+  | _                                         = None
+
+-- /proc/loadavg: "0.52 0.58 0.59 1/467 12345".
+pub load_of : &str -> Option Load
+load_of text =
+  mut it = text.split_whitespace ()
+  a = (it.next ()).and_then (\t -> hundredths t)
+  b = (it.next ()).and_then (\t -> hundredths t)
+  c = (it.next ()).and_then (\t -> hundredths t)
+  ((a.zip b).zip c).map (\p -> Load {
+    one = p.0.0,
+    five = p.0.1,
+    fifteen = p.1,
+  })
+
+-- /proc/stat's first line, "cpu  user nice system idle iowait irq softirq
+-- steal guest guest_nice": the total is the first eight (guest time is in
+-- user's already), idle is idle and iowait. A kernel that gives fewer
+-- columns gives at least the first four.
+pub cpu_of : &str -> Option CpuTimes
+cpu_of text =
+  line = ((text.lines ()).find (\l -> l.starts_with "cpu ")).unwrap_or ("")
+  ns = ((((line.split_whitespace ()).skip 1).map_while (\f -> num f)).take 8).collect () : Vec u64
+  | ns.len () < 4 = None
+  | _             = Some $ CpuTimes {
+    total = ((ns.iter ()).copied ()).fold u64::MIN (\a b -> a.saturating_add b),
+    idle = ns[3].saturating_add (((ns.get 4).copied ()).unwrap_or 0),
+  }
+
+-- The logical CPUs: /proc/stat's `cpuN` lines.
+pub cores_of : &str -> Option u64
+cores_of text =
+  n = ((text.lines ()).filter (\l -> is_core l)).count ()
+  | n == 0 = None
+  | _      = (u64::try_from n).ok ()
+
+is_core : &str -> bool
+is_core line = ((line.strip_prefix "cpu").and_then (\r -> (r.chars ()).next ())).is_some_and (\c -> c.is_ascii_digit ())
+
+-- /proc/meminfo: "MemTotal:       64917248 kB" and its like, as bytes.
+pub mem_of : &str -> Mem
+mem_of text = Mem {
+  total = kb_of text "MemTotal",
+  available = kb_of text "MemAvailable",
+  swap_total = kb_of text "SwapTotal",
+  swap_free = kb_of text "SwapFree",
+}
+
+kb_of : &str -> &str -> Option u64
+kb_of text key =
+  rest = (text.lines ()).find_map (\l -> (l.strip_prefix key).and_then (\r -> r.strip_prefix ":"))
+  kb = rest.and_then (\r -> ((r.split_whitespace ()).next ()).and_then (\t -> num t))
+  kb.and_then (\n -> n.checked_mul 1024)
+
+-- The whole disks among /sys/block's names.
+pub whole_disks : &[String] -> Vec String
+whole_disks names = (((names.iter ()).filter (\n -> !(NOT_DISKS.iter ()).any (\p -> n.starts_with (*p)))).cloned ()).collect ()
+
+-- /proc/diskstats, the rows of `disks` only: "MAJOR MINOR NAME reads merged
+-- SECTORS-READ ms writes merged SECTORS-WRITTEN …", a sector 512 bytes.
+-- Nothing when no row is one of the disks.
+pub io_of : &str -> &[String] -> Option IoBytes
+io_of text disks =
+  rows = ((text.lines ()).filter_map (\l -> io_row l disks)).collect () : Vec (u64, u64)
+  | rows.is_empty () = None
+  | _                = Some $ IoBytes {
+    read = (rows.iter ()).fold u64::MIN (\a r -> a.saturating_add r.0),
+    written = (rows.iter ()).fold u64::MIN (\a r -> a.saturating_add r.1),
+  }
+
+io_row : &str -> &[String] -> Option (u64, u64)
+io_row line disks =
+  fs = (line.split_whitespace ()).collect () : Vec (&str)
+  | fs.len () < 10 || !(disks.iter ()).any (\d -> d == fs[2]) = None
+  | _                                                         = ((num (fs[5])).zip (num (fs[9]))).map (\p -> (p.0.saturating_mul 512, p.1.saturating_mul 512))
+
+-- /proc/net/dev, the rows of `ifs` only: "IF: RX-BYTES packets errs drop fifo
+-- frame compressed multicast TX-BYTES …". Nothing when no row is one of them.
+pub net_of : &str -> &[String] -> Option NetBytes
+net_of text ifs =
+  rows = ((text.lines ()).filter_map (\l -> net_row l ifs)).collect () : Vec (u64, u64)
+  | rows.is_empty () = None
+  | _                = Some $ NetBytes {
+    rx = (rows.iter ()).fold u64::MIN (\a r -> a.saturating_add r.0),
+    tx = (rows.iter ()).fold u64::MIN (\a r -> a.saturating_add r.1),
+  }
+
+net_row : &str -> &[String] -> Option (u64, u64)
+net_row line ifs =
+  (name, rest) = (line.split_once ':').unwrap_or (("", ""))
+  fs = (rest.split_whitespace ()).collect () : Vec (&str)
+  | fs.len () < 9 || !(ifs.iter ()).any (\i -> i == name.trim ()) = None
+  | _                                                             = (num (fs[0])).zip (num (fs[8]))
+
+-- /proc/uptime: "1106393.00 22557285.73", the first in whole seconds.
+pub uptime_of : &str -> Option u64
+uptime_of text = (((text.split_whitespace ()).next ()).and_then (\t -> hundredths t)).map (\h -> h / 100)
+
+-- The mount point holding `path`, from /proc/self/mounts ("DEVICE POINT TYPE
+-- OPTIONS 0 0"): the longest that is `path` or above it; of two alike, the later.
+pub mount_of : &str -> &str -> Option String
+mount_of mounts path =
+  points = ((mounts.lines ()).filter_map (\l -> ((l.split_whitespace ()).nth 1).map (\m -> unescaped m))).filter (\m -> under m path)
+  points.max_by_key (\m -> m.len ())
+
+under : &str -> &str -> bool
+under mount path = mount == "/" || path == mount || path.starts_with (&"{mount}/")
+
+-- A mount point as written: the kernel's octal escapes (space, tab, newline, backslash) undone.
+unescaped : &str -> String
+unescaped m = (((m.replace "\\040" " ").replace "\\011" "\t").replace "\\012" "\n").replace "\\134" "\\"
+
+-- A counter's rate per second between two readings `ms` apart; nothing when
+-- it went back or no time passed.
+pub rate : u64 -> u64 -> u64 -> Option u64
+rate before now ms =
+  | ms == 0 = None
+  | _       = (now.checked_sub before).map (\d -> (u64::try_from ((u128::from d) * 1000 / (u128::from ms))).unwrap_or u64::MAX)
+
+-- The busy share of the CPU between two readings, in tenths of a percent
+-- (0 to 1000); nothing when the counters went back or did not move.
+pub busy_of : &CpuTimes -> &CpuTimes -> Option u64
+busy_of before now =
+  total = now.total.saturating_sub before.total
+  idle = now.idle.checked_sub before.idle
+  | total == 0                   = None
+  | idle is Some i && i <= total = Some ((((total - i).saturating_mul 1000).saturating_add (total / 2)) / total)
+  | _                            = None
+
+-- 1005 as "10.05".
+two : u64 -> String
+two h =
+  | h % 100 < 10 = "{h / 100}.0{h % 100}"
+  | _            = "{h / 100}.{h % 100}"
+
+-- 123 as "12.3".
+one : u64 -> String
+one t = "{t / 10}.{t % 10}"
+
+put : &mut Vec (String, String) -> &str -> Option String -> ()
+put out key value =
+  | value is Some v = out.push ((key.to_string (), v))
+  | _               = ()
+
+-- The figures a reading makes, as `sys.*` properties in PROPS' order; the
+-- rates against the reading before, when there is one.
+pub props_of : Option (&Reading) -> &Reading -> Vec (String, String)
+props_of before now =
+  ms = (before.and_then (\b -> now.at_ms.checked_sub b.at_ms)).unwrap_or 0
+  cpu = (before.and_then (\b -> b.cpu)).zip now.cpu
+  io = (before.and_then (\b -> b.io)).zip now.io
+  net = (before.and_then (\b -> b.net)).zip now.net
+  disk = now.disk.as_ref ()
+  mut out = Vec::new ()
+  put (&mut out) "sys.at" (Some (now.at_ms.to_string ()))
+  put (&mut out) "sys.cores" (now.cores.map (\n -> n.to_string ()))
+  put (&mut out) "sys.load1" (now.load.map (\l -> two l.one))
+  put (&mut out) "sys.load5" (now.load.map (\l -> two l.five))
+  put (&mut out) "sys.load15" (now.load.map (\l -> two l.fifteen))
+  put (&mut out) "sys.cpu" ((cpu.and_then (\p -> busy_of (&p.0) (&p.1))).map (\t -> one t))
+  put (&mut out) "sys.mem_used" (((now.mem.total).zip (now.mem.available)).map (\p -> (p.0.saturating_sub p.1).to_string ()))
+  put (&mut out) "sys.mem_total" (now.mem.total.map (\n -> n.to_string ()))
+  put (&mut out) "sys.swap_used" (((now.mem.swap_total).zip (now.mem.swap_free)).map (\p -> (p.0.saturating_sub p.1).to_string ()))
+  put (&mut out) "sys.swap_total" (now.mem.swap_total.map (\n -> n.to_string ()))
+  put (&mut out) "sys.disk_used" (disk.map (\d -> d.used.to_string ()))
+  put (&mut out) "sys.disk_total" (disk.map (\d -> d.total.to_string ()))
+  put (&mut out) "sys.disk_mount" (disk.and_then (\d -> d.mount.clone ()))
+  put (&mut out) "sys.io_read" ((io.and_then (\p -> rate p.0.read p.1.read ms)).map (\n -> n.to_string ()))
+  put (&mut out) "sys.io_write" ((io.and_then (\p -> rate p.0.written p.1.written ms)).map (\n -> n.to_string ()))
+  put (&mut out) "sys.net_rx" ((net.and_then (\p -> rate p.0.rx p.1.rx ms)).map (\n -> n.to_string ()))
+  put (&mut out) "sys.net_tx" ((net.and_then (\p -> rate p.0.tx p.1.tx ms)).map (\n -> n.to_string ()))
+  put (&mut out) "sys.uptime" (now.uptime.map (\n -> n.to_string ()))
+  out
+
+-- What a reading needs of the machine.
+pub class Probe
+  text_of  : &Self -> &str -> Option String
+  entries  : &Self -> &str -> Vec String
+  has      : &Self -> &str -> bool
+  space_of : &Self -> &str -> Option (u64, u64)
+  clock_ms : &Self -> u64
+  home_dir : &Self -> Option String
+
+-- text_of: a file's text. entries: a directory's names, sorted. has: whether
+-- the path is there. space_of: the filesystem holding the path, its size and
+-- what is used of it, in bytes (statvfs). clock_ms: now, in milliseconds
+-- since the epoch. home_dir: $HOME. Each gives nothing where it cannot read.
+
+pub newtype ProbeTool = ProbeTool (pub Arc (dyn Probe + Send + Sync))
+
+instance Clone ProbeTool
+  clone : &Self -> Self
+  clone it = ProbeTool $ Arc::clone $ &it.0
+
+-- This machine.
+@derive Debug Clone Copy Default
+pub data HostProbe
+
+names_in : &str -> Vec String
+names_in dir =
+  mut out = (((std::fs::read_dir dir).ok ()).map (\it -> ((it.filter_map (\e -> e.ok ())).filter_map (\e -> ((e.file_name ()).to_str ()).map (\s -> s.to_string ()))).collect ())).unwrap_or_default () : Vec String
+  out.sort ()
+  out
+
+-- statvfs(3): the size of the filesystem holding `path` and what is used of
+-- it (its blocks less the free ones), in bytes.
+statvfs_of : &str -> Option (u64, u64)
+statvfs_of path = rust
+  let c = std::ffi::CString::new(path).ok()?;
+  let mut s = std::mem::MaybeUninit::<libc::statvfs>::zeroed();
+  // SAFETY: `c` is a NUL-terminated path and `s` is room for one statvfs,
+  // which the call fills when it returns 0.
+  let s = unsafe {
+      if libc::statvfs(c.as_ptr(), s.as_mut_ptr()) != 0 {
+          return None;
+      }
+      s.assume_init()
+  };
+  // The fields' width is the platform's.
+  #[allow(clippy::unnecessary_cast)]
+  let (unit, blocks, free) = (s.f_frsize as u64, s.f_blocks as u64, s.f_bfree as u64);
+  Some((blocks.saturating_mul(unit), blocks.saturating_sub(free).saturating_mul(unit)))
+
+text_of (it HostProbe) path = (std::fs::read_to_string path).ok ()
+entries (it HostProbe) dir = names_in dir
+has (it HostProbe) path = (std::path::Path::new path).exists ()
+space_of (it HostProbe) path = statvfs_of path
+clock_ms (it HostProbe) = ((((((std::time::SystemTime::now ()).duration_since std::time::UNIX_EPOCH).map (\d -> d.as_millis ())).ok ()).and_then (\ms -> (u64::try_from ms).ok ()))).unwrap_or 0
+home_dir (it HostProbe) = (std::env::var "HOME").ok ()
+
+-- This machine's probe.
+pub host_probe : ProbeTool
+host_probe = ProbeTool $ Arc::new HostProbe
+
+-- In memory: files by path (a directory's names are those of the files
+-- under it), one filesystem, and a clock that goes `step` ms on with every
+-- reading.
+@derive Debug Clone Default
+pub data FakeProbe
+  pub files (Arc (Mutex (BTreeMap String String)))
+  pub space (Option (u64, u64))
+  pub home  (Option String)
+  pub clock (Arc AtomicU64)
+  pub step  u64
+
+-- A file of a fake probe, set (or replaced).
+pub filed : &FakeProbe -> &str -> &str -> ()
+filed f path text =
+  mut files = (f.files.lock ()).unwrap_or_else (\e -> e.into_inner ())
+  files.insert (path.to_string ()) (text.to_string ())
+  ()
+
+fake_files : &FakeProbe -> BTreeMap String String
+fake_files f = ((f.files.lock ()).unwrap_or_else (\e -> e.into_inner ())).clone ()
+
+children : &BTreeMap String String -> &str -> Vec String
+children files dir =
+  prefix = "{dir}/"
+  names = (((files.keys ()).filter_map (\k -> (k.strip_prefix (&prefix)).and_then (\r -> (r.split '/').next ()))).map (\n -> n.to_string ())).collect () : BTreeSet String
+  (names.into_iter ()).collect ()
+
+text_of (it FakeProbe) path = ((fake_files it).get path).cloned ()
+entries (it FakeProbe) dir = children (&fake_files it) dir
+has (it FakeProbe) path = (fake_files it).contains_key path
+space_of (it FakeProbe) _path = it.space
+clock_ms (it FakeProbe) = it.clock.fetch_add it.step Ordering::SeqCst
+home_dir (it FakeProbe) = it.home.clone ()
+
+-- The disks and interfaces counted, then every file read and parsed.
+pub reading_of : &ProbeTool -> Reading
+reading_of p =
+  disks = whole_disks (&(p.0.entries "/sys/block"))
+  ifs = (((p.0.entries "/sys/class/net").into_iter ()).filter (\i -> p.0.has (&"/sys/class/net/{i}/device"))).collect () : Vec String
+  stat = p.0.text_of "/proc/stat"
+  Reading {
+    at_ms = p.0.clock_ms (),
+    cores = (stat.as_ref ()).and_then (\t -> cores_of t),
+    load = (p.0.text_of "/proc/loadavg").and_then (\t -> load_of (&t)),
+    cpu = (stat.as_ref ()).and_then (\t -> cpu_of t),
+    mem = ((p.0.text_of "/proc/meminfo").map (\t -> mem_of (&t))).unwrap_or_default (),
+    disk = disk_of p,
+    io = (p.0.text_of "/proc/diskstats").and_then (\t -> io_of (&t) (&disks)),
+    net = (p.0.text_of "/proc/net/dev").and_then (\t -> net_of (&t) (&ifs)),
+    uptime = (p.0.text_of "/proc/uptime").and_then (\t -> uptime_of (&t)),
+  }
+
+disk_of : &ProbeTool -> Option Disk
+disk_of p =
+  home = (p.0.home_dir ()).unwrap_or_default ()
+  space = p.0.space_of (&home)
+  | home.is_empty () = None
+  | _                = space.map (\s -> Disk {
+    mount = (p.0.text_of "/proc/self/mounts").and_then (\t -> mount_of (&t) (&home)),
+    total = s.0,
+    used = s.1,
+  })
+
+-- A probe, the reading before, and the figures said last.
+@derive Clone
+pub data Sampler
+  pub probe ProbeTool
+  pub last  (Arc (Mutex (Option Reading)))
+  pub said  (Arc (Mutex (BTreeMap String String)))
+
+pub sampler_of : ProbeTool -> Sampler
+sampler_of probe = Sampler {
+  probe,
+  last = Arc::new $ Mutex::new None,
+  said = Arc::new $ Mutex::new $ BTreeMap::new (),
+}
+
+sampled_now : &Sampler -> Vec (String, String)
+sampled_now s =
+  now = reading_of (&s.probe)
+  mut last = (s.last.lock ()).unwrap_or_else (\e -> e.into_inner ())
+  props = props_of (last.as_ref ()) (&now)
+  last.replace now
+  props
+
+-- One sample: the host's figures now, the rates against the sample before.
+pub sampled : Sampler -> Effect (Vec (String, String)) Never HNil
+sampled s = suspend $ move \-> succeed (sampled_now (&s))
+
+-- What a sample changes: its time, the figures that differ from those said
+-- last, and the names of those no longer read.
+@derive Debug Clone PartialEq Eq Default
+pub data Changes
+  pub at_ms u64
+  pub set   (Vec (String, String))
+  pub gone  (Vec String)
+
+pub changes_of : &BTreeMap String String -> &[(String, String)] -> u64 -> Changes
+changes_of said props at_ms = Changes {
+  at_ms,
+  set = (((props.iter ()).filter (\p -> said.get (&p.0) != Some (&p.1))).cloned ()).collect (),
+  gone = (((said.keys ()).filter (\k -> !(props.iter ()).any (\p -> &p.0 == *k))).cloned ()).collect (),
+}
+
+changed_now : &Sampler -> Changes
+changed_now s =
+  props = sampled_now s
+  at_ms = (((props.iter ()).find (\p -> p.0 == "sys.at")).and_then (\p -> num (&p.1))).unwrap_or 0
+  mut said = (s.said.lock ()).unwrap_or_else (\e -> e.into_inner ())
+  c = changes_of (&said) (&props) at_ms
+  said.clear ()
+  said.extend props
+  c
+
+-- One sample, as what it changes since the sample before.
+pub changed : Sampler -> Effect Changes Never HNil
+changed s = suspend $ move \-> succeed (changed_now (&s))
+
+@cfg test
+fixture : &str -> String
+fixture name = (std::fs::read_to_string "{env!("CARGO_MANIFEST_DIR")}/src/fixtures/sysinfo/{name}").expect "fixture"
+
+@cfg test
+names : &[&str] -> Vec String
+names ns = ((ns.iter ()).map (\n -> n.to_string ())).collect ()
+
+@cfg test
+prop : &[(String, String)] -> &str -> Option String
+prop props key = ((props.iter ()).find (\p -> p.0 == key)).map (\p -> p.1.clone ())
+
+@cfg test
+load_at : u64 -> u64 -> u64 -> Load
+load_at one five fifteen = Load {
+  one,
+  five,
+  fifteen,
+}
+
+@cfg test
+cpu_at : u64 -> u64 -> CpuTimes
+cpu_at total idle = CpuTimes {
+  total,
+  idle,
+}
+
+@cfg test
+io_at : u64 -> u64 -> IoBytes
+io_at read written = IoBytes {
+  read,
+  written,
+}
+
+@cfg test
+net_at : u64 -> u64 -> NetBytes
+net_at rx tx = NetBytes {
+  rx,
+  tx,
+}
+test "/proc/loadavg: three averages in hundredths; a short or a broken line is nothing"
+  assert_eq! \-> load_of (&fixture "loadavg") \-> Some (load_at 978 1100 1005)
+  assert_eq! \-> load_of "0.00 0.01 0.05 1/100 7\n" \-> Some (load_at 0 1 5)
+  assert_eq! \-> load_of "0.52 0.58" \-> None
+  assert_eq! \-> load_of "a b c" \-> None
+  assert_eq! \-> load_of "-1.00 0.10 0.10" \-> None
+  assert_eq! \-> load_of "nan 0.10 0.10" \-> None
+  assert_eq! \-> load_of "" \-> None
+
+test "/proc/stat: the total of the first eight columns, idle with iowait, the cpuN lines counted"
+  stat = fixture "stat"
+  assert_eq! \-> cpu_of (&stat) \-> Some (cpu_at 3523841892 3038281210)
+  assert_eq! \-> cores_of (&stat) \-> Some 32
+  assert_eq! \-> cpu_of "cpu  10 20 30 40\ncpu0 10 20 30 40\n" \-> Some (cpu_at 100 40)
+  assert_eq! \-> cpu_of "cpu  1 2 3 4 5 6 7 8 9 10\n" \-> Some (cpu_at 36 9)
+  assert_eq! \-> cpu_of "cpu  1 2 3\n" \-> None
+  assert_eq! \-> cpu_of "cpu  1 2 x 4 5\n" \-> None
+  assert_eq! \-> cpu_of "cpu0 1 2 3 4\n" \-> None
+  assert_eq! \-> cpu_of "" \-> None
+  assert_eq! \-> cores_of "cpu  1 2 3 4\ncpufreq 1\n" \-> None
+  assert_eq! \-> cores_of "cpu  1 2 3 4\ncpu0 1 2 3 4\ncpu1 1 2 3 4\n" \-> Some 2
+
+test "/proc/meminfo: bytes; a field that is not there is left out, the others stay"
+  m = mem_of (&fixture "meminfo")
+  assert_eq! \-> m.total \-> Some 66475261952
+  assert_eq! \-> m.available \-> Some 46620549120
+  assert_eq! \-> m.swap_total \-> Some 16618614784
+  assert_eq! \-> m.swap_free \-> Some 2592825344
+  old = mem_of "MemTotal:        1024 kB\nMemFree:          512 kB\nSwapTotal: x kB\nSwapFree:\n"
+  assert_eq! \-> (old.total, old.available, old.swap_total, old.swap_free) \-> (Some 1048576, None, None, None)
+  assert_eq! \-> mem_of "" \-> Mem::default ()
+  assert_eq! \-> (mem_of "MemTotal: 18446744073709551615 kB\n").total \-> None
+
+test "/sys/block: loop, ram, zram and mapped devices are no disks of their own"
+  got = whole_disks (&names (&["dm-0", "loop0", "loop7", "md0", "nvme0n1", "ram0", "sda", "vda", "zram0"]))
+  assert_eq! \-> got \-> names (&["nvme0n1", "sda", "vda"])
+
+test "/proc/diskstats: the whole disks' sectors as bytes; partitions and other rows are not counted"
+  stats = fixture "diskstats"
+  assert_eq! \-> io_of (&stats) (&names (&["nvme0n1", "sda"])) \-> Some (io_at 12391877857280 20177587044864)
+  assert_eq! \-> io_of (&stats) (&names (&["sda"])) \-> Some (io_at 2560652619776 7973622038528)
+  assert_eq! \-> io_of (&stats) (&names (&["vda"])) \-> None
+  assert_eq! \-> io_of (&stats) (&[]) \-> None
+  assert_eq! \-> io_of "   8       0 sda 1 2 3\n   8       0 sda 1 2 x 4 5 6 7 8 9 10\n" (&names (&["sda"])) \-> None
+  assert_eq! \-> io_of "   8       0 sda 1 0 2 0 1 0 3 0 0 0 0\n   8      16 sdb 1 0 4 0 1 0 5 0 0 0 0\n" (&names (&["sda", "sdb"])) \-> Some (io_at 3072 4096)
+
+test "/proc/net/dev: the named interfaces' bytes; lo, virtual ones and the header are not counted"
+  dev = fixture "net-dev"
+  assert_eq! \-> net_of (&dev) (&names (&["enp16s0"])) \-> Some (net_at 669285093946 214932222459)
+  assert_eq! \-> net_of (&dev) (&names (&["enp16s0", "agvm1"])) \-> Some (net_at 669285093946 214932222459)
+  assert_eq! \-> net_of (&dev) (&names (&["eth9"])) \-> None
+  assert_eq! \-> net_of (&dev) (&[]) \-> None
+  assert_eq! \-> net_of "eth0: 1 2 3\neth0: x 0 0 0 0 0 0 0 9 0\n" (&names (&["eth0"])) \-> None
+  assert_eq! \-> net_of "eth0:7 0 0 0 0 0 0 0 9 0\n wlan0: 1 0 0 0 0 0 0 0 2 0\n" (&names (&["eth0", "wlan0"])) \-> Some (net_at 8 11)
+
+test "/proc/uptime: whole seconds"
+  assert_eq! \-> uptime_of (&fixture "uptime") \-> Some 1106557
+  assert_eq! \-> uptime_of "0.99 1.00\n" \-> Some 0
+  assert_eq! \-> uptime_of "soon" \-> None
+  assert_eq! \-> uptime_of "" \-> None
+
+test "/proc/self/mounts: the longest mount point above a path, its escapes undone"
+  mounts = fixture "mounts"
+  assert_eq! \-> mount_of (&mounts) "/home/u" \-> Some ("/home".to_string ())
+  assert_eq! \-> mount_of (&mounts) "/home" \-> Some ("/home".to_string ())
+  assert_eq! \-> mount_of (&mounts) "/homework" \-> Some ("/".to_string ())
+  assert_eq! \-> mount_of (&mounts) "/data/Code/x" \-> Some ("/data".to_string ())
+  assert_eq! \-> mount_of (&mounts) "/home/u/My Disk/a" \-> Some ("/home/u/My Disk".to_string ())
+  assert_eq! \-> mount_of "tmpfs /tmp tmpfs rw 0 0\nbroken\n" "/home/u" \-> None
+  assert_eq! \-> mount_of "a /mnt x rw 0 0\nb /mnt y rw 0 0\n" "/mnt/z" \-> Some ("/mnt".to_string ())
+  assert_eq! \-> unescaped "a\\011b\\012c\\134d" \-> "a\tb\nc\\d"
+
+test "a rate is per second; a counter that went back, or no time, gives none"
+  assert_eq! \-> rate 1000 5000 2000 \-> Some 2000
+  assert_eq! \-> rate 0 1 3000 \-> Some 0
+  assert_eq! \-> rate 5 5 2000 \-> Some 0
+  assert_eq! \-> rate 5000 1000 2000 \-> None
+  assert_eq! \-> rate 1000 5000 0 \-> None
+  assert_eq! \-> rate 0 u64::MAX 1 \-> Some u64::MAX
+  assert_eq! \-> rate 0 u64::MAX 1000 \-> Some u64::MAX
+
+test "the CPU's busy share is of the ticks between two readings, rounded to a tenth"
+  a = cpu_at 1000 800
+  assert_eq! \-> busy_of (&a) (&cpu_at 2000 1550) \-> Some 250
+  assert_eq! \-> busy_of (&a) (&cpu_at 2000 1800) \-> Some 0
+  assert_eq! \-> busy_of (&a) (&cpu_at 2000 800) \-> Some 1000
+  assert_eq! \-> busy_of (&a) (&cpu_at 1003 801) \-> Some 667
+  assert_eq! \-> busy_of (&a) (&a) \-> None
+  assert_eq! \-> busy_of (&a) (&cpu_at 900 700) \-> None
+  assert_eq! \-> busy_of (&a) (&cpu_at 2000 700) \-> None
+  assert_eq! \-> busy_of (&a) (&cpu_at 1100 1000) \-> None
+
+test "figures are written with two decimals, or one"
+  assert_eq! \-> two 1005 \-> "10.05"
+  assert_eq! \-> two 978 \-> "9.78"
+  assert_eq! \-> two 0 \-> "0.00"
+  assert_eq! \-> one 123 \-> "12.3"
+  assert_eq! \-> one 1000 \-> "100.0"
+  assert_eq! \-> one 0 \-> "0.0"
+
+-- A host as the fixtures have it, its clock at 1000 going 2000 ms a reading.
+@cfg test
+fake_host : FakeProbe
+fake_host =
+  f = FakeProbe {
+    space = Some ((1000, 400)),
+    home = Some ("/home/u".to_string ()),
+    clock = Arc::new $ AtomicU64::new 1000,
+    step = 2000,
+    ...FakeProbe::default ()
+  }
+  filed (&f) "/proc/loadavg" (&fixture "loadavg")
+  filed (&f) "/proc/stat" (&fixture "stat")
+  filed (&f) "/proc/meminfo" (&fixture "meminfo")
+  filed (&f) "/proc/diskstats" (&fixture "diskstats")
+  filed (&f) "/proc/net/dev" (&fixture "net-dev")
+  filed (&f) "/proc/uptime" (&fixture "uptime")
+  filed (&f) "/proc/self/mounts" (&fixture "mounts")
+  filed (&f) "/sys/block/nvme0n1/dev" "259:0"
+  filed (&f) "/sys/block/sda/dev" "8:0"
+  filed (&f) "/sys/block/dm-0/dev" "254:0"
+  filed (&f) "/sys/block/loop0/dev" "7:0"
+  filed (&f) "/sys/block/zram0/dev" "253:0"
+  filed (&f) "/sys/class/net/lo/mtu" "65536"
+  filed (&f) "/sys/class/net/enp16s0/mtu" "1500"
+  filed (&f) "/sys/class/net/enp16s0/device" ""
+  filed (&f) "/sys/class/net/tailscale0/mtu" "1280"
+  filed (&f) "/sys/class/net/agvm1/mtu" "1500"
+  f
+
+test "a fake probe: files, the names under a directory, what is there, its clock going on"
+  f = fake_host ()
+  assert_eq! \-> f.entries "/sys/block" \-> names (&["dm-0", "loop0", "nvme0n1", "sda", "zram0"])
+  assert_eq! \-> f.entries "/sys/class/net" \-> names (&["agvm1", "enp16s0", "lo", "tailscale0"])
+  assert! \-> (f.entries "/nowhere").is_empty ()
+  assert! \-> f.has "/sys/class/net/enp16s0/device"
+  assert! \-> !f.has "/sys/class/net/lo/device"
+  assert_eq! \-> f.text_of "/sys/block/sda/dev" \-> Some ("8:0".to_string ())
+  assert_eq! \-> f.text_of "/proc/nothing" \-> None
+  assert_eq! \-> f.space_of "/home/u" \-> Some ((1000, 400))
+  assert_eq! \-> f.home_dir () \-> Some ("/home/u".to_string ())
+  assert_eq! \-> (f.clock_ms (), f.clock_ms ()) \-> (1000, 3000)
+
+test "the first reading says every figure but the rates"
+  s = sampler_of (ProbeTool (Arc::new (fake_host ())))
+  props = (id_effect::testing::run_test (sampled (s.clone ()))).into_result ().unwrap_or_default ()
+  keys = ((props.iter ()).map (\p -> p.0.as_str ())).collect () : Vec (&str)
+  assert_eq! \-> keys \-> ["sys.at", "sys.cores", "sys.load1", "sys.load5", "sys.load15", "sys.mem_used", "sys.mem_total", "sys.swap_used", "sys.swap_total", "sys.disk_used", "sys.disk_total", "sys.disk_mount", "sys.uptime"].to_vec ()
+  assert_eq! \-> prop (&props) "sys.at" \-> Some ("1000".to_string ())
+  assert_eq! \-> prop (&props) "sys.cores" \-> Some ("32".to_string ())
+  assert_eq! \-> prop (&props) "sys.load1" \-> Some ("9.78".to_string ())
+  assert_eq! \-> prop (&props) "sys.load5" \-> Some ("11.00".to_string ())
+  assert_eq! \-> prop (&props) "sys.load15" \-> Some ("10.05".to_string ())
+  assert_eq! \-> prop (&props) "sys.mem_used" \-> Some ("19854712832".to_string ())
+  assert_eq! \-> prop (&props) "sys.mem_total" \-> Some ("66475261952".to_string ())
+  assert_eq! \-> prop (&props) "sys.swap_used" \-> Some ("14025789440".to_string ())
+  assert_eq! \-> prop (&props) "sys.swap_total" \-> Some ("16618614784".to_string ())
+  assert_eq! \-> prop (&props) "sys.disk_used" \-> Some ("400".to_string ())
+  assert_eq! \-> prop (&props) "sys.disk_total" \-> Some ("1000".to_string ())
+  assert_eq! \-> prop (&props) "sys.disk_mount" \-> Some ("/home".to_string ())
+  assert_eq! \-> prop (&props) "sys.uptime" \-> Some ("1106557".to_string ())
+  assert! \-> (keys.iter ()).all (\k -> PROPS.contains k)
+
+test "the second reading adds the rates over the time between the two; a counter that went back says none"
+  f = fake_host ()
+  s = sampler_of (ProbeTool (Arc::new (f.clone ())))
+  id_effect::testing::run_test (sampled (s.clone ()))
+  filed (&f) "/proc/stat" "cpu  331018648 15638812 128600359 2255978272 782303638 6275829 4027334 0 544611 0\ncpu0 1 2 3 4\n"
+  filed (&f) "/proc/diskstats" " 259       0 nvme0n1 1 0 19201615792 0 1 0 23835869153 0 0 0 0\n   8       0 sda 1 0 5001274648 0 1 0 15573480644 0 0 0 0\n"
+  filed (&f) "/proc/net/dev" "enp16s0: 669285097946 1 0 0 0 0 0 0 214932222458 1 0 0 0 0 0 0\n"
+  props = (id_effect::testing::run_test (sampled (s.clone ()))).into_result ().unwrap_or_default ()
+  assert_eq! \-> props.len () \-> 17
+  assert_eq! \-> prop (&props) "sys.at" \-> Some ("3000".to_string ())
+  assert_eq! \-> prop (&props) "sys.cores" \-> Some ("1".to_string ())
+  assert_eq! \-> prop (&props) "sys.cpu" \-> Some ("30.0".to_string ())
+  assert_eq! \-> prop (&props) "sys.io_read" \-> Some ("1024000".to_string ())
+  assert_eq! \-> prop (&props) "sys.io_write" \-> Some ("25600".to_string ())
+  assert_eq! \-> prop (&props) "sys.net_rx" \-> Some ("2000".to_string ())
+  assert_eq! \-> prop (&props) "sys.net_tx" \-> None
+
+test "two readings at the same time, or with the clock gone back, say no IO or network rate"
+  f = FakeProbe {
+    step = 0,
+    ...fake_host ()
+  }
+  s = sampler_of (ProbeTool (Arc::new (f.clone ())))
+  id_effect::testing::run_test (sampled (s.clone ()))
+  filed (&f) "/proc/diskstats" "   8       0 sda 1 0 9001274648 0 1 0 19573480644 0 0 0 0\n"
+  filed (&f) "/proc/net/dev" "enp16s0: 769285097946 1 0 0 0 0 0 0 314932222458 1 0 0 0 0 0 0\n"
+  same = (id_effect::testing::run_test (sampled (s.clone ()))).into_result ().unwrap_or_default ()
+  assert_eq! \-> same.len () \-> 13
+  f.clock.store 10 Ordering::SeqCst
+  back = (id_effect::testing::run_test (sampled (s.clone ()))).into_result ().unwrap_or_default ()
+  assert_eq! \-> back.len () \-> 13
+  assert_eq! \-> prop (&back) "sys.at" \-> Some ("10".to_string ())
+
+test "a host that gives nothing says the time and nothing else; without $HOME there is no disk"
+  bare = FakeProbe {
+    step = 1,
+    ...FakeProbe::default ()
+  }
+  assert_eq! \-> reading_of (&ProbeTool (Arc::new (bare.clone ()))) \-> Reading::default ()
+  assert_eq! \-> props_of None (&Reading::default ()) \-> [("sys.at".to_string (), "0".to_string ())].to_vec ()
+  homeless = FakeProbe {
+    home = None,
+    ...fake_host ()
+  }
+  assert_eq! \-> (reading_of (&ProbeTool (Arc::new homeless))).disk \-> None
+  unmounted = FakeProbe {
+    space = None,
+    ...fake_host ()
+  }
+  assert_eq! \-> (reading_of (&ProbeTool (Arc::new unmounted))).disk \-> None
+  nowhere = fake_host ()
+  filed (&nowhere) "/proc/self/mounts" ""
+  bare_disk = (reading_of (&ProbeTool (Arc::new nowhere))).disk
+  assert_eq! \-> bare_disk.map (\d -> (d.mount, d.total, d.used)) \-> Some ((None, 1000, 400))
+
+test "a sample's changes: everything first, then what differs, and what is no longer read"
+  f = fake_host ()
+  s = sampler_of (ProbeTool (Arc::new (f.clone ())))
+  first = (id_effect::testing::run_test (changed (s.clone ()))).into_result ().unwrap_or_default ()
+  assert_eq! \-> first.at_ms \-> 1000
+  assert_eq! \-> first.set.len () \-> 13
+  assert! \-> first.gone.is_empty ()
+  filed (&f) "/proc/loadavg" "1.50 11.00 10.05 1/2 3\n"
+  filed (&f) "/proc/uptime" "soon\n"
+  second = (id_effect::testing::run_test (changed (s.clone ()))).into_result ().unwrap_or_default ()
+  assert_eq! \-> second.at_ms \-> 3000
+  assert_eq! \-> prop (&second.set) "sys.load1" \-> Some ("1.50".to_string ())
+  assert_eq! \-> prop (&second.set) "sys.load5" \-> None
+  assert_eq! \-> prop (&second.set) "sys.mem_total" \-> None
+  assert_eq! \-> prop (&second.set) "sys.cpu" \-> None
+  assert_eq! \-> prop (&second.set) "sys.io_read" \-> Some ("0".to_string ())
+  assert_eq! \-> second.gone \-> ["sys.uptime".to_string ()].to_vec ()
+  third = (id_effect::testing::run_test (changed (s.clone ()))).into_result ().unwrap_or_default ()
+  only = ((third.set.iter ()).map (\p -> p.0.as_str ())).collect () : Vec (&str)
+  assert_eq! \-> only \-> ["sys.at"].to_vec ()
+  assert! \-> third.gone.is_empty ()
+
+test "this machine's probe reads the kernel's files, its directories, its filesystems and its clock"
+  p = HostProbe
+  assert! \-> (p.text_of "/proc/loadavg").is_some_and (\t -> (load_of (&t)).is_some ())
+  assert_eq! \-> p.text_of "/proc/vpilot-nothing" \-> None
+  assert! \-> (p.entries "/proc").contains (&"loadavg".to_string ())
+  assert! \-> (p.entries "/proc/vpilot-nothing").is_empty ()
+  assert! \-> (p.has "/proc/loadavg") && !(p.has "/proc/vpilot-nothing")
+  assert! \-> (p.space_of "/").is_some_and (\s -> s.0 > 0 && s.1 <= s.0)
+  assert_eq! \-> p.space_of "/proc/vpilot-nothing" \-> None
+  assert_eq! \-> p.space_of "a\u{0}b" \-> None
+  assert! \-> p.clock_ms () > 1600000000000
+  assert_eq! \-> p.home_dir () \-> (std::env::var "HOME").ok ()
+  now = reading_of (&host_probe ())
+  assert! \-> now.load.is_some () && now.cpu.is_some () && now.cores.is_some () && now.uptime.is_some ()
+  assert! \-> now.mem.total.is_some ()
