@@ -25,28 +25,77 @@
 pub add_dir_line : &str -> String
 add_dir_line path = "/add-dir {path}"
 
--- A path as typed, with `~` as `home` ("" when it is not known: left as it is).
+-- A path as typed, with `~` as `home` ("" when it is not known: left as it
+-- is), without the slash at its end.
 pub expanded : &str -> &str -> String
-expanded path _home = path.to_string ()
+expanded path home =
+  p = path.trim ()
+  h = home.trim_end_matches '/'
+  full =
+    | h.is_empty ()                      = p.to_string ()
+    | p == "~"                           = h.to_string ()
+    | (p.strip_prefix "~/") is Some rest = "{h}/{rest}"
+    | _                                  = p.to_string ()
+  cut = full.trim_end_matches '/'
+  | cut.is_empty () && !full.is_empty () = "/".to_string ()
+  | _                                    = cut.to_string ()
 
--- A directory that can be typed into `/add-dir`: absolute, one plain line.
+-- A directory that can be typed into `/add-dir`: absolute, one plain line
+-- (a newline in it would be typed as Enter, and what follows as a prompt).
 pub usable : &str -> Result () String
-usable _path = Ok ()
+usable path =
+  | path.chars ().any (\c -> c.is_control ()) = Err "{path | ?}: a directory is one plain line"
+  | !path.starts_with '/'                     = Err "{path}: a directory is given by its absolute path"
+  | _                                         = Ok ()
+
+-- The longest name a directory gets in the guest.
+pub const NAME_MAX : usize = 64
 
 -- The name a host directory gets under the guest's /work/dirs: its last
 -- component, letters, digits, `.`, `_` and `-` only, not starting with a `.`
 -- or a `-` ("dir" when nothing is left).
 pub guest_name : &str -> String
-guest_name _host = String::new ()
+guest_name host =
+  last = (((std::path::Path::new host).file_name ()).map (\n -> n.to_string_lossy ().to_string ())).unwrap_or_default ()
+  kept = ((last.chars ().filter (\c -> c.is_ascii_alphanumeric () || *c == '.' || *c == '_' || *c == '-')).take NAME_MAX).collect () : String
+  name = kept.trim_start_matches (['.', '-'])
+  | name.is_empty () = "dir".to_string ()
+  | _                = name.to_string ()
 
--- Text without its terminal escape sequences (bold, dim).
+-- Text without its terminal escape sequences (bold, dim): an ESC `[` … up
+-- to its final byte; a lone ESC goes alone.
 pub plain : &str -> String
-plain text = text.to_string ()
+plain text = rust
+  text.chars()
+      .fold((String::new(), 0u8), |(mut out, state), c| match (state, c) {
+          (0, '\u{1b}') => (out, 1),
+          (1, '[') => (out, 2),
+          (2, '\u{40}'..='\u{7e}') => (out, 0),
+          (2, _) => (out, 2),
+          _ => {
+              out.push(c);
+              (out, 0)
+          }
+      })
+      .0
+
+-- How a transcript line holds what a local command (a slash command Claude
+-- Code runs itself) printed.
+pub const STDOUT_OPEN : &str = "<local-command-stdout>"
+pub const STDOUT_CLOSE : &str = "</local-command-stdout>"
 
 -- What a local command printed, when `line` is a transcript line that says
 -- so (`<local-command-stdout>…`), as plain text.
 pub stdout_of : &str -> Option String
-stdout_of _line = None
+stdout_of line =
+  | !line.contains STDOUT_OPEN = None
+  | _ =
+    v = (((serde_json::from_str line) : Result serde_json::Value serde_json::Error).ok ())?
+    content = ((v.pointer "/message/content").and_then (\c -> c.as_str ()))?
+    opened = (content.trim ().strip_prefix STDOUT_OPEN)?
+    inner = (opened.strip_suffix STDOUT_CLOSE)?
+    | v["type"] == "user" = Some $ plain inner
+    | _                   = None
 
 -- What Claude Code made of an `/add-dir`.
 @derive Debug Clone PartialEq Eq
@@ -58,13 +107,20 @@ pub data Outcome
 -- before, or as part of the session's own directory), refused in Claude
 -- Code's words, or nothing: it is not about `path`.
 pub outcome_of : &str -> &str -> Option Outcome
-outcome_of _said _path = None
+outcome_of said path =
+  added = said.starts_with (&"Added {path} as a working directory") || said.starts_with (&"{path} is already added as a working directory") || said.starts_with (&"{path} is inside the current working directory")
+  | path.is_empty ()                                                = None
+  | added                                                           = Some Outcome::Added
+  | said.starts_with (&"{path} ") || said.contains (&" {path} ") = Some $ Outcome::Refused $ said.to_string ()
+  | _                                                               = None
 
 -- The outcomes the transcript's new lines give the directories being added
 -- (`pending`: the host's directory, the path typed): each one's directory,
 -- path and outcome; one the lines do not speak of is left pending.
 pub settled : &[(String, String)] -> &[String] -> Vec (String, String, Outcome)
-settled _pending _lines = Vec::new ()
+settled pending lines =
+  said = (lines.iter ().filter_map (\l -> stdout_of l)).collect () : Vec String
+  (pending.iter ().filter_map (\p -> ((said.iter ()).find_map (\s -> outcome_of s (&p.1))).map (\o -> (p.0.clone (), p.1.clone (), o)))).collect ()
 
 @cfg test
 recorded : Vec String
@@ -107,6 +163,9 @@ test "what Claude Code printed is read off its transcript line, without the term
   assert_eq! \-> stdout_of (&lines[1]) \-> Some ("Added /home/op/extra as a working directory for this session · /permissions to manage".to_string ())
   assert_eq! \-> stdout_of (&lines[3]) \-> Some ("Path /nonexistent/zzz was not found.".to_string ())
   assert_eq! \-> stdout_of "not json" \-> None
+  assert_eq! \-> stdout_of "<local-command-stdout> but not json" \-> None
+  -- Only a user line holds a command's output: an assistant quoting one does not.
+  assert_eq! \-> stdout_of (&(lines[1].replace "\"type\":\"user\"" "\"type\":\"assistant\"")) \-> None
   assert_eq! \-> stdout_of "\u{7b}\"type\":\"user\",\"message\":\u{7b}\"content\":[]\u{7d}\u{7d}" \-> None
 
 test "every recorded answer to /add-dir: added, or refused in Claude Code's words"
@@ -122,6 +181,8 @@ test "every recorded answer to /add-dir: added, or refused in Claude Code's word
   assert_eq! \-> outcome_of (&said[0]) "/home/op/other" \-> None
   assert_eq! \-> outcome_of (&said[0]) "/home/op/ext" \-> None
   assert_eq! \-> outcome_of "Path /work/dirs/ab was not found." "/work/dirs/a" \-> None
+  -- A directory with no path yet (not shared yet) has no answer.
+  assert_eq! \-> outcome_of "Did not add  as a working directory." "" \-> None
 
 test "the transcript's lines settle the directories being added, and leave the others pending"
   pending = [("/data/voltaic".to_string (), "/home/op/extra".to_string ()), ("/data/gone".to_string (), "/nonexistent/zzz".to_string ()), ("/data/later".to_string (), "/work/dirs/later".to_string ())].to_vec ()
