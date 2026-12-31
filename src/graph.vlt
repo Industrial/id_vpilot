@@ -4,7 +4,8 @@
 -- Kinds and edges (every statement valid from the fact's `at_ms`; an edge
 -- that stops holding is retracted, which closes its valid interval):
 --
---   Host               name
+--   Host               name; its figures, each one open: sys.at, sys.load1, sys.cpu,
+--                      sys.mem_used … (src/sysinfo.vlt's PROPS), every value a string
 --   Slot               number, part_of Host
 --   Repository         path (a directory or a clone URL), part_of Host
 --   Branch             name, part_of Repository
@@ -56,7 +57,7 @@
 -- `via` and `answered` are statement properties: statements about the
 -- `runs_on` and `waits_for` statements.
 --
--- Keys name what the plan refers to: `host`, `slot:N`, `repo:PATH`,
+-- Keys name what the plan refers to: `host` (`host/sys.X` its open figures), `slot:N`, `repo:PATH`,
 -- `branch:PATH#NAME`, `s:ID` (a session), `s:ID/turn`, `s:ID/turn/tool:T`,
 -- `s:ID/turn/perm` (or `s:ID/perm` outside a turn), and the open edges
 -- `s:ID/runs_on`, `s:ID/runs_in`, `s:ID/working_on`, `s:ID/waits_for`.
@@ -106,7 +107,10 @@ spec name domain range one = PredSpec {
 
 -- The predicates vpilot writes.
 pub predicates : Vec PredSpec
-predicates = [
+predicates = [session_predicates (), ((crate::sysinfo::PROPS.iter ()).map (\p -> spec p "Host" "str" true)).collect ()].concat ()
+
+session_predicates : Vec PredSpec
+session_predicates = [
   spec "name" "" "str" true,
   spec "number" "" "int" true,
   spec "path" "" "str" true,
@@ -281,6 +285,7 @@ plan_in known host s =
   me = "s:{s.session}"
   f = &s.fact
   | f is Fact::SessionStarted dir backend repo branch slot = [started known host (&me) (&s.session) dir backend, placed known (&me) repo branch (*slot), guest_root (&me) backend repo].concat ()
+  | f is Fact::HostSampled set gone          = host_sampled known host set gone
   | !known.contains (&me)                    = Vec::new ()
   | f is Fact::TurnStarted prompt            = turn_started known (&me) prompt
   | f is Fact::ToolCall tool id              = tool_called known (&me) tool id
@@ -312,13 +317,26 @@ plan_in known host s =
   | f is Fact::ModelSet model effort          = [replaced known (&"{me}/model") (&me) "model" (text model), replaced known (&"{me}/effort") (&me) "effort" (text effort)].concat ()
   | _                                        = Vec::new ()
 
+-- The Host, made and named once.
+host_made : &BTreeSet String -> &str -> Vec Op
+host_made known host =
+  | known.contains "host" = Vec::new ()
+  | _                     = [make "host" "Host", say "host" "name" (text host)].to_vec ()
+
+-- The host's figures (`sys.*`, src/sysinfo.vlt), each a one-valued
+-- statement on the Host under the key `host/NAME`: those that changed
+-- replaced, those no longer read ended. No session is needed: the daemon
+-- says them from its start.
+host_sampled : &BTreeSet String -> &str -> &[(String, String)] -> &[String] -> Vec Op
+host_sampled known host set gone =
+  mut ops = host_made known host
+  (set.iter ()).for_each (\p -> ops.extend (replaced known (&"host/{p.0}") "host" (&p.0) (text (&p.1))))
+  (gone.iter ()).for_each (\k -> ops.extend (closed known (&"host/{k}")))
+  ops
+
 started : &BTreeSet String -> &str -> &str -> &str -> &str -> &str -> Vec Op
 started known host me id dir backend =
-  mut ops = Vec::new ()
-  | !known.contains "host" =
-    ops.push (make "host" "Host")
-    ops.push (say "host" "name" (text host))
-  | _ = ()
+  mut ops = host_made known host
   ops.push (make me "Session")
   ops.push (Op::Alias "session:{id}" (me.to_string ()))
   ops.push (say me "id" (text id))
@@ -1315,3 +1333,31 @@ test "best-of: the run is made once, each candidate tried in it with its gate an
   long_task = "x".repeat (INLINE + 1)
   ops = tried (&BTreeSet::new ()) "s:v1" "bo-2" (&long_task) "true" true 0
   assert! \-> ops.iter ().any (\o -> matches!(o, Op::Say(_, _, p, _) if p == "task_ref"))
+
+@cfg test
+sample : u64 -> &[(&str, &str)] -> &[&str] -> Stamped
+sample ms set gone = Stamped {
+  session = String::new (),
+  at_ms = ms,
+  agent = String::new (),
+  fact = Fact::HostSampled (((set.iter ()).map (\p -> (p.0.to_string (), p.1.to_string ()))).collect ()) (((gone.iter ()).map (\k -> k.to_string ())).collect ()),
+}
+
+test "a host sample needs no session: the Host is made once, each figure one open statement, replaced when it changes, ended when it is gone"
+  facts = [
+    sample 1 (&[("sys.load1", "0.52"), ("sys.mem_total", "1024")]) (&[]),
+    sample 2 (&[("sys.load1", "0.60"), ("sys.cpu", "12.5")]) (&[]),
+    sample 3 (&[]) (&["sys.cpu", "sys.never_said"]),
+    at 4 (Fact::SessionStarted ("/w".to_string ()) ("host".to_string ()) None None None),
+  ].to_vec ()
+  (plans, known) = replay facts
+  assert_eq! \-> plans[0] \-> [make "host" "Host", say "host" "name" (text "drakkar"), named "host/sys.load1" "host" "sys.load1" (text "0.52"), named "host/sys.mem_total" "host" "sys.mem_total" (text "1024")].to_vec ()
+  assert_eq! \-> plans[1] \-> [Op::End ("host/sys.load1".to_string ()), Op::Forget ("host/sys.load1".to_string ()), named "host/sys.load1" "host" "sys.load1" (text "0.60"), named "host/sys.cpu" "host" "sys.cpu" (text "12.5")].to_vec ()
+  assert_eq! \-> plans[2] \-> [Op::End ("host/sys.cpu".to_string ()), Op::Forget ("host/sys.cpu".to_string ())].to_vec ()
+  assert! \-> !plans[3].contains (&make "host" "Host")
+  assert! \-> plans[3].contains (&say "s:v1" "part_of" (to "host"))
+  assert! \-> known.contains "host/sys.load1" && known.contains "host/sys.mem_total" && !known.contains "host/sys.cpu"
+
+test "every figure of the host is a predicate of the Host: a string, one open at a time"
+  ps = predicates ()
+  assert! \-> (crate::sysinfo::PROPS.iter ()).all (\name -> (ps.iter ()).any (\p -> p.name == *name && p.domain == "Host" && p.range == "str" && p.one))

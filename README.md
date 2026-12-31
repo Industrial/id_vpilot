@@ -228,7 +228,7 @@ and the host's gateway); vpilot passes no credential.
 `permission_answered` (`allow`, `always`, `reason`), `permission_offered` (`always_rule`: the rule the pending prompt's always option offers, as drawn; 0.8.1), `session_ended`, `turn_interrupted`, and from the
 transcript `mode_set` (`mode`), `model_set` (`model`, `effort`), `said` (`role`, `text`), `thought`, `tool_used` (`input`),
 `tool_output` (`status`, `output`, `exit`), `spawned`, `todos`, `usage`,
-`committed`, `pushed`, `opened`, `prompted` (`prompt_uuid`: a prompt line's transcript uuid); `dialog_answered` (`dialog`, `answer`, `by`; 0.8.4); `forked` (`from`, `at`, `how`, `turn`: a branch's origin, see *Branches*); and `queued` / `dequeued`; each with `session` and
+`committed`, `pushed`, `opened`, `prompted` (`prompt_uuid`: a prompt line's transcript uuid); `dialog_answered` (`dialog`, `answer`, `by`; 0.8.4); `forked` (`from`, `at`, `how`, `turn`: a branch's origin, see *Branches*); `queued` / `dequeued`; and, about the host and no session, `host_sampled` (`props`, `gone`; see *The host's figures*); each with `session` and
 `at_ms` (a transcript fact's is its line's own time). The
 sink is a capability (`FactSink` in `src/fact.vlt`); the graph below is
 another, and both can be on.
@@ -264,7 +264,7 @@ valid interval, so `AsOf::valid_at(t)` answers "what was true at t"):
 
 | Kind | Statements |
 |---|---|
-| `Host` | `name` (str) |
+| `Host` | `name` (str); its figures `sys.*` (str, one open each; see *The host's figures*) |
 | `Slot` | `number` (int), `part_of` → Host |
 | `Repository` | `path` (str: the directory a session was started from, or the guest's clone URL), `part_of` → Host |
 | `Branch` | `name` (str), `part_of` → Repository |
@@ -308,6 +308,38 @@ hook `ToolCall` (the transcript says them, inside the Subagent), and a
 background subagent working on does not make an idle session `running`.
 Its facts carry `agent` (the call's tool_use_id) in `--facts`.
 
+### The host's figures
+
+From its start and every 2 seconds after, the daemon samples the host it runs
+on and says what changed as a fact about no session (`host_sampled`, `session`
+`""`: `props`, the figures that changed with their new values, and `gone`,
+the names of those that can no longer be read). In the graph each figure is
+one open statement on the `Host` (made at the first sample, before any
+session), replaced when its value changes, so a watch on the Host sees every
+change and `AsOf::valid_at(t)` gives the host as it was. Every value is a
+string:
+
+| Statement | |
+|---|---|
+| `sys.at` | the sample's time, ms since the epoch |
+| `sys.cores` | logical CPUs |
+| `sys.load1`, `sys.load5`, `sys.load15` | `/proc/loadavg`, two decimals |
+| `sys.cpu` | busy % since the sample before (0 to 100, one decimal; busy = total − idle − iowait of `/proc/stat`) |
+| `sys.mem_used`, `sys.mem_total` | bytes; used = MemTotal − MemAvailable |
+| `sys.swap_used`, `sys.swap_total` | bytes |
+| `sys.disk_used`, `sys.disk_total`, `sys.disk_mount` | the filesystem holding `$HOME` (statvfs), in bytes, and its mount point |
+| `sys.io_read`, `sys.io_write` | bytes/second since the sample before, whole disks only (`/sys/block` less `loop*`, `ram*`, `zram*`, `dm-*`, `md*`) |
+| `sys.net_rx`, `sys.net_tx` | bytes/second since the sample before, over the interfaces with `/sys/class/net/IF/device` (no `lo`, no virtual ones) |
+| `sys.uptime` | seconds |
+
+The first sample has no rates (`sys.cpu`, `sys.io_*`, `sys.net_*`). A figure
+that cannot be read is left out; a counter that went back gives no rate. A
+daemon that starts closes the figures the one before it left open, and says
+its own.
+
+The parsers and the sampler are the crate's `sysinfo` module (`id_vpilot::sysinfo`:
+`HostProbe`, `sampler_of`, `sampled`, `props_of`), for any program that
+wants its own machine's figures by the same names.
 ### Branches
 
 A branch is a new session made from another one's conversation (0.7), in

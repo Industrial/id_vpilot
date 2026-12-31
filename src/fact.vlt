@@ -42,6 +42,7 @@ pub data Fact
   | DialogAnswered String String String
   | Tried String String String bool u64
   | Picked String
+  | HostSampled (Vec (String, String)) (Vec String)
 
 -- SessionStarted: the directory it runs in, the backend, the repository it
 -- was started from (a directory or a URL), the branch and the slot, where known. TurnStarted: the prompt.
@@ -79,6 +80,11 @@ pub data Fact
 -- From `vpilot best-of` (src/bestof.vlt): Tried: the session was one of a
 -- best-of run's candidates (the run, its task, its gate command, whether the
 -- gate passed, the diff's size in lines). Picked: it won that run.
+--
+-- From the daemon itself, every few seconds, about no session (`session` is
+-- ""): HostSampled: the host's figures (`sys.*`, src/sysinfo.vlt) that
+-- changed since the sample before, each with its new value, and the names of
+-- those that can no longer be read.
 
 -- A fact about one vpilot session, at a time (milliseconds since the epoch).
 @derive Debug Clone PartialEq Eq
@@ -121,6 +127,7 @@ kind_of f =
   | f is Fact::DialogAnswered _ _ _    = "dialog_answered"
   | f is Fact::Tried _ _ _ _ _         = "tried"
   | f is Fact::Picked _                = "picked"
+  | f is Fact::HostSampled _ _         = "host_sampled"
 
 fields_of : &Fact -> serde_json::Value
 fields_of f =
@@ -153,6 +160,11 @@ fields_of f =
   | f is Fact::DialogAnswered dialog how by = serde_json::json!({"dialog": dialog, "answer": how, "by": by})
   | f is Fact::Tried run task gate passed diff = serde_json::json!({"run": run, "task": task, "gate": gate, "passed": passed, "diff_lines": diff})
   | f is Fact::Picked run                   = serde_json::json!({"run": run})
+  | f is Fact::HostSampled set gone         = serde_json::json!({"props": props_json(set), "gone": gone})
+
+-- Figures as one JSON object, each a string.
+props_json : &[(String, String)] -> serde_json::Value
+props_json props = serde_json::Value::Object (((props.iter ()).map (\p -> (p.0.clone (), serde_json::Value::from (p.1.clone ())))).collect ())
 
 -- A fact as one JSON object: `{"session", "at_ms", "kind", ...fields}`.
 pub fact_json : &Stamped -> serde_json::Value
@@ -241,6 +253,19 @@ test "a fact is one JSON object with its session, time and kind"
   assert_eq! \-> v["session"] \-> "v1"
   assert_eq! \-> v["at_ms"] \-> 7
   assert_eq! \-> v["tool_use_id"] \-> "t1"
+
+test "a host sample is one JSON object: its figures by name, and those gone"
+  s = Stamped {
+    session = String::new (),
+    at_ms = 9,
+    agent = String::new (),
+    fact = Fact::HostSampled ([("sys.load1".to_string (), "0.52".to_string ())].to_vec ()) (["sys.cpu".to_string ()].to_vec ()),
+  }
+  v = fact_json $ &s
+  assert_eq! \-> v["kind"] \-> "host_sampled"
+  assert_eq! \-> v["session"] \-> ""
+  assert_eq! \-> v["props"]["sys.load1"] \-> "0.52"
+  assert_eq! \-> v["gone"][0] \-> "sys.cpu"
 
 test "the JSONL sink appends one line per fact"
   dir = (std::env::temp_dir ()).join "vpilot-facts-{std::process::id ()}"

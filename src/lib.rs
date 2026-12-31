@@ -5,8 +5,11 @@
 //! The pure core: `screen` (dialog recognisers over the vt100 screen),
 //! `event` (hook events, transcript lines), `fsm` (the session state
 //! machine), `launch` (the command line, environment and hooks-only
-//! settings), `api` (the socket's lines), `fact` (facts and their sink) and
-//! `branch` (forks, resumes, retries and edits as plans over a transcript).
+//! settings), `api` (the socket's lines), `fact` (facts and their sink),
+//! `branch` (forks, resumes, retries and edits as plans over a transcript) and
+//! `sysinfo` (the host's load, CPU, memory, disk, IO and network: parsers over
+//! the kernel's files, and a sampler over a small capability, for vpilot's
+//! Host node and for any other program that wants this machine's figures).
 //!
 //! Around it: `backend` (the Backend and Terminal capabilities, host and
 //! scripted), `vm` (vagent's microVMs as a backend), `daemon` (sessions as
@@ -49,6 +52,7 @@ macro_rules! voltaic {
 voltaic!(common);
 voltaic!(screen);
 voltaic!(event);
+voltaic!(sysinfo);
 voltaic!(fact);
 voltaic!(transcript);
 voltaic!(branch);

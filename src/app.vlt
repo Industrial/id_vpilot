@@ -2,7 +2,8 @@
 --
 --   daemon  one acquire/use/release: bind the API and hook sockets; serve
 --           both until interrupted; stop every session and remove the
---           sockets however that ended
+--           sockets however that ended. Beside them, its host's figures
+--           (src/sysinfo.vlt) as facts, every SAMPLE_MS
 --   hook    read the event Claude Code gives on stdin, hand it to the hook
 --           socket, exit 0. Nothing on stdout, ever: a hook's stdout can
 --           become context in the session
@@ -14,7 +15,7 @@ import std::io::{Read, Write}
 import std::sync::Arc
 import std::time::Duration
 
-import id_effect::{Effect, HNil, Never, acquire_use_release, effect, fail, succeed, suspend}
+import id_effect::{Effect, HNil, Never, Schedule, acquire_use_release, effect, fail, succeed, suspend}
 
 import serde_json::Value
 
@@ -26,7 +27,8 @@ import crate::common::VpilotError
 import crate::common::VpilotError::Usage
 import crate::daemon::{ClockTool, Config, Daemon, SystemClock, daemon_of, stop_all}
 import crate::event::envelope
-import crate::fact::{Facts, Fanout, JsonlFacts, NoFacts}
+import crate::fact::{Fact, Facts, Fanout, JsonlFacts, NoFacts, Stamped}
+import crate::sysinfo::{Changes, Sampler, changed, host_probe, sampler_of}
 import crate::cli::graph_token_of
 import crate::store::{Opened, graph_query, opened, served, sink_of}
 import crate::screen::default_policy
@@ -75,6 +77,28 @@ unbound api hooks token = suspend $ move \->
   | _               = None
   succeed (())
 
+-- How often the daemon samples its host.
+pub const SAMPLE_MS : u64 = 2000
+
+-- What a sample changed, as a fact about no session.
+sample_fact : Changes -> Stamped
+sample_fact c = Stamped {
+  session = String::new (),
+  at_ms = c.at_ms,
+  agent = String::new (),
+  fact = Fact::HostSampled c.set c.gone,
+}
+
+-- One sample of the host, published: the figures that changed since the
+-- sample before (the first time, all of them).
+pub host_said : Sampler -> Facts -> Effect () Never HNil
+host_said s facts = (changed s).flat_map (move \c -> facts.0.publish (sample_fact c))
+
+-- The host's figures as facts: at once, then every SAMPLE_MS, for as long as
+-- the daemon serves.
+pub host_sampling : Sampler -> Facts -> Effect () VpilotError HNil
+host_sampling s facts = ((Effect::repeat (move \-> host_said (s.clone ()) (facts.clone ())) (Schedule::spaced (Duration::from_millis SAMPLE_MS))).map (\_ -> ())).widen ()
+
 -- The daemon: serve both sockets (and the graph) until interrupted.
 pub daemon : DaemonOptions -> Daemon -> Option Opened -> Option crate::mesh::Opened -> Effect () VpilotError HNil
 daemon o d g m =
@@ -99,10 +123,12 @@ serving d shown g m pair = effect!
   let h = ~serve_hooks(d.clone(), hooks).fork();
   let s = ~graph_served(g.clone()).fork();
   let n = ~crate::mesh::served(d.clone(), m, g).fork();
+  let y = ~host_sampling(sampler_of(host_probe()), d.facts.clone()).fork();
   ~a.join::<HNil>();
   ~h.join::<HNil>();
   ~s.join::<HNil>();
   ~n.join::<HNil>();
+  ~y.join::<HNil>();
   ()
 
 graph_served : Option Opened -> Effect () VpilotError HNil
@@ -282,3 +308,30 @@ test "facts go to the JSONL file, the graph, both, or nowhere"
   assert! \-> (id_effect::testing::run_test (only_graph.0.publish (s.clone ()))) is id_effect::Exit::Success _
   assert! \-> (id_effect::testing::run_test (none.0.publish (s.clone ()))) is id_effect::Exit::Success _
   assert! \-> (id_effect::testing::run_test (only_file.0.publish s)) is id_effect::Exit::Success _
+
+test "the daemon says its host's figures at once and every two seconds after: all of them first, then what changed"
+  probe = crate::sysinfo::FakeProbe {
+    clock = Arc::new $ std::sync::atomic::AtomicU64::new 1000,
+    step = SAMPLE_MS,
+    ...crate::sysinfo::FakeProbe::default ()
+  }
+  crate::sysinfo::filed (&probe) "/proc/loadavg" "0.52 0.58 0.59 1/467 12345\n"
+  crate::sysinfo::filed (&probe) "/proc/uptime" "90.00 80.00\n"
+  rec = crate::fact::Recorded::default ()
+  sampling = host_sampling (sampler_of (crate::sysinfo::ProbeTool (Arc::new probe))) (Facts (Arc::new (rec.clone ())))
+  id_effect::testing::run_test (sampling.race_first (id_effect::sleep (Duration::from_millis (2 * SAMPLE_MS + 1000))))
+  said = crate::fact::recorded_of (&rec)
+  assert_eq! \-> said.len () \-> 3
+  assert! \-> (said.iter ()).all (\s -> s.session.is_empty () && s.agent.is_empty () && crate::fact::kind_of (&s.fact) == "host_sampled")
+  times = ((said.iter ()).map (\s -> s.at_ms)).collect () : Vec u64
+  assert_eq! \-> times \-> [1000, 3000, 5000].to_vec ()
+  all = [("sys.at", "1000"), ("sys.load1", "0.52"), ("sys.load5", "0.58"), ("sys.load15", "0.59"), ("sys.uptime", "90")].map (\p -> (p.0.to_string (), p.1.to_string ()))
+  assert_eq! \-> said[0].fact \-> Fact::HostSampled (all.to_vec ()) (Vec::new ())
+  assert_eq! \-> said[1].fact \-> Fact::HostSampled ([("sys.at".to_string (), "3000".to_string ())].to_vec ()) (Vec::new ())
+
+test "this host's probe gives the daemon its figures"
+  rec = crate::fact::Recorded::default ()
+  id_effect::testing::run_test (host_said (sampler_of (host_probe ())) (Facts (Arc::new (rec.clone ()))))
+  said = crate::fact::recorded_of (&rec)
+  assert_eq! \-> said.len () \-> 1
+  assert! \-> matches!(&said[0].fact, Fact::HostSampled(set, gone) if gone.is_empty() && set.iter().any(|p| p.0 == "sys.load1"))

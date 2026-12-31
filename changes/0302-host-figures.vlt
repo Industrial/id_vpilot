@@ -1,0 +1,10 @@
+-- The host's figures as facts: the daemon samples the host it runs on
+-- (load, CPU, memory, disk, IO, network, uptime; src/sysinfo.vlt) at its
+-- start and every 2 seconds after, and says what changed as `host_sampled`,
+-- which the graph keeps as `sys.*` statements of its Host. Atlas's host
+-- cards read them; before, a Host had a name and nothing else.
+
+import id_vbdd::change::{Change, adds, implemented}
+
+pub change : Change
+change = adds (implemented "0302-host-figures" "the daemon says its host's load, CPU, memory, disk, IO and network as facts" "Atlas shows each host's live figures on its card, and vpilot is on every host: it samples the host it runs on and publishes the figures as properties of its own Host node, over the facts it already publishes") (&["facts/host/host-figures"])

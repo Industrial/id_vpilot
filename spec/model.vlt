@@ -163,6 +163,7 @@ model = model_of $ [
     fact "graph.dialog_answered",
     fact "graph.tried",
     fact "graph.picked",
+    fact "graph.host_sampled",
     -- The screens the parser recognises.
     screen "screen.trust" (&["starting"]),
     screen "screen.mcp" (&["starting"]),
