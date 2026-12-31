@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.10.2
+
+### Fixes and other changes
+
+- chore(deps): bump id_vbdd to v0.4.0 (#71) (03d91ca)
+
 ## 0.10.1
 
 ### Fixes and other changes
