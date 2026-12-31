@@ -1,0 +1,132 @@
+-- A session's added directories (`add-dir`). Claude Code keeps the directory
+-- it was started in; `/add-dir PATH`, typed into it, gives it another. Pure:
+-- the line typed, the name a directory gets in a VM, and what Claude Code
+-- said of it.
+--
+-- What Claude Code 2.1.330 does with `/add-dir PATH` (recorded:
+-- src/fixtures/screens/add-dir.txt, src/fixtures/transcripts/add-dir.jsonl):
+--
+--   a directory it can add     the dialog "Add directory to workspace" (Yes,
+--                              for this session / Yes, and remember / No);
+--                              answered, a transcript line
+--                              `<local-command-stdout>Added PATH as a working
+--                              directory for this session …`, or `Did not add
+--                              PATH as a working directory.`
+--   one it has already         `PATH is already added as a working directory.`
+--   one under its own          `PATH is inside the current working directory …`
+--   no such path               `Path PATH was not found.`
+--   a file                     `PATH is not a directory. …`
+--
+-- No hook fires for a local command: the transcript line is the only word
+-- Claude Code gives, so that line confirms an add (or refuses it), and the
+-- daemon reads the transcript until it is there (src/daemon.vlt).
+
+-- The line that adds `path` to a running session.
+pub add_dir_line : &str -> String
+add_dir_line path = "/add-dir {path}"
+
+-- A path as typed, with `~` as `home` ("" when it is not known: left as it is).
+pub expanded : &str -> &str -> String
+expanded path _home = path.to_string ()
+
+-- A directory that can be typed into `/add-dir`: absolute, one plain line.
+pub usable : &str -> Result () String
+usable _path = Ok ()
+
+-- The name a host directory gets under the guest's /work/dirs: its last
+-- component, letters, digits, `.`, `_` and `-` only, not starting with a `.`
+-- or a `-` ("dir" when nothing is left).
+pub guest_name : &str -> String
+guest_name _host = String::new ()
+
+-- Text without its terminal escape sequences (bold, dim).
+pub plain : &str -> String
+plain text = text.to_string ()
+
+-- What a local command printed, when `line` is a transcript line that says
+-- so (`<local-command-stdout>…`), as plain text.
+pub stdout_of : &str -> Option String
+stdout_of _line = None
+
+-- What Claude Code made of an `/add-dir`.
+@derive Debug Clone PartialEq Eq
+pub data Outcome
+  = Added
+  | Refused String
+
+-- What `said` (a local command's output) says of `/add-dir PATH`: added (now,
+-- before, or as part of the session's own directory), refused in Claude
+-- Code's words, or nothing: it is not about `path`.
+pub outcome_of : &str -> &str -> Option Outcome
+outcome_of _said _path = None
+
+-- The outcomes the transcript's new lines give the directories being added
+-- (`pending`: the host's directory, the path typed): each one's directory,
+-- path and outcome; one the lines do not speak of is left pending.
+pub settled : &[(String, String)] -> &[String] -> Vec (String, String, Outcome)
+settled _pending _lines = Vec::new ()
+
+@cfg test
+recorded : Vec String
+recorded = ((((std::fs::read_to_string "{env!("CARGO_MANIFEST_DIR")}/src/fixtures/transcripts/add-dir.jsonl").expect "fixture").lines ()).map (\l -> l.to_string ())).collect ()
+
+test "the line typed, and a path under ~"
+  assert_eq! \-> add_dir_line "/work/dirs/voltaic" \-> "/add-dir /work/dirs/voltaic"
+  assert_eq! \-> expanded " ~/src/x " "/home/op" \-> "/home/op/src/x"
+  assert_eq! \-> expanded "~" "/home/op/" \-> "/home/op"
+  assert_eq! \-> expanded "~/src" "" \-> "~/src"
+  assert_eq! \-> expanded "/data/x/" "/home/op" \-> "/data/x"
+  assert_eq! \-> expanded "/" "/home/op" \-> "/"
+  assert_eq! \-> expanded "~other/x" "/home/op" \-> "~other/x"
+
+test "a directory is an absolute path on one plain line"
+  assert! \-> (usable "/data/Code/rust/voltaic").is_ok ()
+  assert! \-> (usable "/with space/x").is_ok ()
+  assert! \-> ((usable "src/x").expect_err "relative").contains "absolute"
+  assert! \-> (usable "").is_err ()
+  assert! \-> (usable "~/x").is_err ()
+  assert! \-> ((usable "/a\n/exit").expect_err "two lines").contains "plain"
+  assert! \-> (usable "/a\u{1b}b").is_err ()
+
+test "a directory's name in the guest: its last component, plain"
+  assert_eq! \-> guest_name "/data/Code/rust/voltaic" \-> "voltaic"
+  assert_eq! \-> guest_name "/home/op/.dotfiles/" \-> "dotfiles"
+  assert_eq! \-> guest_name "/srv/my repo;rm -rf" \-> "myreporm-rf"
+  assert_eq! \-> guest_name "/srv/-x" \-> "x"
+  assert_eq! \-> guest_name "/" \-> "dir"
+  assert_eq! \-> guest_name "/srv/…" \-> "dir"
+
+test "what Claude Code printed is read off its transcript line, without the terminal's escapes"
+  lines = recorded ()
+  assert_eq! \-> plain "Added \u{1b}[1m/x\u{1b}[22m as \u{1b}[2m· y\u{1b}[22m" \-> "Added /x as · y"
+  assert_eq! \-> plain "no escapes" \-> "no escapes"
+  assert_eq! \-> plain "cut \u{1b}[1" \-> "cut "
+  assert_eq! \-> plain "bare \u{1b}x" \-> "bare x"
+  -- The command's own line is not its output.
+  assert_eq! \-> stdout_of (&lines[0]) \-> None
+  assert_eq! \-> stdout_of (&lines[1]) \-> Some ("Added /home/op/extra as a working directory for this session · /permissions to manage".to_string ())
+  assert_eq! \-> stdout_of (&lines[3]) \-> Some ("Path /nonexistent/zzz was not found.".to_string ())
+  assert_eq! \-> stdout_of "not json" \-> None
+  assert_eq! \-> stdout_of "\u{7b}\"type\":\"user\",\"message\":\u{7b}\"content\":[]\u{7d}\u{7d}" \-> None
+
+test "every recorded answer to /add-dir: added, or refused in Claude Code's words"
+  said = ((recorded ()).iter ().filter_map (\l -> stdout_of l)).collect () : Vec String
+  assert_eq! \-> said.len () \-> 6
+  assert_eq! \-> outcome_of (&said[0]) "/home/op/extra" \-> Some Outcome::Added
+  assert_eq! \-> outcome_of (&said[1]) "/nonexistent/zzz" \-> Some (Outcome::Refused ("Path /nonexistent/zzz was not found.".to_string ()))
+  assert_eq! \-> outcome_of (&said[2]) "/home/op/extra" \-> Some Outcome::Added
+  assert_eq! \-> outcome_of (&said[3]) "/home/op/work/sub" \-> Some Outcome::Added
+  assert_eq! \-> outcome_of (&said[4]) "/home/op/work/a.txt" \-> Some (Outcome::Refused ("/home/op/work/a.txt is not a directory. Did you mean to add the parent directory /home/op/work?".to_string ()))
+  assert_eq! \-> outcome_of (&said[5]) "/home/op/third" \-> Some (Outcome::Refused ("Did not add /home/op/third as a working directory.".to_string ()))
+  -- Another directory's answer, and one whose name only starts the same, say nothing of this one.
+  assert_eq! \-> outcome_of (&said[0]) "/home/op/other" \-> None
+  assert_eq! \-> outcome_of (&said[0]) "/home/op/ext" \-> None
+  assert_eq! \-> outcome_of "Path /work/dirs/ab was not found." "/work/dirs/a" \-> None
+
+test "the transcript's lines settle the directories being added, and leave the others pending"
+  pending = [("/data/voltaic".to_string (), "/home/op/extra".to_string ()), ("/data/gone".to_string (), "/nonexistent/zzz".to_string ()), ("/data/later".to_string (), "/work/dirs/later".to_string ())].to_vec ()
+  got = settled (&pending) (&recorded ())
+  assert_eq! \-> got.len () \-> 2
+  assert_eq! \-> got[0] \-> ("/data/voltaic".to_string (), "/home/op/extra".to_string (), Outcome::Added)
+  assert_eq! \-> (got[1].0.as_str (), got[1].2.clone ()) \-> ("/data/gone", Outcome::Refused ("Path /nonexistent/zzz was not found.".to_string ()))
+  assert! \-> (settled (&pending) (&[])).is_empty ()

@@ -388,3 +388,15 @@ test "allow is Enter, deny Esc; a device attributes query gets its answer; a num
   assert! \-> (replies b"plain" (0, 0)).is_empty ()
   (rows, _) = permission_options "Do you want to proceed?\n❯ 1. Yes\n  a. not a row\n  2. No\n"
   assert_eq! \-> rows \-> ["Yes".to_string (), "No".to_string ()].to_vec ()
+
+-- Claude Code 2.1.330's answer to `/add-dir PATH` for a directory it can
+-- add, recorded: a dialog, the cursor on "Yes, for this session".
+test "the add-directory dialog is recognised, with where its cursor is"
+  text = (std::fs::read_to_string "{env!("CARGO_MANIFEST_DIR")}/src/fixtures/screens/add-dir.txt").expect "fixture"
+  shown = "{recognise (&text) | ?}"
+  assert_eq! \-> shown.as_str () \-> "AddDir(true)"
+  moved = (text.replace "❯ 1. Yes, for this session" "  1. Yes, for this session").replace "  3. No" "❯ 3. No"
+  elsewhere = "{recognise (&moved) | ?}"
+  assert_eq! \-> elsewhere.as_str () \-> "AddDir(false)"
+  -- Half-drawn (its title, not yet its options): not the dialog yet.
+  assert_eq! \-> recognise "  Add directory to workspace\n\n  /home/op/extra\n" \-> Screen::Other

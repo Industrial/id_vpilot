@@ -2394,3 +2394,172 @@ test "a best-of verdict is said of a running session: Tried, and Picked for the 
   assert! \-> matches!(id_effect::testing::run_test(tried(d.clone(), lost)), id_effect::Exit::Success(ref v) if v["picked"] == false)
   e = id_effect::testing::expect_exit_failure $ id_effect::testing::run_test (tried (d.clone ()) (Trial { id = "v9".to_string (), ...t }))
   assert_eq! \-> e.to_string () \-> "no session v9"
+
+-- A request as the socket takes it: its line parsed, then answered.
+@cfg test
+asked : Daemon -> Value -> Effect Value VpilotError HNil
+asked d line = suspend $ move \->
+  | crate::api::parse_request (&line.to_string ()) is Err e = fail $ Usage e
+  | crate::api::parse_request (&line.to_string ()) is Ok r  = crate::server::replied d r
+
+-- What Claude Code writes in its transcript once an `/add-dir` is done.
+@cfg test
+printed : &str -> String
+printed said = json!({"type": "user", "message": {"role": "user", "content": format!("<local-command-stdout>{said}</local-command-stdout>")}, "uuid": "u-dir", "timestamp": "2026-12-31T18:08:22.672Z"}).to_string ()
+
+-- Two directories asked of a session at its input box: the first Claude
+-- Code asks about (its dialog) and adds; the second it does not find.
+-- (the first answer, the list before Claude Code said anything, after it
+-- added the first, the second answer, the list at the end)
+@cfg test
+dirs_scenario : Scripted -> Daemon -> Effect (Value, Value, Value, Value, Value) VpilotError HNil
+dirs_scenario sc d =
+  out = sc.term.output.clone ()
+  guest = sc.named == "vm"
+  slot = Guest {
+    slot = 1,
+    base = None,
+    repo = Some ("https://x/r".to_string ()),
+    export = false,
+  }
+  start_req = Start {
+    dir = "/w".to_string (),
+    branch = (Some ("probe".to_string ())).filter (\_ -> guest),
+    vm = (Some slot).filter (\_ -> guest),
+    backend = sc.named.clone (),
+    args = Vec::new (),
+  }
+  sc_lines = Arc::clone $ &sc.lines
+  first_path =
+    | guest = "/work/dirs/voltaic"
+    | _     = "/data/Code/rust/voltaic"
+  second_path =
+    | guest = "/work/dirs/gone"
+    | _     = "/data/gone"
+  effect!
+    let tick = || sleep::<VpilotError, HNil>(Duration::from_millis(20));
+    let started = ~start(d.clone(), start_req);
+    let id = started["id"].as_str().unwrap_or_default().to_string();
+    ~out.offer::<VpilotError, HNil>(frame("idle"));
+    ~tick();
+    ~ingest(d.clone(), hook_line(&id, "ok-SessionStart"));
+    let first = ~asked(d.clone(), json!({"op": "add-dir", "id": id, "path": "/data/Code/rust/voltaic"}));
+    ~tick();
+    ~out.offer::<VpilotError, HNil>(frame("add-dir"));
+    ~sleep::<VpilotError, HNil>(Duration::from_millis(400));
+    let before = ~list(d.clone());
+    if let Ok(mut l) = sc_lines.lock() { l.push(printed(&format!("Added \u{1b}[1m{first_path}\u{1b}[22m as a working directory for this session \u{1b}[2m· /permissions to manage\u{1b}[22m"))); }
+    ~out.offer::<VpilotError, HNil>(frame("idle"));
+    ~sleep::<VpilotError, HNil>(Duration::from_millis(700));
+    let after = ~list(d.clone());
+    let second = ~asked(d.clone(), json!({"op": "add-dir", "id": id, "path": "/data/gone"}));
+    if let Ok(mut l) = sc_lines.lock() { l.push(printed(&format!("Path \u{1b}[1m{second_path}\u{1b}[22m was not found."))); }
+    ~sleep::<VpilotError, HNil>(Duration::from_millis(700));
+    let last = ~list(d.clone());
+    ~out.offer::<VpilotError, HNil>(None);
+    ~tick();
+    (first, before, after, second, last)
+
+-- The facts of one kind, as their JSON.
+@cfg test
+said_of : &Recorded -> &str -> Vec Value
+said_of rec kind = (((recorded_of rec).iter ().map (\f -> crate::fact::fact_json f)).filter (\v -> v["kind"] == kind)).collect ()
+
+test "a VM session is given the host's directory by the path its guest has it at; it is the session's only once Claude Code says so"
+  mut sc = scripted ()
+  sc.named := "vm".to_string ()
+  rec = Recorded::default ()
+  d = world (sc.clone ()) (rec.clone ())
+  exit = id_effect::testing::run_test (dirs_scenario (sc.clone ()) d)
+  | exit is id_effect::Exit::Success (first, before, after, second, last) =
+    -- The host's path in, the guest's path typed: never the host's.
+    assert_eq! \-> (first["dir"].clone (), first["path"].clone ()) \-> (json!("/data/Code/rust/voltaic"), json!("/work/dirs/voltaic"))
+    typed = typed_of $ &sc.term
+    at = (typed.iter ().position (\k -> k == "/add-dir /work/dirs/voltaic")).expect "the guest's path typed"
+    assert! \-> !typed.iter ().any (\k -> k.contains "/add-dir /data/")
+    -- Claude Code's dialog is answered: Enter after the line's own Enter.
+    assert_eq! \-> typed.get (std::ops::Range { start = at + 1, end = at + 3 }) \-> Some ([ENTER.to_string (), ENTER.to_string ()].as_slice ())
+    assert_eq! \-> said_of (&rec) "dialog_answered" \-> [json!({"kind": "dialog_answered", "session": "v5-1", "at_ms": 5, "dialog": "add-dir", "answer": "accepted", "by": "policy"})].to_vec ()
+    -- Typed is not added: only Claude Code's own word makes it one of the session's.
+    assert_eq! \-> before["sessions"][0]["added_dirs"] \-> json!([])
+    assert_eq! \-> after["sessions"][0]["added_dirs"] \-> json!([{"dir": "/data/Code/rust/voltaic", "path": "/work/dirs/voltaic"}])
+    assert_eq! \-> after["sessions"][0]["dir_refused"] \-> Value::Null
+    -- The second: typed by the guest's path too, refused in Claude Code's words, not added.
+    assert_eq! \-> second["path"] \-> "/work/dirs/gone"
+    assert_eq! \-> last["sessions"][0]["added_dirs"] \-> after["sessions"][0]["added_dirs"]
+    assert_eq! \-> last["sessions"][0]["dir_refused"] \-> json!({"at_ms": 5, "dir": "/data/gone", "reason": "Path /work/dirs/gone was not found."})
+    added = said_of (&rec) "dirs_added"
+    assert_eq! \-> added.len () \-> 1
+    assert_eq! \-> added[0]["dirs"] \-> json!([{"dir": "/data/Code/rust/voltaic", "path": "/work/dirs/voltaic"}])
+    refused = said_of (&rec) "dir_refused"
+    assert_eq! \-> refused.len () \-> 1
+    assert_eq! \-> (refused[0]["dir"].clone (), refused[0]["reason"].clone ()) \-> (json!("/data/gone"), json!("Path /work/dirs/gone was not found."))
+  | exit is other = panic! \-> "adding a directory to a VM session: {other | ?}"
+
+test "a host session is given the directory as it is, confirmed the same way"
+  sc = scripted ()
+  rec = Recorded::default ()
+  d = world (sc.clone ()) (rec.clone ())
+  exit = id_effect::testing::run_test (dirs_scenario (sc.clone ()) d)
+  | exit is id_effect::Exit::Success (first, before, after, _second, last) =
+    assert_eq! \-> (first["dir"].clone (), first["path"].clone ()) \-> (json!("/data/Code/rust/voltaic"), json!("/data/Code/rust/voltaic"))
+    assert! \-> (typed_of (&sc.term)).contains (&"/add-dir /data/Code/rust/voltaic".to_string ())
+    assert_eq! \-> before["sessions"][0]["added_dirs"] \-> json!([])
+    assert_eq! \-> after["sessions"][0]["added_dirs"] \-> json!([{"dir": "/data/Code/rust/voltaic", "path": "/data/Code/rust/voltaic"}])
+    assert_eq! \-> last["sessions"][0]["dir_refused"]["reason"] \-> "Path /data/gone was not found."
+  | exit is other = panic! \-> "adding a directory to a host session: {other | ?}"
+
+-- What is refused before anything is typed, what waits for the input box,
+-- and what happens to a directory Claude Code never answers about.
+@cfg test
+dirs_refused_scenario : Scripted -> Daemon -> Effect (Vec String, Value, Vec String) VpilotError HNil
+dirs_refused_scenario sc d =
+  out = sc.term.output.clone ()
+  start_req = Start {
+    dir = "/w".to_string (),
+    branch = None,
+    vm = None,
+    backend = "scripted".to_string (),
+    args = Vec::new (),
+  }
+  effect!
+    let tick = || sleep::<VpilotError, HNil>(Duration::from_millis(20));
+    let said = |e: VpilotError| id_effect::succeed::<Value, VpilotError, HNil>(json!(e.to_string()));
+    let started = ~start(d.clone(), start_req);
+    let id = started["id"].as_str().unwrap_or_default().to_string();
+    let add = |path: &str| asked(d.clone(), json!({"op": "add-dir", "id": id, "path": path}));
+    let mut refusals: Vec<String> = Vec::new();
+    // Before the input box is up.
+    refusals.push((~add("/data/early").catch(said)).as_str().unwrap_or("ok").to_string());
+    ~out.offer::<VpilotError, HNil>(frame("idle"));
+    ~tick();
+    ~ingest(d.clone(), hook_line(&id, "ok-SessionStart"));
+    refusals.push((~add("src/x").catch(said)).as_str().unwrap_or("ok").to_string());
+    refusals.push((~asked(d.clone(), json!({"op": "add-dir", "id": "v9", "path": "/x"})).catch(said)).as_str().unwrap_or("ok").to_string());
+    // While a turn runs it waits its turn, like any prompt.
+    ~send(d.clone(), id.clone(), "first".to_string());
+    ~ingest(d.clone(), hook_line(&id, "ok-UserPromptSubmit"));
+    let queued = ~add("/data/later");
+    let typed_then = typed_of(&sc.term);
+    refusals.push((~add("/data/later").catch(said)).as_str().unwrap_or("ok").to_string());
+    ~ingest(d.clone(), hook_line(&id, "ok-Stop"));
+    ~sleep::<VpilotError, HNil>(Duration::from_millis(500));
+    ~out.offer::<VpilotError, HNil>(None);
+    ~tick();
+    (refusals, queued, typed_then)
+
+test "a directory is not added before the input box is up, by a relative path, to no session, or twice at once; while a turn runs it is queued"
+  sc = scripted ()
+  rec = Recorded::default ()
+  d = world (sc.clone ()) (rec.clone ())
+  exit = id_effect::testing::run_test (dirs_refused_scenario (sc.clone ()) d)
+  | exit is id_effect::Exit::Success (refusals, queued, typed_then) =
+    assert_eq! \-> refusals[0] \-> "v5-1 is starting: a directory is added at the input box"
+    assert! \-> refusals[1].contains "absolute"
+    assert_eq! \-> refusals[2] \-> "no session v9"
+    assert_eq! \-> refusals[3] \-> "/data/later is being added to v5-1 already"
+    assert_eq! \-> (queued["queued"].clone (), queued["path"].clone ()) \-> (json!(1), json!("/data/later"))
+    assert! \-> !typed_then.iter ().any (\k -> k.contains "/add-dir")
+    assert! \-> (typed_of (&sc.term)).contains (&"/add-dir /data/later".to_string ())
+    assert_eq! \-> (said_of (&rec) "queued").len () \-> 1
+  | exit is other = panic! \-> "refused directories: {other | ?}"

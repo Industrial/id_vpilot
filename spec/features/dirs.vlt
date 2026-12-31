@@ -1,0 +1,73 @@
+-- Area: dirs. A running session's added directories (`add-dir`): the line
+-- typed, Claude Code's dialog answered, and only Claude Code's own word (its
+-- transcript line) making a directory one of the session's, or refusing it.
+
+import id_vbdd::tree::{Feature, Scenario, contains, feature, given_fixture, lacks, output, rule, scenario, then}
+
+import crate::steps::{act, facts, played, refused, shows}
+
+-- Claude Code asks about the directory (its dialog); vpilot takes "Yes, for
+-- this session", and the directory is the session's once the transcript
+-- says it was added.
+added : Scenario
+added =
+  steps = [
+    given_fixture "add-dir",
+    act (&["cli.start", "api.start"]) (&["start", "$WORK"]),
+    shows (&["ls"]) (contains "\tidle\t"),
+    act (&["cli.add-dir", "api.add-dir", "screen.add_dir", "graph.dirs_added"]) (&["add-dir", "$S", "$WORK/extra"]),
+    then (output ()) (contains "/extra"),
+    played (contains "got /add-dir "),
+    played (contains "got <enter>"),
+    played (contains "\"kind\":\"dirs_added\""),
+    played (contains "\"by\":\"policy\",\"dialog\":\"add-dir\""),
+    shows (&["ls"]) (contains "\tidle\t"),
+    facts (&["sessions"]) (contains "\"added_dirs\":\""),
+    facts (&["sessions"]) (contains "/extra\\t"),
+    played (lacks "mismatch"),
+    act (&["cli.stop", "api.stop@idle"]) (&["stop", "$S"]),
+  ].to_vec ()
+  scenario "added" "a directory Claude Code adds: its dialog answered, the directory the session's once its transcript says so" steps
+
+-- Claude Code does not find the second directory: its words are the
+-- refusal's reason, and the directory is not one of the session's.
+not_found : Scenario
+not_found =
+  steps = [
+    given_fixture "add-dir",
+    act (&["cli.start", "api.start"]) (&["start", "$WORK"]),
+    shows (&["ls"]) (contains "\tidle\t"),
+    act (&["cli.add-dir", "api.add-dir"]) (&["add-dir", "$S", "$WORK/extra"]),
+    played (contains "\"kind\":\"dirs_added\""),
+    act (&["cli.add-dir", "api.add-dir", "graph.dir_refused"]) (&["add-dir", "$S", "$WORK/other"]),
+    played (contains "\"kind\":\"dir_refused\""),
+    played (contains "/other was not found."),
+    facts (&["sessions"]) (lacks "/other\\t"),
+    played (lacks "mismatch"),
+    act (&["cli.stop", "api.stop@idle"]) (&["stop", "$S"]),
+  ].to_vec ()
+  scenario "not-found" "a directory Claude Code does not find is refused in its words, and not added" steps
+
+-- A path that is no directory of the host's never reaches Claude Code.
+no_directory : Scenario
+no_directory =
+  steps = [
+    given_fixture "idle",
+    act (&["cli.start", "api.start"]) (&["start", "$WORK"]),
+    shows (&["ls"]) (contains "\tidle\t"),
+    refused (&["cli.add-dir", "api.add-dir"]) (&["add-dir", "$S", "$WORK/nowhere"]),
+    then (output ()) (contains "is not a directory"),
+    refused (&["cli.add-dir", "api.add-dir"]) (&["add-dir", "$S", "relative/path"]),
+    then (output ()) (contains "absolute"),
+    played (lacks "got /add-dir"),
+    act (&["cli.stop", "api.stop@idle"]) (&["stop", "$S"]),
+    played (contains "exit 0"),
+  ].to_vec ()
+  scenario "no-directory" "a path that is no directory on the host, or not absolute, is refused and nothing is typed" steps
+
+pub area : Feature
+area =
+  rules = [
+    rule "add" "A directory is added to a running session, and is its once Claude Code says so" ([added (), not_found (), no_directory ()].to_vec ()),
+  ].to_vec ()
+  feature "dirs" "A running session's added directories" rules

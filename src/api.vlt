@@ -470,3 +470,11 @@ test "a best-of verdict round-trips; it acts, and its id is made local"
   | localized "drakkar" r is Ok (Request::Tried got) = assert_eq! \-> got.id \-> "v1"
   | _ = panic! \-> "tried"
   assert! \-> (parse_request (&((json!({"op": "tried", "id": "v1"})).to_string ()))).is_err ()
+
+test "add-dir names a session and a directory of the host's; it acts, and its id is made local"
+  line = json!({"op": "add-dir", "id": "drakkar/v1", "path": "/data/Code/rust/voltaic"}).to_string ()
+  r = (request_in "drakkar" (&line)).expect "add-dir is a request"
+  assert_eq! \-> request_json (&r) \-> json!({"op": "add-dir", "id": "v1", "path": "/data/Code/rust/voltaic"})
+  assert! \-> !reads (&r)
+  assert_eq! \-> parse_request (&json!({"op": "add-dir", "id": "v1"}).to_string ()) \-> Err ("\"path\" is required and must be a string".to_string ())
+  assert! \-> (request_in "drakkar" (&json!({"op": "add-dir", "id": "muninn/v1", "path": "/x"}).to_string ())).is_err ()

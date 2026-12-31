@@ -39,6 +39,7 @@ features = [
     crate::features::remote::area (),
     crate::features::cli::area (),
     crate::features::bestof::area (),
+    crate::features::dirs::area (),
   ].to_vec ()
 
 pub changes : Vec Change
