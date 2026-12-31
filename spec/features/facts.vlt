@@ -77,10 +77,26 @@ read_back =
   ].to_vec ()
   scenario "graph-facts" "graph facts reads a session's tool calls, tokens and todos back from the graph" steps
 
+-- The daemon's own host (changes/0302-host-figures.vlt): its load, memory
+-- and uptime are facts from the daemon's start, before any session; the
+-- rates (CPU, IO, network) follow with the second sample.
+host_figures : Scenario
+host_figures =
+  steps = [
+    given_fixture "idle",
+    act (&["cli.ls", "api.list", "graph.host_sampled"]) (&["ls"]),
+    played (contains "\"kind\":\"host_sampled\""),
+    played (contains "\"sys.at\":\""),
+    played (contains "\"sys.load1\":\""),
+    played (contains "\"sys.mem_total\":\""),
+    played (contains "\"sys.cpu\":\""),
+  ].to_vec ()
+  scenario "host-figures" "the daemon says its host's figures as facts from its start, and the rates from its second sample" steps
 pub area : Feature
 area =
   rules = [
     rule "transcript" "What a turn did is in the graph as facts" ([work ()].to_vec ()),
     rule "read" "The facts can be read back from the graph" ([read_back ()].to_vec ()),
+    rule "host" "The host's own figures are facts too" ([host_figures ()].to_vec ()),
   ].to_vec ()
   feature "facts" "The facts in the graph" rules
