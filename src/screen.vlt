@@ -29,7 +29,7 @@ recognise text =
   | text.contains "Yes, I trust this folder"                                         = Screen::Trust $ selected text "Yes, I trust this folder"
   | mcp_cleared text                                                                  = Screen::McpCleared
   | text.contains "MCP servers found in this project" || text.contains "Esc to reject all" = Screen::Mcp
-  | text.contains "Allow external CLAUDE.md file imports?"                            = Screen::Imports $ selected text "No, disable external imports"
+  | imports_drawn text                                                                = Screen::Imports $ selected text "No, disable external imports"
   | text.contains "Do you want to proceed?" && text.contains "Esc to cancel"         = Screen::Permission
   | input_box text                                                                    = Screen::Ready
   | _                                                                                 = Screen::Other
@@ -39,6 +39,12 @@ recognise text =
 -- selected". It stays up until that is confirmed (Enter: none enabled).
 mcp_cleared : &str -> bool
 mcp_cleared text = text.contains "MCP servers found in this project" && !text.contains "[✔]" && selected text "Enable selected"
+
+-- The external-imports dialog with both its options drawn: a dialog read
+-- half-drawn (the title, not yet the cursor's line) is not taken for one
+-- with the cursor off "No", which would get an Up it does not need.
+imports_drawn : &str -> bool
+imports_drawn text = text.contains "Allow external CLAUDE.md file imports?" && text.contains "No, disable external imports" && text.contains "Yes, allow external imports"
 
 -- Whether the line holding `option` has the selection cursor.
 selected : &str -> &str -> bool
@@ -230,6 +236,8 @@ screen name =
 
 test "every recorded dialog is recognised"
   assert_eq! \-> screen "imports" \-> Screen::Imports true
+  -- Half-drawn, up to its options: not the dialog yet.
+  assert_eq! \-> recognise "  Allow external CLAUDE.md file imports?\n  External imports:\n    /home/op/AGENTS.md\n" \-> Screen::Other
   assert_eq! \-> screen "mcp-select" \-> Screen::Mcp
   assert_eq! \-> screen "mcp-cleared" \-> Screen::McpCleared
   assert_eq! \-> screen "trust" \-> Screen::Trust false
