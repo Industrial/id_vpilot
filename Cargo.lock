@@ -862,7 +862,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1698,8 +1698,8 @@ dependencies = [
 
 [[package]]
 name = "id_vbdd"
-version = "0.4.1"
-source = "git+https://github.com/Industrial/id_vbdd?tag=v0.4.1#a9227dfd31f9050037b867e7b381cbffa4f64b53"
+version = "0.4.2"
+source = "git+https://github.com/Industrial/id_vbdd?tag=v0.4.2#fce43aa855a2db073931188d1481e9e10667f957"
 dependencies = [
  "id_effect",
  "id_effect_cli",
@@ -2507,7 +2507,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2790,7 +2790,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2848,7 +2848,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
