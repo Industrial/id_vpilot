@@ -379,7 +379,18 @@ apply_now d c input =
     announce = announced (d.clone ()) (c.clone ()) (old.clone ()) (next.clone ())
     d3 = d.clone ()
     c3 = c.clone ()
-    ((announce.widen ()).flat_map (move \_ -> acted d2 c2 acts)).flat_map (move \_ -> drained d3 c3 old next)
+    (reports, rest) = reports_first acts
+    reported = acted (d.clone ()) (c.clone ()) reports
+    (((reported.flat_map (move \_ -> announce.widen ())).flat_map (move \_ -> acted d2 c2 rest))).flat_map (move \_ -> drained d3 c3 old next)
+
+-- A turn's error goes out before the state it leaves the session in (as the
+-- Stop hook does before `idle`): a watcher that sees `idle` knows whether the
+-- turn failed (`vpilot run`).
+pub reports_first : Vec Action -> (Vec Action, Vec Action)
+reports_first acts =
+  reports = ((acts.iter ().filter (\a -> matches!(a, Action::Report(_)))).cloned ()).collect () : Vec Action
+  rest = ((acts.iter ().filter (\a -> !matches!(a, Action::Report(_)))).cloned ()).collect () : Vec Action
+  (reports, rest)
 
 -- The input box is back: the first prompt queued while the turn ran is sent,
 -- on a fiber of its own.
@@ -2855,3 +2866,25 @@ test "a directory is not added before the input box is up, by a relative path, t
     assert_eq! \-> queued["listed"]["sessions"][0]["added_dirs"] \-> json!([])
     assert_eq! \-> (said_of (&rec) "dir_refused").len () \-> 1
   | exit is other = panic! \-> "refused directories: {other | ?}"
+
+test "an operator's --settings FILE is inlined as its JSON; JSON stays as it is; a missing file or one that is no object refuses the start"
+  dir = (std::env::temp_dir ()).join "vpilot-settings-{std::process::id ()}"
+  (std::fs::create_dir_all (&dir)).expect "dir"
+  good = ((dir.join "good.json").to_string_lossy ()).to_string ()
+  bad = ((dir.join "bad.json").to_string_lossy ()).to_string ()
+  theirs = json!({"permissions": {"allow": ["Read"]}}).to_string ()
+  (std::fs::write (&good) (&theirs)).expect "good"
+  (std::fs::write (&bad) "[1, 2]").expect "bad"
+  got = (inlined_settings (["--model".to_string (), "haiku".to_string (), "--settings".to_string (), good.clone ()].to_vec ())).expect "inlined"
+  assert_eq! \-> got \-> ["--model".to_string (), "haiku".to_string (), "--settings".to_string (), theirs.clone ()].to_vec ()
+  eq = (inlined_settings (["--settings={good}"].to_vec ())).expect "inlined"
+  assert_eq! \-> eq \-> ["--settings={theirs}"].to_vec ()
+  json_as_is = ["--settings".to_string (), json!({"model": "m"}).to_string ()].to_vec ()
+  assert_eq! \-> inlined_settings (json_as_is.clone ()) \-> Ok json_as_is
+  assert! \-> matches!(inlined_settings (["--settings".to_string (), bad.clone ()].to_vec ()), Err(Usage(ref m)) if m.ends_with ("not a JSON object"))
+  assert! \-> matches!(inlined_settings (["--settings".to_string (), "/no/such/settings.json".to_string ()].to_vec ()), Err(Usage(ref m)) if m.starts_with ("--settings /no/such/settings.json: "))
+  (std::fs::remove_dir_all (&dir)).ok ()
+
+test "a turn's error goes out before the rest of what the step does"
+  acts = [Action::Keys ("x".to_string ()), Action::Report ("API Error".to_string ()), Action::ReadTranscript].to_vec ()
+  assert_eq! \-> reports_first acts \-> ([Action::Report ("API Error".to_string ())].to_vec (), [Action::Keys ("x".to_string ()), Action::ReadTranscript].to_vec ())
