@@ -1,0 +1,21 @@
+-- A host session's cap: `start` and `run` take `--memory-max SIZE`,
+-- `--nice N` and `--unset-env NAME` (the API's `memory_max`, `nice`,
+-- `unset_env`).
+--
+-- equilibrium ran its agent as `claude -p` inside its own unit (MemoryMax
+-- 8G, nice 10, no GitHub token): the host's budget of one build agent under
+-- 8G held by construction. Through `vpilot run` the session is the daemon's
+-- child, in the daemon's user service (no cap, nice 0). A capped session now
+-- runs in a transient systemd user scope of its own (`systemd-run --user
+-- --scope`, unit vpilot-ID.scope: MemoryMax SIZE, MemorySwapMax=0, nice N),
+-- and without the daemon's variables NAME (SSH_AUTH_SOCK, say). The scope
+-- runs claude in the PTY's own process, so nothing else about the session
+-- changes. The daemon's `--systemd-run PROG` names the program (systemd-run
+-- on its PATH by default). A vm session refuses a cap: its VM has limits of
+-- its own. A branch of a capped session (fork, resume, retry, edit) starts
+-- uncapped.
+
+import id_vbdd::change::{Change, adds, implemented}
+
+pub change : Change
+change = adds (implemented "0305-session-cap" "a host session's cap: its own systemd scope (MemoryMax, no swap, nice) and variables it does not inherit" "an agent session through vpilot run escaped equilibrium's MemoryMax=8G and nice 10: it ran uncapped in the daemon's service") (&["run/run/capped"])

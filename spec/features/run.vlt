@@ -35,6 +35,24 @@ done =
   ].to_vec ()
   scenario "done" "the brief typed, a permission refused, a turn the session starts by itself waited for: its last message, exit 0, the session stopped and labelled" steps
 
+-- A capped run: the session in its own scope (the stand-in systemd-run logs
+-- its command line), MemoryMax, no swap, the nice level; the variable it
+-- leaves out is not in its environment. A bad cap is refused before any session.
+capped : Scenario
+capped =
+  steps = [
+    given_fixture "run",
+    refused (&["cli.run", "cli.flag.brief", "cli.flag.nice"]) (&["run", "$WORK", "--brief", "Do the run task", "--nice", "40"]),
+    then (output ()) (contains "0 to 19"),
+    act (&["cli.run", "cli.flag.brief", "cli.flag.settle", "cli.flag.memory-max", "cli.flag.nice", "cli.flag.unset-env", "cli.flag.rest", "api.start", "api.label", "graph.labelled", "api.watch", "api.send@idle", "api.answer@awaiting-permission", "api.list", "api.stop@idle"]) (&["run", "$WORK", "--brief", "Do the run task", "--settle", "3", "--memory-max", "4G", "--nice", "10", "--unset-env", "VPILOT_BDD_SECRET", "--", "--permission-mode", "dontAsk", "--settings", SETTINGS]),
+    then (output ()) (exit_code 0),
+    then (output ()) (contains "The build passed."),
+    played (contains "scope --user --scope --quiet --collect --unit=vpilot-"),
+    played (contains " -p MemoryMax=4G -p MemorySwapMax=0 --nice=10 -- "),
+    played (contains "got /exit"),
+  ].to_vec ()
+  scenario "capped" "--memory-max, --nice and --unset-env: the session in its own systemd scope; a bad cap refused" steps
+
 -- A turn that never ends: stopped at --timeout, exit 124.
 timed_out : Scenario
 timed_out =
@@ -66,5 +84,5 @@ failed =
 
 pub area : Feature
 area = feature "run" "One task, headless, in an ordinary session" ([
-    rule "run" "the brief in, the last message out; the session stopped and kept" ([done (), timed_out (), failed ()].to_vec ()),
+    rule "run" "the brief in, the last message out; the session stopped and kept" ([done (), capped (), timed_out (), failed ()].to_vec ()),
   ].to_vec ())

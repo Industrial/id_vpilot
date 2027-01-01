@@ -20,7 +20,7 @@ import id_effect::{Effect, HNil, Never, Schedule, acquire_use_release, effect, f
 import serde_json::Value
 
 import crate::api::Request
-import crate::backend::{BackendTool, host}
+import crate::backend::{BackendTool, Host, host}
 import crate::vm::vm
 import crate::cli::{Command, DaemonOptions, USAGE, defaults, parse_args}
 import crate::common::VpilotError
@@ -49,7 +49,7 @@ daemon_for o exe graph =
     home = (std::env::var "HOME").unwrap_or_default (),
   }
   facts = facts_for (&o.facts) graph
-  backends = [BackendTool (Arc::new (host (o.state_dir.clone ()) ("git".to_string ()))), BackendTool (Arc::new (vm (o.vagent.clone ())))].to_vec ()
+  backends = [BackendTool (Arc::new (Host { systemd_run = o.systemd_run.clone (), ...host (o.state_dir.clone ()) ("git".to_string ()) })), BackendTool (Arc::new (vm (o.vagent.clone ())))].to_vec ()
   daemon_of config backends facts (ClockTool (Arc::new SystemClock))
 
 facts_for : &Option String -> Option Facts -> Facts
@@ -422,6 +422,7 @@ test "a run whose brief is empty, or whose daemon is not there, fails before any
     args = Vec::new (),
     timeout = None,
     settle = 1,
+    cap = Default::default (),
   }
   e = id_effect::testing::expect_exit_failure $ id_effect::testing::run_test (run_program ("/nonexistent/api.sock".to_string ()) (plan.clone ()) (code.clone ()))
   assert_eq! \-> e.to_string () \-> "run: the brief is empty"

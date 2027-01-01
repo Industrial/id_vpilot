@@ -432,6 +432,7 @@ begun (it SocketPilots) dir branch args =
     backend = "host".to_string (),
     args,
     vm = None,
+    cap = Default::default (),
   }
   (answer_of (it.socket.clone ()) (Request::Begin start)).map (\v -> ((v["id"].as_str ().unwrap_or ("")).to_string (), (v["dir"].as_str ().unwrap_or ("")).to_string ()))
 ready (it SocketPilots) id = ready_on (it.socket.clone ()) id

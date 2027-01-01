@@ -50,6 +50,8 @@ pub data Plan
   pub args    (Vec String)
   pub timeout (Option u64)
   pub settle  u64
+  -- The session's cap (`--memory-max`, `--nice`, `--unset-env`).
+  pub cap     crate::launch::Cap
 
 -- How long a session that went idle is watched for a turn it starts by
 -- itself, in seconds, by default.
@@ -329,6 +331,7 @@ run r plan text =
     backend = "host".to_string (),
     args = plan.args.clone (),
     vm = None,
+    cap = plan.cap.clone (),
   }
   r2 = r.clone ()
   r3 = r.clone ()
@@ -466,6 +469,7 @@ turn outcome text = Turn {
 @cfg test
 plan_of : Option u64 -> Plan
 plan_of timeout = Plan {
+  cap = Default::default (),
   dir = "/w".to_string (),
   brief = Brief::Text ("fix it".to_string ()),
   branch = None,
