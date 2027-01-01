@@ -41,6 +41,89 @@ pub data Launch
   -- guest, and the host file of its transcript, put in place before claude
   -- starts.
   pub restore      (Option (String, String))
+  -- The session's confinement (host sessions; see Cap).
+  pub cap          Cap
+
+-- How a host session is confined, beside the daemon: its memory cap and
+-- nice level, in a transient systemd user scope of its own
+-- (`systemd-run --user --scope`, unit vpilot-ID.scope: MemoryMax, no swap,
+-- the nice level), and environment variables it does not inherit from the
+-- daemon. An equilibrium agent gets the same budget as in equilibrium's own
+-- unit (one build agent, MemoryMax 8G, nice 10) though the daemon runs
+-- uncapped. Empty: as before, no scope.
+@derive Debug Clone Default PartialEq Eq
+pub data Cap
+  pub memory_max (Option String)
+  pub nice       (Option i64)
+  pub unset_env  (Vec String)
+
+-- Whether the session needs a scope of its own (a memory cap or a nice level).
+pub capped : &Cap -> bool
+capped c = c.memory_max.is_some () || c.nice.is_some ()
+
+-- A systemd size: digits, then K, M, G, T or %, or none (bytes); not zero.
+pub valid_memory : &str -> bool
+valid_memory m =
+  n    = m.len ()
+  unit = (m.chars ().last ()).is_some_and (\c -> "KMGT%".contains c)
+  body =
+    | unit && n > 0 = &m[0..n - 1]
+    | _             = m
+  !body.is_empty () && body.chars ().all (\c -> c.is_ascii_digit ()) && !(body.chars ().all (\c -> c == '0'))
+
+-- An environment variable's name: a letter or _, then letters, digits or _.
+pub valid_env_name : &str -> bool
+valid_env_name name = (name.chars ().next ()).is_some_and (\c -> c.is_ascii_alphabetic () || c == '_') && name.chars ().all (\c -> c.is_ascii_alphanumeric () || c == '_')
+
+-- A start's confinement, from its fields (`memory_max`, `nice`, `unset_env`).
+pub cap_of : &serde_json::Value -> Result Cap String
+cap_of v =
+  mem   = v.get "memory_max"
+  nv    = v.get "nice"
+  memory_max = (mem.and_then (\x -> x.as_str ())).map (\x -> x.to_string ())
+  nice  = nv.and_then (\x -> x.as_i64 ())
+  listed = (v.get "unset_env").and_then (\x -> x.as_array ())
+  unset_env = (listed.map (\a -> ((a.iter ().filter_map (\x -> x.as_str ())).map (\x -> x.to_string ())).collect () : Vec String)).unwrap_or_default ()
+  | mem.is_some_and (\x -> !x.is_null () && !x.is_string ()) =
+    return Err $ "\"memory_max\" must be a size like 8G, 512M or 50%".to_string ()
+  | memory_max.as_deref () is Some m && !(valid_memory m) =
+    return Err "memory_max {m}: not a size like 8G, 512M or 50%"
+  | nv.is_some_and (\x -> !x.is_null () && nice.is_none ()) =
+    return Err $ "\"nice\" must be a number from 0 to 19".to_string ()
+  | nice is Some n && !((0..=19).contains (&n)) =
+    return Err "nice {n}: not a number from 0 to 19"
+  | (v.get "unset_env").is_some_and (\x -> !x.is_null () && (listed.is_none () || listed.is_some_and (\a -> a.iter ().any (\e -> !e.is_string ())))) =
+    return Err $ "\"unset_env\" must be a list of variable names".to_string ()
+  | unset_env.iter ().any (\e -> !(valid_env_name e)) =
+    return Err $ "unset_env: each name is a letter or _, then letters, digits or _".to_string ()
+  | _ = ()
+  Ok Cap {
+    memory_max,
+    nice,
+    unset_env,
+  }
+
+-- The command line in the session's own scope when it is capped:
+-- `systemd-run --user --scope` (unit vpilot-ID.scope, collected however it
+-- ends) with MemoryMax and no swap, and the nice level; `argv` as it is
+-- otherwise. The scope runs `argv` in the same process (the PTY's child), so
+-- the session's terminal, its signals and its environment stay as they are.
+pub scoped_argv : &str -> &str -> &Cap -> Vec String -> Vec String
+scoped_argv tool id cap argv =
+  | !(capped cap) = argv
+  | _             =
+    mut out = [tool.to_string (), "--user".to_string (), "--scope".to_string (), "--quiet".to_string (), "--collect".to_string (), "--unit=vpilot-{id}"].to_vec ()
+    memory = (cap.memory_max.as_deref ().map (\m -> ["-p".to_string (), "MemoryMax={m}", "-p".to_string (), "MemorySwapMax=0".to_string ()].to_vec ())).unwrap_or_default ()
+    nice = (cap.nice.map (\n -> ["--nice={n}"].to_vec ())).unwrap_or_default ()
+    out.extend memory
+    out.extend nice
+    out.push ("--".to_string ())
+    out.extend argv
+    out
+
+-- The environment without the variables a cap leaves out.
+pub without_env : Vec (String, String) -> &[String] -> Vec (String, String)
+without_env env names = (env.into_iter ().filter (\kv -> !names.contains (&kv.0))).collect ()
 
 pub const ROWS : u16 = 40
 pub const COLS : u16 = 120
@@ -185,6 +268,7 @@ sample = Launch {
   rows = ROWS,
   cols = COLS,
   restore = None,
+  cap = Default::default (),
 }
 
 test "the command line is the operator's plus one --settings"
@@ -250,3 +334,52 @@ test "branch names: ordinary ones pass, option-like ones do not"
   assert! \-> (valid_branch "-rf").is_err ()
   assert! \-> (valid_branch "a..b").is_err ()
   assert! \-> (valid_branch "a b").is_err ()
+
+test "a capped session runs in a scope of its own: MemoryMax, no swap, the nice level; an uncapped one as it is"
+  argv = ["claude".to_string (), "--model".to_string (), "haiku".to_string ()].to_vec ()
+  assert_eq! \-> scoped_argv "systemd-run" "v1-1" (&Cap::default ()) (argv.clone ()) \-> argv.clone ()
+  cap = Cap {
+    memory_max = Some $ "8G".to_string (),
+    nice = Some 10,
+    unset_env = Vec::new (),
+  }
+  got = scoped_argv "/run/current-system/sw/bin/systemd-run" "v1-1" (&cap) (argv.clone ())
+  want = (["/run/current-system/sw/bin/systemd-run", "--user", "--scope", "--quiet", "--collect", "--unit=vpilot-v1-1", "-p", "MemoryMax=8G", "-p", "MemorySwapMax=0", "--nice=10", "--", "claude", "--model", "haiku"].map (\s -> s.to_string ())).to_vec ()
+  assert_eq! \-> got \-> want
+  nice_only = Cap {
+    nice = Some 5,
+    ...Cap::default ()
+  }
+  assert_eq! \-> scoped_argv "systemd-run" "v2" (&nice_only) (argv.clone ()) \-> (["systemd-run", "--user", "--scope", "--quiet", "--collect", "--unit=vpilot-v2", "--nice=5", "--", "claude", "--model", "haiku"].map (\s -> s.to_string ())).to_vec ()
+  -- unset_env alone needs no scope
+  unset_only = Cap {
+    unset_env = ["SSH_AUTH_SOCK".to_string ()].to_vec (),
+    ...Cap::default ()
+  }
+  assert! \-> !(capped (&unset_only))
+  env = [("HOME".to_string (), "/h".to_string ()), ("SSH_AUTH_SOCK".to_string (), "/run/a".to_string ())].to_vec ()
+  assert_eq! \-> without_env env (&unset_only.unset_env) \-> [("HOME".to_string (), "/h".to_string ())].to_vec ()
+
+test "a start's cap: sizes, nice levels and variable names are checked"
+  ok = cap_of (&serde_json::json!({"memory_max": "8G", "nice": 10, "unset_env": ["SSH_AUTH_SOCK", "GH_TOKEN"]}))
+  assert_eq! \-> ok \-> Ok Cap {
+    memory_max = Some $ "8G".to_string (),
+    nice = Some 10,
+    unset_env = ["SSH_AUTH_SOCK".to_string (), "GH_TOKEN".to_string ()].to_vec (),
+  }
+  assert_eq! \-> cap_of (&serde_json::json!({})) \-> Ok (Cap::default ())
+  assert_eq! \-> cap_of (&serde_json::json!({"memory_max": null, "nice": null})) \-> Ok (Cap::default ())
+  assert! \-> (cap_of (&serde_json::json!({"memory_max": "50%"}))).is_ok ()
+  assert! \-> (cap_of (&serde_json::json!({"memory_max": "512M"}))).is_ok ()
+  assert! \-> ((cap_of (&serde_json::json!({"memory_max": "8 G"}))).expect_err "a space").contains "not a size"
+  assert! \-> (cap_of (&serde_json::json!({"memory_max": "0G"}))).is_err ()
+  assert! \-> (cap_of (&serde_json::json!({"memory_max": "G"}))).is_err ()
+  assert! \-> (cap_of (&serde_json::json!({"memory_max": "8X"}))).is_err ()
+  assert! \-> ((cap_of (&serde_json::json!({"memory_max": 8}))).expect_err "a number").contains "memory_max"
+  assert! \-> ((cap_of (&serde_json::json!({"nice": 20}))).expect_err "too nice").contains "0 to 19"
+  assert! \-> (cap_of (&serde_json::json!({"nice": -1}))).is_err ()
+  assert! \-> (cap_of (&serde_json::json!({"nice": "10"}))).is_err ()
+  assert! \-> ((cap_of (&serde_json::json!({"unset_env": ["A=B"]}))).expect_err "a bad name").contains "unset_env"
+  assert! \-> (cap_of (&serde_json::json!({"unset_env": ["1A"]}))).is_err ()
+  assert! \-> (cap_of (&serde_json::json!({"unset_env": "A"}))).is_err ()
+  assert! \-> (cap_of (&serde_json::json!({"unset_env": [1]}))).is_err ()

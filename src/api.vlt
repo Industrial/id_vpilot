@@ -4,7 +4,10 @@
 -- leaves. Pure: parsing and printing.
 --
 --   {"op":"list"}
---   {"op":"start","dir":D,"branch":B?,"backend":"host"?,"args":[..]?}
+--   {"op":"start","dir":D,"branch":B?,"backend":"host"?,"args":[..]?,
+--    "memory_max":SIZE?,"nice":N?,"unset_env":[NAME..]?}
+--     (a host session's cap, launch.vlt's Cap: its own systemd scope with
+--     MemoryMax SIZE and no swap, nice N (0-19); NAME.. not inherited)
 --   {"op":"start","slot":N,"branch":B,"backend":"vm"?,"base":REF?,"repo":URL?,
 --    "export":false?,"dir":HOST_REPO?,"args":[..]?}   (vm is the default with a slot)
 --   {"op":"send","id":I,"text":T}
@@ -42,6 +45,7 @@ pub data Start
   pub backend String
   pub args    (Vec String)
   pub vm      (Option Guest)
+  pub cap     crate::launch::Cap
 
 @derive Debug Clone PartialEq Eq
 pub data Request
@@ -143,6 +147,7 @@ start_of v =
   dir = (field v "dir").unwrap_or_default ()
   branch = (field v "branch").ok ()
   export = flag v "export"
+  cap = (crate::launch::cap_of v)?
   | backend != "vm" && dir.is_empty () =
     return Err $ "\"dir\" is required and must be a string".to_string ()
   | backend == "vm" && slot.is_none () =
@@ -151,6 +156,8 @@ start_of v =
     return Err $ "a vm session needs \"branch\", the guest's new branch".to_string ()
   | backend == "vm" && export && dir.is_empty () =
     return Err $ "an exported vm session needs \"dir\", the host repository it pushes from".to_string ()
+  | backend == "vm" && cap != crate::launch::Cap::default () =
+    return Err $ "memory_max, nice and unset_env confine host sessions; a vm session has its VM's own limits".to_string ()
   | _ = ()
   vm = slot.filter (\_ -> backend == "vm")
   Ok Start {
@@ -164,6 +171,7 @@ start_of v =
       repo = (field v "repo").ok (),
       export,
     }),
+    cap,
   }
 
 -- A request line.
@@ -175,6 +183,15 @@ parse_request line =
 start_json : &Start -> Value
 start_json s = rust
   let mut v = json!({"op": "start", "dir": s.dir, "branch": s.branch, "backend": s.backend, "args": s.args});
+  if let Some(m) = &s.cap.memory_max {
+      v["memory_max"] = json!(m);
+  }
+  if let Some(n) = s.cap.nice {
+      v["nice"] = json!(n);
+  }
+  if !s.cap.unset_env.is_empty() {
+      v["unset_env"] = json!(s.cap.unset_env);
+  }
   if let Some(g) = &s.vm {
       v["slot"] = json!(g.slot);
       v["base"] = json!(g.base);
@@ -300,6 +317,7 @@ test "every request round-trips through its line"
     backend = "host".to_string (),
     args = ["--model".to_string (), "haiku".to_string ()].to_vec (),
     vm = None,
+    cap = Default::default (),
   }), Request::Send ("v1".to_string ()) ("hi".to_string ()), Request::Answer ("v1".to_string ()) Choice::Deny, Request::Keys ("v1".to_string ()) ("\r".to_string ()), Request::Show ("v1".to_string ()), Request::Watch ("v1".to_string ()) true, Request::Stop ("v1".to_string ())].to_vec ()
   mut it = rs.iter ()
   loop
@@ -315,6 +333,7 @@ test "a start needs only a directory"
     backend = "host".to_string (),
     args = Vec::new (),
     vm = None,
+    cap = Default::default (),
   })
   assert_eq! \-> parse_request (&line) \-> Ok expected
 
@@ -331,6 +350,7 @@ test "a slot makes a vm session; it needs a branch, and an export needs the host
       repo = None,
       export = false,
     },
+    cap = Default::default (),
   })
   assert_eq! \-> parse_request (&line) \-> Ok (expected.clone ())
   assert_eq! \-> parse_request (&(request_json (&expected)).to_string ()) \-> Ok expected
@@ -499,3 +519,21 @@ test "a label names a session and what started it; it acts, and its id is made l
   assert_eq! \-> parse_request (&((request_json (&r)).to_string ())) \-> Ok (r.clone ())
   assert! \-> !reads (&r)
   assert_eq! \-> parse_request (&json!({"op": "label", "id": "v1"}).to_string ()) \-> Err ("\"label\" is required and must be a string".to_string ())
+
+test "a start's cap goes over the wire and back; a vm session refuses one"
+  capped = Request::Begin (Start {
+    dir = "/w".to_string (),
+    branch = None,
+    backend = "host".to_string (),
+    args = Vec::new (),
+    vm = None,
+    cap = crate::launch::Cap {
+      memory_max = Some $ "8G".to_string (),
+      nice = Some 10,
+      unset_env = ["SSH_AUTH_SOCK".to_string ()].to_vec (),
+    },
+  })
+  line = (request_json (&capped)).to_string ()
+  assert_eq! \-> parse_request (&line) \-> Ok capped
+  assert! \-> ((parse_request (&json!({"op": "start", "slot": 2, "branch": "b", "memory_max": "8G"}).to_string ())).expect_err "a vm cap").contains "host sessions"
+  assert! \-> ((parse_request (&json!({"op": "start", "dir": "/w", "nice": 99}).to_string ())).expect_err "a bad nice").contains "0 to 19"

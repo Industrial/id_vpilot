@@ -104,6 +104,10 @@ model = model_of $ [
     cli "cli.flag.brief" (&[]),
     cli "cli.flag.brief-file" (&[]),
     cli "cli.flag.settle" (&[]),
+    cli "cli.flag.memory-max" (&[]),
+    cli "cli.flag.nice" (&[]),
+    cli "cli.flag.unset-env" (&[]),
+    cli "cli.flag.systemd-run" (&[]),
     -- What `vpilot graph` reads.
     query "cli.graph.sessions",
     query "cli.graph.turns",

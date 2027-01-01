@@ -807,6 +807,7 @@ launch_of d s =
     rows = ROWS,
     cols = COLS,
     restore = None,
+    cap = s.cap.clone (),
   }
 
 -- The operator's `--settings FILE` made the file's JSON, so the session's
@@ -1584,6 +1585,7 @@ origin_launch o = Launch {
   rows = ROWS,
   cols = COLS,
   restore = None,
+  cap = Default::default (),
 }
 
 -- An origin's transcript, whole: a running session's through its own launch
@@ -1643,6 +1645,7 @@ started_branch d b o p uuid path =
     vm = None,
     backend = o.backend.clone (),
     args = resumed_args (&o.args) (plan_args (&p) (&uuid)),
+    cap = Default::default (),
   }
   path2 = path.clone ()
   ((start (d.clone ()) s).catch (move \e -> unstarted (path2.clone ()) e)).flat_map (move \v -> forked_in (d.clone ()) (b.clone ()) (p.clone ()) (path.clone ()) v)
@@ -1666,6 +1669,7 @@ vm_branch d b o lines p =
     }),
     backend = "vm".to_string (),
     args,
+    cap = Default::default (),
   }
   | slot == 0 = fail $ Usage "no free slot for a branch of {b.from} (give one with slot)"
   | p.resume.is_empty () = (start (d.clone ()) (s (resumed_args (&o.args) (Vec::new ())))).flat_map (move \v -> forked_in (d.clone ()) (b.clone ()) (p.clone ()) (String::new ()) v)
@@ -1847,6 +1851,7 @@ scenario sc d =
     vm = None,
     backend = "scripted".to_string (),
     args = ["--model".to_string (), "haiku".to_string ()].to_vec (),
+    cap = Default::default (),
   }
   sc_lines = Arc::clone $ &sc.lines
   transcript = fixture "transcripts/ok.jsonl"
@@ -1924,6 +1929,7 @@ stopped_at_prompt sc d =
     vm = None,
     backend = "scripted".to_string (),
     args = Vec::new (),
+    cap = Default::default (),
   }
   effect!
     let tick = || sleep::<VpilotError, HNil>(Duration::from_millis(20));
@@ -1967,6 +1973,7 @@ test "a session that does not spawn is not listed, and its settings are released
     vm = None,
     backend = "scripted".to_string (),
     args = Vec::new (),
+    cap = Default::default (),
   }
   exit = id_effect::testing::run_test (start (d.clone ()) req)
   assert! \-> matches!(exit, id_effect::Exit::Failure(_))
@@ -1982,6 +1989,7 @@ test "requests for an unknown session or backend say so"
     vm = None,
     backend = "vm".to_string (),
     args = Vec::new (),
+    cap = Default::default (),
   }
   e2 = id_effect::testing::expect_exit_failure $ id_effect::testing::run_test (start (d.clone ()) req)
   assert_eq! \-> e2.to_string () \-> "no backend vm"
@@ -1998,6 +2006,7 @@ live_scenario sc d =
     vm = None,
     backend = "scripted".to_string (),
     args = Vec::new (),
+    cap = Default::default (),
   }
   effect!
     let started = ~start(d.clone(), start_req);
@@ -2036,6 +2045,7 @@ relay_scenario sc relay d =
     },
     backend = "scripted".to_string (),
     args = Vec::new (),
+    cap = Default::default (),
   }
   sc_lines = Arc::clone $ &sc.lines
   transcript = fixture "transcripts/ok.jsonl"
@@ -2084,6 +2094,7 @@ failure_scenario sc d =
     vm = None,
     backend = "scripted".to_string (),
     args = Vec::new (),
+    cap = Default::default (),
   }
   effect!
     let tick = || sleep::<VpilotError, HNil>(Duration::from_millis(20));
@@ -2131,6 +2142,7 @@ queue_scenario sc d =
     vm = None,
     backend = "scripted".to_string (),
     args = Vec::new (),
+    cap = Default::default (),
   }
   effect!
     let tick = || sleep::<VpilotError, HNil>(Duration::from_millis(20));
@@ -2189,6 +2201,7 @@ agent_scenario sc d =
     vm = None,
     backend = "scripted".to_string (),
     args = Vec::new (),
+    cap = Default::default (),
   }
   main = "/home/op/.claude/projects/-home-op-work/b5cdeb76-4d9e-4846-afd7-a25c76684d86.jsonl"
   main_lines = [
@@ -2263,6 +2276,7 @@ branch_scenario sc d dir =
     vm = None,
     backend = "scripted".to_string (),
     args = ["--model".to_string (), "haiku".to_string ()].to_vec (),
+    cap = Default::default (),
   }
   old = "{dir}/S.jsonl"
   old_lines = crate::branch::two_turns ()
@@ -2350,6 +2364,7 @@ idle_prompt_scenario sc d =
     vm = None,
     backend = "scripted".to_string (),
     args = Vec::new (),
+    cap = Default::default (),
   }
   ask = serde_json::json!({"session_id": "b5cdeb76-4d9e-4846-afd7-a25c76684d86", "transcript_path": "/t.jsonl", "hook_event_name": "PermissionRequest", "tool_name": "Bash", "tool_input": {"command": "ls"}, "agent_id": "ag1", "agent_type": "general-purpose"}).to_string ()
   effect!
@@ -2389,6 +2404,7 @@ offer_scenario sc d =
     vm = None,
     backend = "scripted".to_string (),
     args = Vec::new (),
+    cap = Default::default (),
   }
   ask = serde_json::json!({"session_id": "b5cdeb76-4d9e-4846-afd7-a25c76684d86", "transcript_path": "/t.jsonl", "hook_event_name": "PermissionRequest", "tool_name": "Bash", "tool_input": {"command": "cargo test"}}).to_string ()
   effect!
@@ -2436,6 +2452,7 @@ live_turns_scenario sc d =
     vm = None,
     backend = "scripted".to_string (),
     args = Vec::new (),
+    cap = Default::default (),
   }
   (sc.lines.lock ().expect "lines").extend (crate::branch::two_turns ())
   effect!
@@ -2479,6 +2496,7 @@ vm_branch_scenario sc d =
     }),
     backend = "vm".to_string (),
     args = ["--model".to_string (), "haiku".to_string ()].to_vec (),
+    cap = Default::default (),
   }
   guest = "/work/home/.claude/projects/-work-repo/S.jsonl"
   (sc.files.lock ().expect "files").push ((guest.to_string (), crate::branch::two_turns ()))
@@ -2551,6 +2569,7 @@ unread_scenario sc d =
     vm = None,
     backend = "scripted".to_string (),
     args = Vec::new (),
+    cap = Default::default (),
   }
   effect!
     let tick = || sleep::<VpilotError, HNil>(Duration::from_millis(20));
@@ -2605,6 +2624,7 @@ test "a start's repository: its directory, else the guest's clone URL, else none
     }),
     backend = "scripted".to_string (),
     args = Vec::new (),
+    cap = Default::default (),
   }
   assert_eq! \-> repo_of (&guest) \-> Some ("https://x/r".to_string ())
   ran_guest = id_effect::testing::run_test (start (d.clone ()) guest)
@@ -2615,6 +2635,7 @@ test "a start's repository: its directory, else the guest's clone URL, else none
     vm = None,
     backend = "scripted".to_string (),
     args = Vec::new (),
+    cap = Default::default (),
   }
   assert_eq! \-> repo_of (&bare) \-> None
   ran_bare = id_effect::testing::run_test (start (d.clone ()) bare)
@@ -2635,6 +2656,7 @@ test "a best-of verdict is said of a running session: Tried, and Picked for the 
     vm = None,
     backend = "scripted".to_string (),
     args = Vec::new (),
+    cap = Default::default (),
   }
   id = id_of_exit $ id_effect::testing::run_test (start (d.clone ()) req)
   assert! \-> !id.is_empty ()
@@ -2665,6 +2687,7 @@ test "a label is said of a running session (Labelled, with the start's own inlin
     vm = None,
     backend = "scripted".to_string (),
     args = ["--settings".to_string (), json!({"model": "m"}).to_string ()].to_vec (),
+    cap = Default::default (),
   }
   id = id_of_exit $ id_effect::testing::run_test (start (d.clone ()) (req.clone ()))
   assert! \-> !id.is_empty ()
@@ -2713,6 +2736,7 @@ dirs_scenario sc d =
     vm = guest.then_some slot,
     backend = sc.named.clone (),
     args = Vec::new (),
+    cap = Default::default (),
   }
   sc_lines = Arc::clone $ &sc.lines
   first_path =
@@ -2810,6 +2834,7 @@ dirs_refused_scenario sc d =
     vm = None,
     backend = "scripted".to_string (),
     args = Vec::new (),
+    cap = Default::default (),
   }
   effect!
     let tick = || sleep::<VpilotError, HNil>(Duration::from_millis(20));

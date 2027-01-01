@@ -528,6 +528,7 @@ sample dir = Launch {
   rows = 40,
   cols = 120,
   restore = None,
+  cap = Default::default (),
 }
 
 @cfg test

@@ -29,7 +29,7 @@ import crate::common::VpilotError
 import crate::common::VpilotError::{Io, Spawn, Usage}
 import crate::common::lifted
 import crate::event::complete_lines
-import crate::launch::{Launch, claude_argv, clean_env, settings_for, valid_branch, worktree_of}
+import crate::launch::{Launch, claude_argv, clean_env, scoped_argv, settings_for, valid_branch, without_env, worktree_of}
 
 -- A terminal with a program on its other end.
 pub class Terminal
@@ -79,13 +79,16 @@ instance Clone BackendTool
 -- The host: claude in a PTY of the daemon's own.
 @derive Debug Clone
 pub data Host
-  pub state_dir String
-  pub git       String
+  pub state_dir   String
+  pub git         String
+  -- What runs a capped session in its own scope (`--systemd-run`).
+  pub systemd_run String
 
 pub host : String -> String -> Host
 host state_dir git = Host {
   state_dir,
   git,
+  systemd_run = "systemd-run".to_string (),
 }
 
 -- The settings file's directory, private to the operator.
@@ -146,7 +149,7 @@ prepare (it Host) l =
   h = it.clone ()
   suspend $ move \-> lifted $ (prepared h l).map_err (\e -> Usage e)
 
-spawn (it Host) l = spawned l
+spawn (it Host) l = spawned (it.systemd_run.clone ()) l
 
 transcript (it Host) _l path offset = suspend $ move \-> lifted $ (read_from (&path) offset).map_err (\e -> Io e)
 
@@ -184,20 +187,26 @@ pub data HostTerm
   child  (Arc (tokio::sync::Mutex tokio::process::Child))
   gentle bool
 
--- claude in a new PTY, in the launch's directory, with the clean environment.
-spawned : Launch -> Effect Term VpilotError HNil
-spawned l =
-  argv = claude_argv $ &l
+-- claude in a new PTY, in the launch's directory, with the clean environment;
+-- a capped launch in its own scope (`tool`: systemd-run) and without the
+-- variables it leaves out.
+spawned : String -> Launch -> Effect Term VpilotError HNil
+spawned tool l =
+  argv = scoped_argv (&tool) (&l.id) (&l.cap) (claude_argv $ &l)
   dir = l.dir.clone ()
-  in_pty argv dir l.rows l.cols false
+  in_pty_without argv dir l.rows l.cols false (l.cap.unset_env.clone ())
 
 -- A program in a new PTY, in `dir`, with the clean environment. A gentle one
 -- (vagent, which tears its VM down however it ends) is interrupted at hang-up
 -- and given time to finish; any other is killed. Inside `from_async`:
 -- registering the PTY needs the runtime's reactor.
 pub in_pty : Vec String -> String -> u16 -> u16 -> bool -> Effect Term VpilotError HNil
-in_pty argv dir rows cols gentle =
-  env  = clean_env $ std::env::vars ().collect ()
+in_pty argv dir rows cols gentle = in_pty_without argv dir rows cols gentle (Vec::new ())
+
+-- The same, without the variables `unset`.
+pub in_pty_without : Vec String -> String -> u16 -> u16 -> bool -> Vec String -> Effect Term VpilotError HNil
+in_pty_without argv dir rows cols gentle unset =
+  env  = without_env (clean_env $ std::env::vars ().collect ()) (&unset)
   rust
     id_effect::from_async(move || async move {
         let (pty, pts) = pty_process::open().map_err(|e| Spawn(format!("opening a pty: {e}")))?;
@@ -404,6 +413,7 @@ test "the host writes a private settings file with only the hooks"
     rows = 40,
     cols = 120,
     restore = None,
+    cap = Default::default (),
   }
   (fs::create_dir_all $ &dir).expect "scratch"
   out = (prepared (host ((dir.to_string_lossy ()).to_string ()) ("git".to_string ())) l).expect "prepared"
@@ -436,6 +446,7 @@ test "a launch on a branch gets a worktree of its directory: a new branch from H
     rows = 40,
     cols = 120,
     restore = None,
+    cap = Default::default (),
   }
   made = (prepared (host (state.clone ()) ("git".to_string ())) (l.clone ())).expect "a new branch"
   first_path = "{state}/worktrees/v1-1"

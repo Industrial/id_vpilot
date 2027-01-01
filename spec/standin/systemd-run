@@ -1,0 +1,12 @@
+#!/bin/sh
+# A stand-in for `systemd-run --user --scope`: the BDD Driver's (spec/driver.vlt).
+# It logs its command line to the play log (`scope …`), then runs what follows
+# `--` in its own process, as a scope does. The Driver rewrites the first line
+# to the shell it found on PATH and passes it to the daemon as --systemd-run.
+set -u
+printf 'scope %s\n' "$*" >> "$VPILOT_PLAY_LOG"
+while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do
+  shift
+done
+[ "$#" -gt 0 ] && shift
+exec "$@"
