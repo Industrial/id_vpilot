@@ -1299,6 +1299,17 @@ tried d t =
       | _      = succeed (())
     ((said.flat_map won).map (move \_ -> ok_with (json!({"id": id, "picked": picked})))).widen ()
 
+-- label: what started a session, said in the graph (Labelled): `vpilot run`
+-- says `run`. The session must be one of this daemon's, and still running.
+pub labelled : Daemon -> String -> String -> Effect Value VpilotError HNil
+labelled d id label =
+  | cell_of (&d) (&id) is Err e = fail e
+  | label.trim ().is_empty ()   = fail $ Usage $ "a label needs a word".to_string ()
+  | _ =
+    id2 = id.clone ()
+    l2 = label.clone ()
+    ((record d id (Fact::Labelled label)).map (move \_ -> ok_with (json!({"id": id2, "label": l2})))).widen ()
+
 -- Every session stopped, for the daemon's own release.
 -- Lazy: nothing happens until the effect runs.
 pub stop_all : Daemon -> Effect () Never HNil
@@ -2633,6 +2644,30 @@ test "a best-of verdict is said of a running session: Tried, and Picked for the 
   assert! \-> matches!(id_effect::testing::run_test(tried(d.clone(), lost)), id_effect::Exit::Success(ref v) if v["picked"] == false)
   e = id_effect::testing::expect_exit_failure $ id_effect::testing::run_test (tried (d.clone ()) (Trial { id = "v9".to_string (), ...t }))
   assert_eq! \-> e.to_string () \-> "no session v9"
+
+test "a label is said of a running session (Labelled, with the start's own inlined --settings); an empty one or an unknown session is refused"
+  rec = Recorded::default ()
+  d = world (scripted ()) (rec.clone ())
+  req = Start {
+    dir = "/w".to_string (),
+    branch = None,
+    vm = None,
+    backend = "scripted".to_string (),
+    args = ["--settings".to_string (), json!({"model": "m"}).to_string ()].to_vec (),
+  }
+  id = id_of_exit $ id_effect::testing::run_test (start (d.clone ()) (req.clone ()))
+  assert! \-> !id.is_empty ()
+  got = id_effect::testing::run_test (labelled (d.clone ()) (id.clone ()) ("run".to_string ()))
+  assert! \-> matches!(got, id_effect::Exit::Success(ref v) if v["label"] == "run")
+  said = (recorded_of (&rec)).into_iter ().find (\s -> kind_of (&s.fact) == "labelled")
+  assert_eq! \-> said.map (\s -> s.fact) \-> Some (Fact::Labelled ("run".to_string ()))
+  e = id_effect::testing::expect_exit_failure $ id_effect::testing::run_test (labelled (d.clone ()) (id.clone ()) ("  ".to_string ()))
+  assert_eq! \-> e.to_string () \-> "a label needs a word"
+  e2 = id_effect::testing::expect_exit_failure $ id_effect::testing::run_test (labelled (d.clone ()) ("v9".to_string ()) ("run".to_string ()))
+  assert_eq! \-> e2.to_string () \-> "no session v9"
+  bad = Start { args = ["--settings".to_string (), "/no/such/settings.json".to_string ()].to_vec (), ...req }
+  refused = id_effect::testing::expect_exit_failure $ id_effect::testing::run_test (start (d.clone ()) bad)
+  assert! \-> (refused.to_string ()).starts_with "--settings /no/such/settings.json: "
 
 -- A request as the socket takes it: its line parsed, then answered.
 @cfg test

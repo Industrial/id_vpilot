@@ -16,6 +16,7 @@
 --                      added_dirs (the directories added since it started, `add-dir`: one line
 --                      each, `HOST_DIR<tab>PATH_IN_THE_SESSION`; one open)
 --                      dir_refused (the last add Claude Code refused: `AT_MS<tab>HOST_DIR<tab>WHY`)
+--                      label (what started it, a client's word: `run` for `vpilot run`; one open)
 --                      runs_on Host     (open while the session lives; `via`: the backend)
 --                      runs_in Slot     (a VM session; open while it lives)
 --                      on_branch Branch
@@ -188,6 +189,7 @@ session_predicates = [
   spec "dialog" "Session" "str" false,
   spec "added_dirs" "Session" "str" true,
   spec "dir_refused" "Session" "str" true,
+  spec "label" "Session" "str" true,
   spec "task" "BestOf" "str" true,
   spec "task_ref" "BestOf" "str" true,
   spec "gate" "BestOf" "str" true,
@@ -321,6 +323,7 @@ plan_in known host s =
   | f is Fact::ModeSet mode                   = replaced known (&"{me}/mode") (&me) "permission_mode" (text mode)
   | f is Fact::DirsAdded dirs                 = replaced known (&"{me}/added_dirs") (&me) "added_dirs" (text (&dirs_text dirs))
   | f is Fact::DirRefused dir reason          = replaced known (&"{me}/dir_refused") (&me) "dir_refused" (text (&"{s.at_ms}\t{dir}\t{reason}"))
+  | f is Fact::Labelled label                 = replaced known (&"{me}/label") (&me) "label" (text label)
   | f is Fact::ModelSet model effort          = [replaced known (&"{me}/model") (&me) "model" (text model), replaced known (&"{me}/effort") (&me) "effort" (text effort)].concat ()
   | _                                        = Vec::new ()
 
@@ -1388,3 +1391,14 @@ test "a session's added directories: the whole list as one open value; the last 
   assert_eq! \-> plans[2] \-> [Op::End ("s:v1/added_dirs".to_string ()), Op::Forget ("s:v1/added_dirs".to_string ()), named "s:v1/added_dirs" "s:v1" "added_dirs" (text "/data/voltaic\t/work/dirs/voltaic\n/home/op/notes\t/work/dirs/notes")].to_vec ()
   assert_eq! \-> plans[3] \-> [named "s:v1/dir_refused" "s:v1" "dir_refused" (text "4\t/data/gone\tPath /work/dirs/gone was not found.")].to_vec ()
   assert! \-> (predicates ()).iter ().any (\p -> p.name == "added_dirs" && p.domain == "Session" && p.one)
+
+test "a session's label: one open value on the Session, a new one replacing it"
+  facts = [
+    at 1 (Fact::SessionStarted ("/w".to_string ()) ("host".to_string ()) None None None),
+    at 2 (Fact::Labelled ("run".to_string ())),
+    at 3 (Fact::Labelled ("again".to_string ())),
+  ].to_vec ()
+  (plans, _) = replay facts
+  assert_eq! \-> plans[1] \-> [named "s:v1/label" "s:v1" "label" (text "run")].to_vec ()
+  assert_eq! \-> plans[2] \-> [Op::End ("s:v1/label".to_string ()), Op::Forget ("s:v1/label".to_string ()), named "s:v1/label" "s:v1" "label" (text "again")].to_vec ()
+  assert! \-> (predicates ()).iter ().any (\p -> p.name == "label" && p.domain == "Session" && p.range == "str" && p.one)
