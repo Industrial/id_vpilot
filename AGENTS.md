@@ -33,6 +33,7 @@ transcript. The other subcommands are clients of its Unix-socket API.
 | `src/daemon.vlt` | Sessions as acquire/use/release; every request; tests against the scripted backend |
 | `src/server.vlt` | The API and hook sockets; the client's connection |
 | `src/bestof.vlt` | `best-of`: N tries of one task, the gate, the smallest passing diff; the `Pilots` and `Workspace` capabilities (socket and host, in memory) |
+| `src/run.vlt` | `run`: one task, headless, in a host session (the brief typed, its turns and any it starts itself waited for, permission prompts answered no, the last message out, exit 0/124/1/143); the `Runs` capability (socket, in memory) |
 | `src/cli.vlt`, `src/app.vlt` | Options and `USAGE`; the program and `main_code` |
 | `src/fixtures/` | Screens, hook events and transcripts recorded from Claude Code 2.1.330 (paths anonymised) |
 | `spec/model.vlt` | The interaction model: every way into vpilot (subcommands, options, graph queries, API requests, hook events, graph facts, screens, mesh procedures), one entry each |
