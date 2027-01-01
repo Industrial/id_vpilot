@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.14.0
+
+### Features
+
+- feat: a host session's cap, its own systemd scope (--memory-max, --nice, --unset-env) (#85) (f85f2f6)
+
 ## 0.13.0
 
 ### Features
