@@ -26,7 +26,7 @@ import crate::common::VpilotError::{Closed, Io, Usage}
 import crate::event::{Hook, HookEvent, name_of, parse_entry, replies_of}
 import crate::fact::{Fact, Facts, Stamped}
 import crate::fsm::{Action, Input, State, awaiting, starting, state_name, step}
-import crate::launch::{COLS, Guest, Launch, ROWS, hook_command, session_id}
+import crate::launch::{COLS, Guest, Launch, ROWS, hook_command, session_id, settings_object}
 import crate::screen::{Choice, Policy, Screen, add_dir_keys, always_rule, api_errors, choice_keys, mcp_keys, partial_of, permission_options, prompt_keys, recognise, replies}
 import crate::dirs::{Outcome, add_dir_line, expanded, settled, usable}
 import crate::fact::dirs_json
@@ -379,7 +379,18 @@ apply_now d c input =
     announce = announced (d.clone ()) (c.clone ()) (old.clone ()) (next.clone ())
     d3 = d.clone ()
     c3 = c.clone ()
-    ((announce.widen ()).flat_map (move \_ -> acted d2 c2 acts)).flat_map (move \_ -> drained d3 c3 old next)
+    (reports, rest) = reports_first acts
+    reported = acted (d.clone ()) (c.clone ()) reports
+    (((reported.flat_map (move \_ -> announce.widen ())).flat_map (move \_ -> acted d2 c2 rest))).flat_map (move \_ -> drained d3 c3 old next)
+
+-- A turn's error goes out before the state it leaves the session in (as the
+-- Stop hook does before `idle`): a watcher that sees `idle` knows whether the
+-- turn failed (`vpilot run`).
+pub reports_first : Vec Action -> (Vec Action, Vec Action)
+reports_first acts =
+  reports = ((acts.iter ().filter (\a -> matches!(a, Action::Report(_)))).cloned ()).collect () : Vec Action
+  rest = ((acts.iter ().filter (\a -> !matches!(a, Action::Report(_)))).cloned ()).collect () : Vec Action
+  (reports, rest)
 
 -- The input box is back: the first prompt queued while the turn ran is sent,
 -- on a fiber of its own.
@@ -798,6 +809,35 @@ launch_of d s =
     restore = None,
   }
 
+-- The operator's `--settings FILE` made the file's JSON, so the session's
+-- one settings file can hold theirs and vpilot's hooks (launch.vlt's
+-- `operator_settings`: Claude Code reads only the last `--settings`). A file
+-- that cannot be read, or holds no JSON object, refuses the start.
+pub inlined_settings : Vec String -> Result (Vec String) VpilotError
+inlined_settings args =
+  mut out = Vec::new ()
+  mut it = args.into_iter ()
+  loop
+    Some a = it.next () else break
+    | a == "--settings" =
+      t = (settings_text ((it.next ()).unwrap_or_default ()))?
+      out.push a
+      out.push t
+    | a.starts_with "--settings=" =
+      t = (settings_text ((a.split_at 11).1.to_string ()))?
+      out.push "--settings={t}"
+    | _ = out.push a
+  Ok out
+
+-- A `--settings` value as JSON: as given when it is, else its file's.
+settings_text : String -> Result String VpilotError
+settings_text v =
+  | (settings_object (&v)).is_some () = Ok v
+  | _ =
+    text = ((std::fs::read_to_string (&v)).map_err (\e -> Usage "--settings {v}: {e}"))?
+    | settings_object (&text) is Some o = Ok $ o.to_string ()
+    | _                                  = Err $ Usage "--settings {v}: not a JSON object"
+
 fresh_live : Live
 fresh_live = Live {
   state = State::Starting,
@@ -863,6 +903,12 @@ start d s = start_from d s None
 -- A start whose guest gets a branch's transcript first.
 start_from : Daemon -> Start -> Option (String, String) -> Effect Value VpilotError HNil
 start_from d s restore =
+  | inlined_settings (s.args.clone ()) is Err e   = fail e
+  | inlined_settings (s.args.clone ()) is Ok args = started_with d (Start { args, ...s }) restore
+
+-- A start whose operator settings are inlined.
+started_with : Daemon -> Start -> Option (String, String) -> Effect Value VpilotError HNil
+started_with d s restore =
   | backend_named (&d) (&s.backend) is Err e = fail e
   | backend_named (&d) (&s.backend) is Ok b  =
     l = Launch { restore, ...launch_of (&d) (&s) }
@@ -1263,6 +1309,17 @@ tried d t =
       | picked = record d2 id2 (Fact::Picked run)
       | _      = succeed (())
     ((said.flat_map won).map (move \_ -> ok_with (json!({"id": id, "picked": picked})))).widen ()
+
+-- label: what started a session, said in the graph (Labelled): `vpilot run`
+-- says `run`. The session must be one of this daemon's, and still running.
+pub labelled : Daemon -> String -> String -> Effect Value VpilotError HNil
+labelled d id label =
+  | cell_of (&d) (&id) is Err e = fail e
+  | label.trim ().is_empty ()   = fail $ Usage $ "a label needs a word".to_string ()
+  | _ =
+    id2 = id.clone ()
+    l2 = label.clone ()
+    ((record d id (Fact::Labelled label)).map (move \_ -> ok_with (json!({"id": id2, "label": l2})))).widen ()
 
 -- Every session stopped, for the daemon's own release.
 -- Lazy: nothing happens until the effect runs.
@@ -2599,6 +2656,30 @@ test "a best-of verdict is said of a running session: Tried, and Picked for the 
   e = id_effect::testing::expect_exit_failure $ id_effect::testing::run_test (tried (d.clone ()) (Trial { id = "v9".to_string (), ...t }))
   assert_eq! \-> e.to_string () \-> "no session v9"
 
+test "a label is said of a running session (Labelled, with the start's own inlined --settings); an empty one or an unknown session is refused"
+  rec = Recorded::default ()
+  d = world (scripted ()) (rec.clone ())
+  req = Start {
+    dir = "/w".to_string (),
+    branch = None,
+    vm = None,
+    backend = "scripted".to_string (),
+    args = ["--settings".to_string (), json!({"model": "m"}).to_string ()].to_vec (),
+  }
+  id = id_of_exit $ id_effect::testing::run_test (start (d.clone ()) (req.clone ()))
+  assert! \-> !id.is_empty ()
+  got = id_effect::testing::run_test (labelled (d.clone ()) (id.clone ()) ("run".to_string ()))
+  assert! \-> matches!(got, id_effect::Exit::Success(ref v) if v["label"] == "run")
+  said = (recorded_of (&rec)).into_iter ().find (\s -> kind_of (&s.fact) == "labelled")
+  assert_eq! \-> said.map (\s -> s.fact) \-> Some (Fact::Labelled ("run".to_string ()))
+  e = id_effect::testing::expect_exit_failure $ id_effect::testing::run_test (labelled (d.clone ()) (id.clone ()) ("  ".to_string ()))
+  assert_eq! \-> e.to_string () \-> "a label needs a word"
+  e2 = id_effect::testing::expect_exit_failure $ id_effect::testing::run_test (labelled (d.clone ()) ("v9".to_string ()) ("run".to_string ()))
+  assert_eq! \-> e2.to_string () \-> "no session v9"
+  bad = Start { args = ["--settings".to_string (), "/no/such/settings.json".to_string ()].to_vec (), ...req }
+  refused = id_effect::testing::expect_exit_failure $ id_effect::testing::run_test (start (d.clone ()) bad)
+  assert! \-> (refused.to_string ()).starts_with "--settings /no/such/settings.json: "
+
 -- A request as the socket takes it: its line parsed, then answered.
 @cfg test
 asked : Daemon -> Value -> Effect Value VpilotError HNil
@@ -2785,3 +2866,25 @@ test "a directory is not added before the input box is up, by a relative path, t
     assert_eq! \-> queued["listed"]["sessions"][0]["added_dirs"] \-> json!([])
     assert_eq! \-> (said_of (&rec) "dir_refused").len () \-> 1
   | exit is other = panic! \-> "refused directories: {other | ?}"
+
+test "an operator's --settings FILE is inlined as its JSON; JSON stays as it is; a missing file or one that is no object refuses the start"
+  dir = (std::env::temp_dir ()).join "vpilot-settings-{std::process::id ()}"
+  (std::fs::create_dir_all (&dir)).expect "dir"
+  good = ((dir.join "good.json").to_string_lossy ()).to_string ()
+  bad = ((dir.join "bad.json").to_string_lossy ()).to_string ()
+  theirs = json!({"permissions": {"allow": ["Read"]}}).to_string ()
+  (std::fs::write (&good) (&theirs)).expect "good"
+  (std::fs::write (&bad) "[1, 2]").expect "bad"
+  got = (inlined_settings (["--model".to_string (), "haiku".to_string (), "--settings".to_string (), good.clone ()].to_vec ())).expect "inlined"
+  assert_eq! \-> got \-> ["--model".to_string (), "haiku".to_string (), "--settings".to_string (), theirs.clone ()].to_vec ()
+  eq = (inlined_settings (["--settings={good}"].to_vec ())).expect "inlined"
+  assert_eq! \-> eq \-> ["--settings={theirs}"].to_vec ()
+  json_as_is = ["--settings".to_string (), json!({"model": "m"}).to_string ()].to_vec ()
+  assert_eq! \-> inlined_settings (json_as_is.clone ()) \-> Ok json_as_is
+  assert! \-> matches!(inlined_settings (["--settings".to_string (), bad.clone ()].to_vec ()), Err(Usage(ref m)) if m.ends_with ("not a JSON object"))
+  assert! \-> matches!(inlined_settings (["--settings".to_string (), "/no/such/settings.json".to_string ()].to_vec ()), Err(Usage(ref m)) if m.starts_with ("--settings /no/such/settings.json: "))
+  (std::fs::remove_dir_all (&dir)).ok ()
+
+test "a turn's error goes out before the rest of what the step does"
+  acts = [Action::Keys ("x".to_string ()), Action::Report ("API Error".to_string ()), Action::ReadTranscript].to_vec ()
+  assert_eq! \-> reports_first acts \-> ([Action::Report ("API Error".to_string ())].to_vec (), [Action::Keys ("x".to_string ()), Action::ReadTranscript].to_vec ())

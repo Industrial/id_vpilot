@@ -114,6 +114,7 @@ play_of name = rust
       "work" => Some(play!("work")),
       "bestof" => Some(play!("bestof")),
       "add-dir" => Some(play!("add-dir")),
+      "run" => Some(play!("run")),
       _ => None,
   }
 
@@ -620,7 +621,7 @@ test "a stand-in's first line is the shell given"
   assert! \-> (standin "vagent" "/bin/sh").contains "exit 255"
 
 test "every fixture has its script, and no other name does"
-  assert! \-> ["idle", "permission", "pending", "queue", "failure", "stream", "fork", "resume", "retry", "edit", "running", "dialogs", "mcp-reject", "mcp-allow", "work", "add-dir"].iter ().all (\n -> (play_of n).is_some ())
+  assert! \-> ["idle", "permission", "pending", "queue", "failure", "stream", "fork", "resume", "retry", "edit", "running", "dialogs", "mcp-reject", "mcp-allow", "work", "add-dir", "run"].iter ().all (\n -> (play_of n).is_some ())
   assert! \-> ((play_of "retry").unwrap_or_default ()).contains "\n== 2\n"
   assert! \-> (play_of "nope").is_none ()
 

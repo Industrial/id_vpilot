@@ -70,17 +70,74 @@ settings_json command =
     hooks.insert (name.to_string ()) (entry.clone ())
   (serde_json::to_string_pretty (&serde_json::json!({"hooks": hooks}))).unwrap_or_default ()
 
--- The settings on one line (for `--settings JSON`).
-pub settings_line : &str -> String
-settings_line command =
-  v = ((serde_json::from_str (&settings_json command)) : Result serde_json::Value serde_json::Error).unwrap_or_default ()
-  v.to_string ()
+-- The operator's own `--settings` (or `--settings=`), when it is a JSON
+-- object, and the arguments without it. Claude Code reads one `--settings`:
+-- the last one given. Beside vpilot's, the operator's would be dropped (their
+-- permissions, say, with `--permission-mode dontAsk`), so theirs goes into
+-- vpilot's file instead (`settings_for`). The daemon makes a file's
+-- `--settings` its JSON before the session starts (daemon.vlt's
+-- `inlined_settings`); a value that is no JSON object is left where it was.
+pub operator_settings : &[String] -> (Vec String, Option serde_json::Value)
+operator_settings args =
+  mut kept = Vec::new ()
+  mut found = None
+  mut it = args.iter ()
+  loop
+    Some a = it.next () else break
+    inline = (a.strip_prefix "--settings=").map (\v -> v.to_string ())
+    | a.as_str () == "--settings" =
+      v = ((it.next ()).cloned ()).unwrap_or_default ()
+      | settings_object (&v) is Some o = found := Some o
+      | _ =
+        kept.push (a.clone ())
+        kept.push v
+    | inline.as_ref ().and_then (\v -> settings_object v) is Some o = found := Some o
+    | _ = kept.push (a.clone ())
+  (kept, found)
 
--- The command line: the operator's, plus vpilot's settings.
+-- A settings value that is a JSON object.
+pub settings_object : &str -> Option serde_json::Value
+settings_object s = ((((serde_json::from_str s) : Result serde_json::Value serde_json::Error).ok ()).filter (\v -> v.is_object ()))
+
+-- vpilot's hooks added to the operator's settings: every other key theirs,
+-- each hook event's list theirs and then vpilot's entry.
+pub merged_settings : &str -> Option serde_json::Value -> serde_json::Value
+merged_settings command theirs = rust
+  let ours: serde_json::Value = serde_json::from_str(&settings_json(command)).unwrap_or_default();
+  let Some(mut all) = theirs else {
+      return ours;
+  };
+  if !all["hooks"].is_object() {
+      all["hooks"] = serde_json::json!({});
+  }
+  if let (Some(into), Some(add)) = (all["hooks"].as_object_mut(), ours["hooks"].as_object()) {
+      for (event, entries) in add {
+          let slot = into.entry(event.clone()).or_insert_with(|| serde_json::json!([]));
+          if !slot.is_array() {
+              *slot = serde_json::json!([]);
+          }
+          if let (Some(list), Some(more)) = (slot.as_array_mut(), entries.as_array()) {
+              list.extend(more.iter().cloned());
+          }
+      }
+  }
+  all
+
+-- The settings file for a launch: vpilot's hooks, in the operator's own
+-- `--settings` when its arguments give one.
+pub settings_for : &str -> &[String] -> String
+settings_for command args = (serde_json::to_string_pretty (&merged_settings command ((operator_settings args).1))).unwrap_or_default ()
+
+-- The same on one line (a VM session's `--settings JSON`).
+pub settings_line_for : &str -> &[String] -> String
+settings_line_for command args = (merged_settings command ((operator_settings args).1)).to_string ()
+
+-- The command line: the operator's (their `--settings` taken into vpilot's
+-- file), plus vpilot's settings.
 pub claude_argv : &Launch -> Vec String
 claude_argv l =
   mut argv = [l.claude.clone ()].to_vec ()
-  argv.extend (l.args.iter ().cloned ())
+  argv.extend ((operator_settings (&l.args)).0)
   argv.push ("--settings".to_string ())
   argv.push (l.settings.clone ())
   argv
@@ -146,6 +203,37 @@ test "the settings file holds hooks and nothing else, each one vpilot hook"
   hooks = o["hooks"].as_object ().expect "hooks"
   assert_eq! \-> hooks.len () \-> HOOK_EVENTS.len ()
   assert! \-> hooks.values ().all (\h -> h[0]["hooks"][0]["command"] == "vpilot hook" && h[0]["hooks"][0]["type"] == "command")
+
+test "the operator's --settings goes into vpilot's file: their keys and hooks kept, vpilot's hooks after theirs, one --settings"
+  theirs = serde_json::json!({"permissions": {"allow": ["Read"]}, "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "theirs"}]}]}}).to_string ()
+  l = Launch {
+    args = ["--permission-mode".to_string (), "dontAsk".to_string (), "--settings".to_string (), theirs.clone ()].to_vec (),
+    ...sample ()
+  }
+  argv = claude_argv (&l)
+  assert_eq! \-> argv \-> (["claude", "--permission-mode", "dontAsk", "--settings", "/run/v/s.json"].map (\s -> s.to_string ())).to_vec ()
+  v = ((serde_json::from_str (&settings_for "vpilot hook" (&l.args))) : Result serde_json::Value serde_json::Error).expect "json"
+  assert_eq! \-> v["permissions"]["allow"][0] \-> "Read"
+  assert_eq! \-> v["hooks"]["Stop"][0]["hooks"][0]["command"] \-> "theirs"
+  assert_eq! \-> v["hooks"]["Stop"][1]["hooks"][0]["command"] \-> "vpilot hook"
+  assert_eq! \-> v["hooks"]["SessionStart"][0]["hooks"][0]["command"] \-> "vpilot hook"
+  line = ((serde_json::from_str (&settings_line_for "vpilot hook" (&["--settings={theirs}"]))) : Result serde_json::Value serde_json::Error).expect "json"
+  assert_eq! \-> line \-> v
+  odd = merged_settings "vpilot hook" (Some (serde_json::json!({"hooks": [1], "model": "m"})))
+  assert_eq! \-> odd["model"] \-> "m"
+  assert_eq! \-> odd["hooks"]["Stop"][0]["hooks"][0]["command"] \-> "vpilot hook"
+  odd2 = merged_settings "vpilot hook" (Some (serde_json::json!({"hooks": {"Stop": "x"}})))
+  assert_eq! \-> odd2["hooks"]["Stop"][0]["hooks"][0]["command"] \-> "vpilot hook"
+  assert_eq! \-> settings_for "vpilot hook" (&Vec::new ()) \-> settings_json "vpilot hook"
+
+test "a --settings that is no JSON object stays where it was"
+  args = ["--settings".to_string (), "/no/such.json".to_string (), "--model".to_string (), "haiku".to_string ()].to_vec ()
+  (kept, found) = operator_settings (&args)
+  assert_eq! \-> kept \-> args
+  assert_eq! \-> found \-> None
+  (kept2, found2) = operator_settings (&["--settings=[1]".to_string (), "--settings".to_string ()])
+  assert_eq! \-> kept2 \-> ["--settings=[1]".to_string (), "--settings".to_string (), String::new ()].to_vec ()
+  assert_eq! \-> found2 \-> None
 
 test "Claude Code's session markers are not inherited"
   env = [("HOME".to_string (), "/h".to_string ()), ("CLAUDECODE".to_string (), "1".to_string ()), ("CLAUDE_CODE_CHILD_SESSION".to_string (), "1".to_string ()), ("TERM".to_string (), "dumb".to_string ()), ("ANTHROPIC_MODEL".to_string (), "m".to_string ())].to_vec ()

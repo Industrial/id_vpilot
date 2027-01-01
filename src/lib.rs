@@ -76,5 +76,6 @@ voltaic!(mesh);
 #[cfg(not(feature = "graph"))]
 voltaic!(mesh, "mesh_off");
 voltaic!(bestof);
+voltaic!(run);
 voltaic!(cli);
 voltaic!(app);

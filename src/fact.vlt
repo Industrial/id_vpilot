@@ -45,6 +45,7 @@ pub data Fact
   | HostSampled (Vec (String, String)) (Vec String)
   | DirsAdded (Vec (String, String))
   | DirRefused String String
+  | Labelled String
 
 -- SessionStarted: the directory it runs in, the backend, the repository it
 -- was started from (a directory or a URL), the branch and the slot, where known. TurnStarted: the prompt.
@@ -87,6 +88,9 @@ pub data Fact
 -- From `vpilot best-of` (src/bestof.vlt): Tried: the session was one of a
 -- best-of run's candidates (the run, its task, its gate command, whether the
 -- gate passed, the diff's size in lines). Picked: it won that run.
+--
+-- From a client (`{"op":"label"}`): Labelled: what started the session
+-- (`vpilot run` says `run`).
 --
 -- From the daemon itself, every few seconds, about no session (`session` is
 -- ""): HostSampled: the host's figures (`sys.*`, src/sysinfo.vlt) that
@@ -137,6 +141,7 @@ kind_of f =
   | f is Fact::HostSampled _ _         = "host_sampled"
   | f is Fact::DirsAdded _             = "dirs_added"
   | f is Fact::DirRefused _ _          = "dir_refused"
+  | f is Fact::Labelled _              = "labelled"
 
 fields_of : &Fact -> serde_json::Value
 fields_of f =
@@ -172,6 +177,7 @@ fields_of f =
   | f is Fact::HostSampled set gone         = serde_json::json!({"props": props_json(set), "gone": gone})
   | f is Fact::DirsAdded dirs               = serde_json::json!({"dirs": dirs_json(dirs)})
   | f is Fact::DirRefused dir reason        = serde_json::json!({"dir": dir, "reason": reason})
+  | f is Fact::Labelled label               = serde_json::json!({"label": label})
 
 -- Figures as one JSON object, each a string.
 props_json : &[(String, String)] -> serde_json::Value

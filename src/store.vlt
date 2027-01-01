@@ -1148,6 +1148,7 @@ graph_queries what = rust
           Query::find([v("s"), v("u")]).when(edge(v("s"), "uid", v("u"))),
           Query::find([v("s"), v("a")]).when(edge(v("s"), "added_dirs", v("a"))),
           Query::find([v("s"), v("r")]).when(edge(v("s"), "dir_refused", v("r"))),
+          Query::find([v("s"), v("l")]).when(edge(v("s"), "label", v("l"))),
           // The dialogs: last (every row of it is read, not one a session).
           Query::find([v("s"), v("d")]).when(kind(v("s"), "Session")).when(edge(v("s"), "dialog", v("d"))),
       ],
@@ -1336,6 +1337,7 @@ graph_printed mode all = rust
                           "dialogs": dialogs.get(k).cloned().unwrap_or_default(),
                           "added_dirs": rest[10].get(k).map(|c| c[0].clone()),
                           "dir_refused": rest[11].get(k).map(|c| c[0].clone()),
+                          "label": rest[12].get(k).map(|c| c[0].clone()),
                       })
                   } else {
                       serde_json::json!({

@@ -29,7 +29,7 @@ import crate::common::VpilotError
 import crate::common::VpilotError::{Io, Spawn, Usage}
 import crate::common::lifted
 import crate::event::complete_lines
-import crate::launch::{Launch, claude_argv, clean_env, settings_json, valid_branch, worktree_of}
+import crate::launch::{Launch, claude_argv, clean_env, settings_for, valid_branch, worktree_of}
 
 -- A terminal with a program on its other end.
 pub class Terminal
@@ -96,7 +96,7 @@ written_settings l =
     ((fs::create_dir_all (&d)).map_err (\e -> "creating {d.display ()}: {e}"))?
     ((fs::set_permissions (&d) (fs::Permissions::from_mode 0o700)).map_err (\e -> "chmod {d.display ()}: {e}"))?
   | _ = ()
-  (fs::write (&l.settings) (settings_json (&l.hook_command))).map_err (\e -> "writing {l.settings}: {e}")
+  (fs::write (&l.settings) (settings_for (&l.hook_command) (&l.args))).map_err (\e -> "writing {l.settings}: {e}")
 
 ran_git : &str -> Vec String -> Result () String
 ran_git git args =

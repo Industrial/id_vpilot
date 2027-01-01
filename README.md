@@ -126,6 +126,30 @@ gate), each candidate's `tried_in`, `gate_passed` and `diff_lines`, and the
 winner as the run's `picked`, so vatlas shows them (API: `{"op":"tried",…}`).
 VM candidates (`--slot`) are not supported yet (#65).
 
+### run: one task, headless
+
+```sh
+vpilot run ~/src/thing --brief-file task.md --timeout 5100 -- --permission-mode dontAsk --settings settings.json
+# The build passed.                               (its last message; exit 0)
+```
+
+`run DIR (--brief TEXT | --brief-file F) [--timeout SECS] [--settle SECS] [--branch B] [--backend host] [-- CLAUDE_ARGS...]`
+is `claude -p` as an ordinary vpilot session, for scripts and equilibrium's agent
+command. It starts a host session in `DIR` (as `start`, `--branch` too), labels it
+`run`, types the brief once the input box is there, and waits for its turn, and for
+any turn the session starts by itself within `--settle` seconds (default 10) of
+going idle (a background task's result). Then it prints the last assistant message
+and exits 0. Nobody is there to allow a tool, so a permission prompt is answered no,
+with that as the reason: give claude the permissions it needs (`--settings`,
+`--permission-mode`). Past `--timeout` it prints what it has and exits 124; a failed
+turn, a session that ended or never got to its input box, or a start the daemon
+refused exit 1 with the reason on stderr; SIGTERM 143, SIGINT 130. However it
+ends, the session is stopped, and it stays in the graph (`label`: `run`). A
+SIGKILL leaves the session running, so keep `--timeout` under a caller's own limit.
+
+An operator's `--settings` (a file or inline JSON) is merged into the session's
+settings file, with vpilot's hooks added to the operator's. Claude Code reads only
+the last `--settings` it is given.
 ## Added directories
 
 ```sh
@@ -180,6 +204,7 @@ line back, or, for `watch`, one line per event until the session ends.
 | `{"op":"send","id":I,"text":T}` | `{"ok":true,"id"}` when `idle`; `{"ok":true,"id","queued":N}` while a turn runs or waits for a permission: held, and typed when the input box is back (a `Pending` in the graph); refused otherwise |
 | `{"op":"input","id":I,"text":T,"attachments":[PATH…]?}` | as `send`, each path added as an `@PATH` mention (Claude Code attaches files and images that way) |
 | `{"op":"tried","id":I,"run":R,"task":T?,"gate":G?,"passed":B?,"diff":N?,"picked":B?}` | a best-of verdict on a running session, for the graph (`best-of` sends it) |
+| `{"op":"label","id":I,"label":L}` | `{"ok":true,"id","label"}`: a word for a running session, kept in the graph (the Session's `label`; `run` sends `run`) |
 | `{"op":"add-dir","id":I,"path":P}` | `{"ok":true,"id","dir","path"}`: `P` is a directory of the daemon's host (`dir`: it, absolute), `path` where the session has it; `"queued":N` while a turn runs, `"added":true` when the session has it already; see *Added directories* (0.12) |
 | `{"op":"interrupt","id":I}` | `{"ok":true,"id"}`: Esc; the turn ends as `interrupted` (refused with no turn running) |
 | `{"op":"answer","id":I,"allow":true\|false,"always":true?,"reason":R?}` | `{"ok":true,"id","allow","always"?,"reason"?}`: a permission prompt, or the MCP dialog (allow Enter, deny Esc); refused with neither up. On a permission prompt, `always` takes its "Yes, and always allow …" / "Yes, and don't ask again …" option (straight or curly apostrophe, with or without `for:`) and `reason` (with `allow:false`) its "No", amended (Tab) with the reason: Claude gets it as the tool's result and the turn goes on. The keys are read off the prompt as drawn (`vpilot ls` lists its `options`); refused when it has no such option |
@@ -309,7 +334,7 @@ valid interval, so `AsOf::valid_at(t)` answers "what was true at t"):
 | `Slot` | `number` (int), `part_of` → Host |
 | `Repository` | `path` (str: the directory a session was started from, or the guest's clone URL), `part_of` → Host |
 | `Branch` | `name` (str), `part_of` → Repository |
-| `Session` | `id` (str: vpilot's session id), `uid` (str: `HOST/ID`, as in `vpilot ls`, unique across hosts; 0.8), `part_of` → Host (for good; 0.8), `dir`, `backend` (str); from the transcript (0.6): `permission_mode` (`default`, `acceptEdits`, `plan`, `auto`, …), `model`, `effort` (str; one open value each, replaced when it changes); `runs_on` → Host (open while the session lives; property `via`: the backend); `runs_in` → Slot (VM sessions, open while it lives); `on_branch` → Branch; `working_on` → Turn (open while the turn runs); `waits_for` → PermissionRequest (open until answered or given up: the turn or the session over; property `answered`: bool); `forked_from` → Turn (the last turn it keeps), or → Session (a branch with no turn of it kept, or of a session older than 0.7); `resumed_from` → Session (0.7: see *Branches*); `dialog` (str, one per start-up dialog answered: `mcp: rejected by policy`; 0.8.4); `ended` (str: the reason; `daemon_stopped` for a session a killed daemon left) |
+| `Session` | `id` (str: vpilot's session id), `uid` (str: `HOST/ID`, as in `vpilot ls`, unique across hosts; 0.8), `part_of` → Host (for good; 0.8), `dir`, `backend` (str); from the transcript (0.6): `permission_mode` (`default`, `acceptEdits`, `plan`, `auto`, …), `model`, `effort` (str; one open value each, replaced when it changes); `runs_on` → Host (open while the session lives; property `via`: the backend); `runs_in` → Slot (VM sessions, open while it lives); `on_branch` → Branch; `working_on` → Turn (open while the turn runs); `waits_for` → PermissionRequest (open until answered or given up: the turn or the session over; property `answered`: bool); `forked_from` → Turn (the last turn it keeps), or → Session (a branch with no turn of it kept, or of a session older than 0.7); `resumed_from` → Session (0.7: see *Branches*); `dialog` (str, one per start-up dialog answered: `mcp: rejected by policy`; 0.8.4); `label` (str: a word a client gave it, `run` for `vpilot run`'s; one value, replaced; 0.13); `ended` (str: the reason; `daemon_stopped` for a session a killed daemon left) |
 | `Turn` | `part_of` → Session, `prompt`, `reply` or `error` (str), `outcome` (`ended`, `failed`, `interrupted`); `prompt_uuid` (str: its prompt line's transcript uuid, 0.7); `edits` / `retries` → Turn (a branch's first turn: the turn it redoes, 0.7) |
 | `ToolCall` | `part_of` → Turn (or Session), `tool`, `tool_use_id` (str); from the transcript: `input` or `input_ref` (its JSON), `output` or `output_ref`, `status` (`ok`, `error`, `interrupted`), `exit` (int, Bash); `read` / `edited` → File, `ran` → Command, `fetched` → URL, `spawned` → Subagent |
 | `PermissionRequest` | `session` → Session, `part_of` → Turn (or Session), `tool`, `what` (str), `allowed` (bool), `always` (bool, true: the "always allow" option; 0.6), `reason` (str: what a no with a reason told Claude; 0.6), `always_rule` (str: the rule the prompt's always option offers, exactly as Claude Code draws it, e.g. `cargo test *` from "Yes, and don’t ask again for: cargo test *": the label for an always button; said while the request is pending, once the option is drawn; absent when the option names none; 0.8.1), `status` (str: `abandoned`, given up unanswered: its turn interrupted or over, a new request, or the session ended; 0.8.3) |

@@ -1,0 +1,70 @@
+-- Area: run. One task, headless, in an ordinary session (equilibrium's agent
+-- command): the brief typed, its turns waited for (one it starts by itself
+-- too), a permission prompt answered no, the last message on stdout; over its
+-- time exit 124; a failed turn exit 1; the session stopped either way and
+-- kept in the graph with its label. spec/play/run.play, running.play and
+-- failure.play.
+
+import id_vbdd::tree::{Feature, Scenario, contains, exit_code, feature, given_fixture, lacks, output, rule, scenario, then}
+
+import crate::steps::{act, facts, played, refused, shows}
+
+-- The operator's settings, inline (`{"permissions":{"allow":["Read"]}}`).
+pub const SETTINGS : &str = "\u{7b}\"permissions\":\u{7b}\"allow\":[\"Read\"]\u{7d}\u{7d}"
+
+-- The brief typed, a prompt refused, a turn the session starts by itself
+-- waited for; its message printed; the session stopped, labelled `run`.
+done : Scenario
+done =
+  steps = [
+    given_fixture "run",
+    act (&["cli.run", "cli.flag.brief", "cli.flag.timeout", "cli.flag.settle", "cli.flag.rest", "api.start", "api.label", "graph.labelled", "api.watch", "api.send@idle", "api.answer@awaiting-permission", "api.list", "api.stop@idle"]) (&["run", "$WORK", "--brief", "Do the run task", "--timeout", "60", "--settle", "3", "--", "--permission-mode", "dontAsk", "--settings", SETTINGS]),
+    then (output ()) (exit_code 0),
+    then (output ()) (contains "The build passed."),
+    then (output ()) (lacks "I left the publish out"),
+    played (contains "args ok *--permission-mode dontAsk*"),
+    played (contains "args ok !*--settings*--settings*"),
+    played (contains "got <esc>[B<esc>[B\tnobody can allow this"),
+    played (contains "\"kind\":\"labelled\""),
+    played (contains "\"kind\":\"permission_answered\""),
+    played (contains "got /exit"),
+    played (lacks "mismatch"),
+    facts (&["sessions"]) (contains "\"label\":\"run\""),
+    facts (&["sessions"]) (contains "\"ended\":\"prompt_input_exit\""),
+    shows (&["ls"]) (lacks "\tidle\t"),
+  ].to_vec ()
+  scenario "done" "the brief typed, a permission refused, a turn the session starts by itself waited for: its last message, exit 0, the session stopped and labelled" steps
+
+-- A turn that never ends: stopped at --timeout, exit 124.
+timed_out : Scenario
+timed_out =
+  steps = [
+    given_fixture "running",
+    refused (&["cli.run", "cli.flag.brief", "cli.flag.timeout", "api.start", "api.stop@running"]) (&["run", "$WORK", "--brief", "Count slowly to a million", "--timeout", "2"]),
+    then (output ()) (exit_code 124),
+    then (output ()) (contains "ran out of time and was stopped"),
+    played (contains "got <esc>"),
+    played (contains "got /exit"),
+    facts (&["sessions"]) (contains "\"label\":\"run\""),
+  ].to_vec ()
+  scenario "timed-out" "a turn still running at --timeout: the session stopped, exit 124" steps
+
+-- A turn an API error ends: exit 1, saying so; a brief from a file.
+failed : Scenario
+failed =
+  steps = [
+    given_fixture "failure",
+    refused (&["cli.run", "cli.flag.brief-file"]) (&["run", "$WORK", "--brief-file", "$ROOT/nowhere.md"]),
+    then (output ()) (contains "--brief-file"),
+    refused (&["cli.run", "cli.flag.brief"]) (&["run", "$WORK", "--brief", "say APPLE"]),
+    then (output ()) (exit_code 1),
+    then (output ()) (contains "the turn failed: API Error: Rate limit reached"),
+    played (contains "got say APPLE"),
+    played (contains "\"kind\":\"session_ended\""),
+  ].to_vec ()
+  scenario "failed" "a turn an API error ends: exit 1 and why; a brief file that is not there is refused" steps
+
+pub area : Feature
+area = feature "run" "One task, headless, in an ordinary session" ([
+    rule "run" "the brief in, the last message out; the session stopped and kept" ([done (), timed_out (), failed ()].to_vec ()),
+  ].to_vec ())

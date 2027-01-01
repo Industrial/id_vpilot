@@ -32,7 +32,7 @@ build = "build.rs"
 id_effect = "=0.13.0"
 id_effect_cli = "=0.13.0"
 # The reactor id_effect's runtime already runs on: Unix sockets and the PTY's async I/O.
-tokio = { version = "1", features = ["net", "io-util", "sync", "time"] }
+tokio = { version = "1", features = ["net", "io-util", "sync", "time", "signal"] }
 # The terminal: a PTY with the child on its other end, and a screen model of what it shows.
 pty-process = { version = "0.5", features = ["async"] }
 vt100 = "0.16"

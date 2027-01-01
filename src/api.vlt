@@ -23,6 +23,8 @@
 --     (P a directory of this host's, `~` its home: typed into the session as
 --     `/add-dir`, by the path the session has it at; {"dir":P,"path":SEEN}.
 --     It is the session's once Claude Code says so: `added_dirs` in list)
+--   {"op":"label","id":I,"label":L}
+--     (what started the session, said in the graph: `vpilot run` says `run`)
 --   A prompt sent while a turn runs is queued: held, and sent when the input
 --   box is back ({"queued":N}; the graph shows it as a Pending).
 --
@@ -57,6 +59,7 @@ pub data Request
   | Turns String
   | Tried Trial
   | AddDir String String
+  | Label String String
 
 -- A best-of run's verdict on one of its candidates (`vpilot best-of`), for
 -- the graph: the session, the run, its task and gate command, whether the
@@ -112,6 +115,7 @@ request_of v =
   | op == "input"  = Ok $ Request::Input ((field v "id")?) ((field v "text")?) (strings_of ((v.get "attachments").unwrap_or (&Value::Null)))
   | op == "tried"  = Ok $ Request::Tried ((trial_of v)?)
   | op == "add-dir" = Ok $ Request::AddDir ((field v "id")?) ((field v "path")?)
+  | op == "label"  = Ok $ Request::Label ((field v "id")?) ((field v "label")?)
   | _              = Err "unknown op \"{op}\""
 
 pub trial_of : &Value -> Result Trial String
@@ -196,6 +200,7 @@ request_json r =
   | r is Request::Turns id      = json!({"op": "turns", "id": id})
   | r is Request::Tried t       = json!({"op": "tried", "id": t.id, "run": t.run, "task": t.task, "gate": t.gate, "passed": t.passed, "diff": t.diff, "picked": t.picked})
   | r is Request::AddDir id p   = json!({"op": "add-dir", "id": id, "path": p})
+  | r is Request::Label id l    = json!({"op": "label", "id": id, "label": l})
 
 -- A session's id as this daemon knows it: `ID`, or `HOST/ID` with this host's
 -- name (the id the graph and a remote `ls` give: unique across hosts).
@@ -219,6 +224,7 @@ localized host r =
   | r is Request::Input id t a    = Ok $ Request::Input ((local_id host (&id))?) t a
   | r is Request::Turns id        = Ok $ Request::Turns ((local_id host (&id))?)
   | r is Request::AddDir id p     = Ok $ Request::AddDir ((local_id host (&id))?) p
+  | r is Request::Label id l      = Ok $ Request::Label ((local_id host (&id))?) l
   | r is Request::Tried t         = Ok $ Request::Tried Trial {
     id = (local_id host (&t.id))?,
     ...t
@@ -486,3 +492,10 @@ test "add-dir names a session and a directory of the host's; it acts, and its id
   assert! \-> !reads (&r)
   assert_eq! \-> parse_request (&json!({"op": "add-dir", "id": "v1"}).to_string ()) \-> Err ("\"path\" is required and must be a string".to_string ())
   assert! \-> (request_in "drakkar" (&json!({"op": "add-dir", "id": "muninn/v1", "path": "/x"}).to_string ())).is_err ()
+
+test "a label names a session and what started it; it acts, and its id is made local"
+  r = (request_in "drakkar" (&json!({"op": "label", "id": "drakkar/v1", "label": "run"}).to_string ())).expect "label is a request"
+  assert_eq! \-> r \-> Request::Label ("v1".to_string ()) ("run".to_string ())
+  assert_eq! \-> parse_request (&((request_json (&r)).to_string ())) \-> Ok (r.clone ())
+  assert! \-> !reads (&r)
+  assert_eq! \-> parse_request (&json!({"op": "label", "id": "v1"}).to_string ()) \-> Err ("\"label\" is required and must be a string".to_string ())

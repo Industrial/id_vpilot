@@ -237,6 +237,59 @@ best_of_verdict won =
 -- best-of --clean: what it removed, one line.
 best_of_clean : String -> Effect () VpilotError HNil
 best_of_clean records = (crate::bestof::cleaned (host_workspace records)).flat_map (\line -> printed (Ok (Some line)))
+
+-- run: the task against the daemon on `socket`, raced by SIGTERM; its last
+-- message on stdout, a failure on stderr, and the exit code kept in `code`
+-- (main_code's, as `run_main` knows only 0, 1 and 130).
+pub run_program : String -> crate::run::Plan -> Arc std::sync::atomic::AtomicU8 -> Effect () VpilotError HNil
+run_program socket plan code =
+  r = crate::run::RunsTool $ Arc::new crate::run::SocketRuns {
+    socket,
+  }
+  plan2 = crate::run::Plan {
+    dir = crate::run::absolute (&plan.dir),
+    ...plan.clone ()
+  }
+  stopped = (crate::run::terminated ()).map (\_ -> crate::run::Report {
+    id = String::new (),
+    outcome = crate::run::Outcome::Terminated,
+    text = String::new (),
+  })
+  briefed = crate::common::lifted (crate::run::brief_text (&plan.brief))
+  (briefed.flat_map (move \text -> (crate::run::run r plan2 text).race_first stopped)).flat_map (move \rep -> run_reported code rep)
+
+-- A run's end, said: the message on stdout, the complaint on stderr, the code kept.
+run_reported : Arc std::sync::atomic::AtomicU8 -> crate::run::Report -> Effect () VpilotError HNil
+run_reported code rep = suspend $ move \->
+  id = shown_id (&rep.id)
+  | crate::run::complaint (&id) (&rep.outcome) is Some line =
+    eprintln! \-> "{line}"
+    ()
+  | _ = ()
+  code.store (crate::run::code_of (&rep.outcome)) std::sync::atomic::Ordering::SeqCst
+  | rep.text.trim ().is_empty () = succeed (())
+  | _                            = (crate::server::printed_line (&rep.text)).catch (\e -> crate::server::quiet_end e (()))
+
+-- A run's session as stderr names it (none yet: "the run").
+shown_id : &str -> String
+shown_id id =
+  | id.is_empty () = "the run".to_string ()
+  | _              = id.to_string ()
+-- What no run sets: main_code then keeps run_main's own code (an interrupt's 130, a failure's 1).
+pub const UNSET : u8 = 255
+
+-- The process for `run`: run_main's code, or the run's own when it set one.
+pub run_code : String -> crate::run::Plan -> std::process::ExitCode
+run_code socket plan =
+  code = Arc::new (std::sync::atomic::AtomicU8::new UNSET)
+  ran = id_effect_cli::run_main (supervised $ run_program socket plan (code.clone ())) HNil (id_effect_cli::RunMainConfig::default ())
+  exit_of ran (code.load std::sync::atomic::Ordering::SeqCst)
+
+-- run_main's code, or the run's when it set one.
+pub exit_of : std::process::ExitCode -> u8 -> std::process::ExitCode
+exit_of ran code =
+  | code == UNSET = ran
+  | _             = std::process::ExitCode::from code
 -- The program for a parsed command line (or the usage error).
 pub program : Result Command String -> Effect () VpilotError HNil
 program parsed =
@@ -253,6 +306,7 @@ program parsed =
   | parsed is Ok (Command::GraphQuery at token what) = graph_query at token what
   | parsed is Ok (Command::BestOf socket records plan) = best_of_run socket records plan
   | parsed is Ok (Command::BestOfClean records) = best_of_clean records
+  | parsed is Ok (Command::Run socket plan)   = run_program socket plan (Arc::new (std::sync::atomic::AtomicU8::new UNSET))
 
 -- On a fiber of the runtime's executor: `run_main` polls its root outside
 -- the executor's context, and the sockets need the reactor. Ctrl-C (and
@@ -276,6 +330,7 @@ main_code =
   | parsed == Ok Command::Version =
     (crate::common::stdout_line (&crate::cli::version_text ())).ok ()
     std::process::ExitCode::SUCCESS
+  | parsed is Ok (Command::Run socket plan) = run_code socket plan
   | _                         = id_effect_cli::run_main (supervised $ program parsed) HNil (id_effect_cli::RunMainConfig::default ())
 
 test "ls prints a table"
@@ -336,3 +391,44 @@ test "this host's probe gives the daemon its figures"
   said = crate::fact::recorded_of (&rec)
   assert_eq! \-> said.len () \-> 1
   assert! \-> matches!(&said[0].fact, Fact::HostSampled(set, gone) if gone.is_empty() && set.iter().any(|p| p.0 == "sys.load1"))
+
+test "run's exit: its own code once it set one, else run_main's; its end said with the code kept"
+  assert_eq! \-> exit_of std::process::ExitCode::SUCCESS UNSET \-> std::process::ExitCode::SUCCESS
+  assert_eq! \-> exit_of std::process::ExitCode::SUCCESS 124 \-> std::process::ExitCode::from 124
+  assert_eq! \-> shown_id "" \-> "the run"
+  assert_eq! \-> shown_id "v1" \-> "v1"
+  code = Arc::new (std::sync::atomic::AtomicU8::new UNSET)
+  rep = crate::run::Report {
+    id = "v1".to_string (),
+    outcome = crate::run::Outcome::TimedOut,
+    text = "Half way.".to_string (),
+  }
+  assert! \-> (id_effect::testing::run_test (run_reported (code.clone ()) rep)) is id_effect::Exit::Success _
+  assert_eq! \-> code.load std::sync::atomic::Ordering::SeqCst \-> 124
+  quiet = crate::run::Report {
+    id = String::new (),
+    outcome = crate::run::Outcome::Done,
+    text = String::new (),
+  }
+  assert! \-> (id_effect::testing::run_test (run_reported (code.clone ()) quiet)) is id_effect::Exit::Success _
+  assert_eq! \-> code.load std::sync::atomic::Ordering::SeqCst \-> 0
+
+test "a run whose brief is empty, or whose daemon is not there, fails before any session, its code unset"
+  code = Arc::new (std::sync::atomic::AtomicU8::new UNSET)
+  plan = crate::run::Plan {
+    dir = ".".to_string (),
+    brief = crate::run::Brief::Text (" ".to_string ()),
+    branch = None,
+    args = Vec::new (),
+    timeout = None,
+    settle = 1,
+  }
+  e = id_effect::testing::expect_exit_failure $ id_effect::testing::run_test (run_program ("/nonexistent/api.sock".to_string ()) (plan.clone ()) (code.clone ()))
+  assert_eq! \-> e.to_string () \-> "run: the brief is empty"
+  briefed = crate::run::Plan {
+    brief = crate::run::Brief::Text ("go".to_string ()),
+    ...plan
+  }
+  e2 = id_effect::testing::expect_exit_failure $ id_effect::testing::run_test (run_program ("/nonexistent/api.sock".to_string ()) briefed (code.clone ()))
+  assert! \-> (e2.to_string ()).starts_with "connecting to /nonexistent/api.sock"
+  assert_eq! \-> code.load std::sync::atomic::Ordering::SeqCst \-> UNSET

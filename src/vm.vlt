@@ -31,7 +31,7 @@ import crate::backend::{Backend, Term, in_pty, released_settings, written_settin
 import crate::common::VpilotError
 import crate::common::VpilotError::{Io, Usage}
 import crate::common::lifted
-import crate::launch::{Guest, Launch, settings_line, shell_quote, valid_branch}
+import crate::launch::{Guest, Launch, operator_settings, settings_line_for, shell_quote, valid_branch}
 
 -- The relay file's name for a session: hooks-ID.jsonl in /work/.vpilot.
 pub relay_name : &str -> String
@@ -72,9 +72,9 @@ relay_in work id ="mkdir -p {work}/.vpilot 2>/dev/null; e=$(cat); t=$(printf \"%
 pub guest_command : &Launch -> String
 guest_command l =
   mut words = ["exec".to_string (), "claude".to_string ()].to_vec ()
-  words.extend (l.args.iter ().map (\a -> shell_quote a))
+  words.extend (((operator_settings (&l.args)).0).iter ().map (\a -> shell_quote a))
   words.push ("--settings".to_string ())
-  words.push (shell_quote (&settings_line (&l.hook_command)))
+  words.push (shell_quote (&settings_line_for (&l.hook_command) (&l.args)))
   "{restored_in l}cd /work/repo && {words.join " "}"
 
 -- Where a branch's transcript goes in the guest: Claude Code's project
