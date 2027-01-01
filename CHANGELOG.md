@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.13.0
+
+### Features
+
+- feat: vpilot run, one task headless in an ordinary session (#83) (004b77a)
+
 ## 0.12.0
 
 ### Features
