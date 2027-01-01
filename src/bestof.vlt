@@ -401,7 +401,7 @@ pub data SocketPilots
   pub socket String
 
 -- The one answer to a request; a refusal is its failure.
-answer_of : String -> Request -> Effect Value VpilotError HNil
+pub answer_of : String -> Request -> Effect Value VpilotError HNil
 answer_of socket r = (crate::server::requested socket r).flat_map (\vs -> lifted (first_answer (&vs)))
 
 first_answer : &[Value] -> Result Value VpilotError
@@ -417,7 +417,7 @@ turned_on socket id =
   got = (crate::server::watching socket id).flat_map (\events -> ((events.state_scan Phase::Waiting (\s v -> turn_step s (&v))).take 1).run_collect ())
   got.map (\outs -> first_or_stopped outs)
 
-ready_on : String -> String -> Effect String VpilotError HNil
+pub ready_on : String -> String -> Effect String VpilotError HNil
 ready_on socket id =
   got = (crate::server::watching socket id).flat_map (\events -> ((events.state_scan (()) (\s v -> ready_step s (&v))).take 1).run_collect ())
   got.map (\outs -> first_or_stopped outs)

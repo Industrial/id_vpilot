@@ -1,0 +1,30 @@
+-- One task, headless, in an ordinary session: `vpilot run DIR
+-- (--brief TEXT or --brief-file F) [--timeout SECS] [--settle SECS]
+-- [--branch B] [--backend host] [-- CLAUDE_ARGS...]`.
+--
+-- equilibrium ran `claude -p` for its agent sessions: nothing of them was
+-- vpilot's, so vatlas never showed them, during or after. `run` starts the
+-- session through the daemon (`start`, host backend), labels it `run`
+-- (`{"op":"label"}`, the fact `labelled`, the Session's `label` in the graph),
+-- types the brief once the input box is there, and waits: for its turn, and
+-- for any turn it starts by itself within --settle seconds (10) of going idle
+-- (a background task's result). Its last assistant message goes to stdout
+-- (the Stop hook's, else the transcript's) and it exits 0. A permission
+-- prompt is answered no with the reason (nobody is there to allow it), as
+-- `claude -p` denies what its settings do not allow. Over --timeout it
+-- prints what it has and exits 124 (timeout(1)'s code); a failed turn, a
+-- session that ended or was never ready, or a refused start exit 1 with the
+-- reason on stderr; SIGTERM 143, SIGINT 130. The session is stopped however
+-- the run ends, and stays in the graph.
+--
+-- With it, a fix in the daemon: an operator's `--settings` (a file or JSON)
+-- went on claude's command line before vpilot's own, and Claude Code reads
+-- only the last one: the operator's settings were dropped (equilibrium's
+-- permissions with `--permission-mode dontAsk`). The daemon now reads a
+-- settings file at start (refusing one it cannot read), and the session's one
+-- settings file is the operator's settings with vpilot's hooks added.
+
+import id_vbdd::change::{Change, adds, implemented}
+
+pub change : Change
+change = adds (implemented "0304-run" "run: one task, headless, in an ordinary vpilot session, its last message on stdout" "equilibrium's agent sessions ran as `claude -p`, outside vpilot: vatlas never showed them") (&["run/run/done", "run/run/timed-out", "run/run/failed"])

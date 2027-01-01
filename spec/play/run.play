@@ -1,0 +1,36 @@
+# `vpilot run`: one task, headless. Its command line has the operator's
+# --permission-mode and only vpilot's --settings (the operator's inline one
+# taken into vpilot's file). The brief is typed once the input box is there;
+# the turn asks to run a Bash command, which run answers no, with its reason
+# (Down twice to `No`, Tab, the reason, Enter); the turn ends; a second later
+# the session starts a turn by itself (a background task's result), which run
+# waits for; then /exit: run stops the session.
+args *--permission-mode dontAsk*
+args !*--settings*--settings*
+draw  Claude stand-in|────────────────|❯ |────────────────
+hook {"session_id":"@SID@","transcript_path":"@TRANSCRIPT@","cwd":"@CWD@","hook_event_name":"SessionStart","source":"startup","model":"claude-haiku-5-5"}
+expect Do the run task
+log {"parentUuid":null,"isSidechain":false,"promptId":"p-1","type":"user","message":{"role":"user","content":"Do the run task"},"uuid":"u-1","timestamp":"2026-12-28T10:00:00.000Z","cwd":"@CWD@","sessionId":"@SID@"}
+hook {"session_id":"@SID@","transcript_path":"@TRANSCRIPT@","cwd":"@CWD@","prompt_id":"p-1","permission_mode":"dontAsk","hook_event_name":"UserPromptSubmit","prompt":"Do the run task"}
+draw  Claude stand-in|❯ Do the run task||  ✻ Working…
+log {"parentUuid":"u-1","isSidechain":false,"message":{"model":"claude-haiku-5-5","id":"msg-1","type":"message","role":"assistant","content":[{"type":"tool_use","id":"toolu-1","name":"Bash","input":{"command":"cargo publish","description":"Publish"}}],"stop_reason":"tool_use","usage":{"input_tokens":2,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":9}},"type":"assistant","uuid":"a-1","timestamp":"2026-12-28T10:00:01.000Z","cwd":"@CWD@","sessionId":"@SID@"}
+hook {"session_id":"@SID@","transcript_path":"@TRANSCRIPT@","cwd":"@CWD@","prompt_id":"p-1","permission_mode":"dontAsk","hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"cargo publish","description":"Publish"},"tool_use_id":"toolu-1"}
+hook {"session_id":"@SID@","transcript_path":"@TRANSCRIPT@","cwd":"@CWD@","prompt_id":"p-1","permission_mode":"dontAsk","hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{"command":"cargo publish","description":"Publish"}}
+draw  Claude stand-in|❯ Do the run task||────────────────| Bash command| cargo publish| Do you want to proceed?| ❯ 1. Yes|   2. Yes, and don’t ask again for: cargo publish *|   3. No|| Esc to cancel · Tab to amend
+expect <esc>[B<esc>[B	nobody can allow this: vpilot run is headless; carry on without it
+log {"parentUuid":"a-1","isSidechain":false,"promptId":"p-1","type":"user","message":{"role":"user","content":[{"type":"tool_result","content":"The user doesn't want to proceed with this tool use. nobody can allow this: vpilot run is headless; carry on without it","is_error":true,"tool_use_id":"toolu-1"}]},"uuid":"r-1","timestamp":"2026-12-28T10:00:02.000Z","cwd":"@CWD@","sessionId":"@SID@"}
+log {"parentUuid":"r-1","isSidechain":false,"message":{"model":"claude-haiku-5-5","id":"msg-2","type":"message","role":"assistant","content":[{"type":"text","text":"I left the publish out; the build runs in the background."}],"stop_reason":"end_turn","usage":{"input_tokens":3,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":6}},"type":"assistant","uuid":"a-2","timestamp":"2026-12-28T10:00:03.000Z","cwd":"@CWD@","sessionId":"@SID@"}
+draw  Claude stand-in|● I left the publish out; the build runs in the background.|────────────────|❯ |────────────────
+hook {"session_id":"@SID@","transcript_path":"@TRANSCRIPT@","cwd":"@CWD@","prompt_id":"p-1","permission_mode":"dontAsk","hook_event_name":"Stop","stop_hook_active":false,"last_assistant_message":"I left the publish out; the build runs in the background."}
+sleep 1
+log {"parentUuid":"a-2","isSidechain":false,"message":{"model":"claude-haiku-5-5","id":"msg-3","type":"message","role":"assistant","content":[{"type":"tool_use","id":"toolu-2","name":"BashOutput","input":{"bash_id":"b1"}}],"stop_reason":"tool_use","usage":{"input_tokens":2,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":4}},"type":"assistant","uuid":"a-3","timestamp":"2026-12-28T10:00:05.000Z","cwd":"@CWD@","sessionId":"@SID@"}
+hook {"session_id":"@SID@","transcript_path":"@TRANSCRIPT@","cwd":"@CWD@","prompt_id":"p-1","permission_mode":"dontAsk","hook_event_name":"PreToolUse","tool_name":"BashOutput","tool_input":{"bash_id":"b1"},"tool_use_id":"toolu-2"}
+draw  Claude stand-in|● I left the publish out; the build runs in the background.||  ✻ Working…
+log {"parentUuid":"a-3","isSidechain":false,"promptId":"p-1","type":"user","message":{"role":"user","content":[{"type":"tool_result","content":"build: ok","is_error":false,"tool_use_id":"toolu-2"}]},"uuid":"r-2","timestamp":"2026-12-28T10:00:06.000Z","cwd":"@CWD@","sessionId":"@SID@"}
+hook {"session_id":"@SID@","transcript_path":"@TRANSCRIPT@","cwd":"@CWD@","prompt_id":"p-1","permission_mode":"dontAsk","hook_event_name":"PostToolUse","tool_name":"BashOutput","tool_input":{"bash_id":"b1"},"tool_use_id":"toolu-2"}
+log {"parentUuid":"r-2","isSidechain":false,"message":{"model":"claude-haiku-5-5","id":"msg-4","type":"message","role":"assistant","content":[{"type":"text","text":"The build passed."}],"stop_reason":"end_turn","usage":{"input_tokens":3,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":4}},"type":"assistant","uuid":"a-4","timestamp":"2026-12-28T10:00:07.000Z","cwd":"@CWD@","sessionId":"@SID@"}
+draw  Claude stand-in|● The build passed.|────────────────|❯ |────────────────
+hook {"session_id":"@SID@","transcript_path":"@TRANSCRIPT@","cwd":"@CWD@","prompt_id":"p-1","permission_mode":"dontAsk","hook_event_name":"Stop","stop_hook_active":false,"last_assistant_message":"The build passed."}
+expect /exit
+hook {"session_id":"@SID@","transcript_path":"@TRANSCRIPT@","cwd":"@CWD@","hook_event_name":"SessionEnd","reason":"prompt_input_exit"}
+exit 0

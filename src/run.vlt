@@ -1,0 +1,628 @@
+-- `vpilot run`: one task, headless, in an ordinary vpilot session. For a
+-- program that ran `claude -p` (equilibrium's agent command): the session is
+-- the daemon's like any other, so vatlas shows it while it works and after.
+--
+--   run DIR (--brief-file F | --brief TEXT) [--timeout SECS] [--settle SECS]
+--       [--branch B] [--backend host] [-- CLAUDE_ARGS...]
+--
+-- A session in DIR (`start`, on the host), labelled `run` in the graph, the
+-- brief typed as its first prompt once its input box is there, and waited
+-- for: its turn, and every turn it starts by itself within SETTLE seconds of
+-- going idle (a background task's result), until it waits for someone to
+-- type. Then its last assistant message on stdout, exit 0. A permission
+-- prompt is answered no, with the reason (nobody is there to allow it): what
+-- `claude -p` does with a tool its settings do not allow.
+--
+-- Over --timeout: what it said last on stdout, exit 124 (timeout(1)'s code).
+-- A turn an API error ended, a session that ended first or was never ready,
+-- or a refused start: stderr says so, exit 1. SIGTERM: exit 143; SIGINT:
+-- 130 (id_effect_cli's). However it ends, the session is stopped, and it stays
+-- in the graph.
+--
+-- One capability, `Runs` (the daemon's sessions as `run` drives them), with
+-- a live implementation on the API socket and an in-memory one for the tests.
+
+import std::sync::{Arc, Mutex}
+import std::time::Duration
+
+import id_effect::{Effect, HNil, Never, Schedule, acquire_use_release, effect, fail, sleep, succeed}
+
+import serde_json::Value
+
+import crate::api::{Request, Start}
+import crate::bestof::{answer_of, ready_on}
+import crate::common::VpilotError
+import crate::common::VpilotError::{Io, Usage}
+import crate::screen::Choice
+
+-- The brief: given as text, or the path of a file that holds it.
+@derive Debug Clone PartialEq Eq
+pub data Brief
+  = Text String
+  | File String
+
+-- A run as asked for.
+@derive Debug Clone PartialEq Eq
+pub data Plan
+  pub dir     String
+  pub brief   Brief
+  pub branch  (Option String)
+  pub args    (Vec String)
+  pub timeout (Option u64)
+  pub settle  u64
+
+-- How long a session that went idle is watched for a turn it starts by
+-- itself, in seconds, by default.
+pub const SETTLE_SECS : u64 = 10
+
+-- How long a session may take to be ready for its brief, in seconds.
+pub const READY_SECS : u64 = 120
+
+-- The label a run's session gets in the graph.
+pub const LABEL : &str = "run"
+
+-- What a permission prompt is told.
+pub const NO_REASON : &str = "nobody can allow this: vpilot run is headless; carry on without it"
+
+-- How a run ended.
+@derive Debug Clone PartialEq Eq
+pub data Outcome
+  = Done
+  | TimedOut
+  | Failed String
+  | Terminated
+
+-- A run's end: its session, how it ended and the last thing it said.
+@derive Debug Clone PartialEq Eq
+pub data Report
+  pub id      String
+  pub outcome Outcome
+  pub text    String
+
+-- The exit code: 0, 124 over time (as timeout(1)), 143 for SIGTERM, else 1.
+pub code_of : &Outcome -> u8
+code_of o =
+  | o is Outcome::Done       = 0
+  | o is Outcome::TimedOut   = 124
+  | o is Outcome::Terminated = 143
+  | _                        = 1
+
+-- What stderr says of a run (nothing when it went well).
+pub complaint : &str -> &Outcome -> Option String
+complaint id o =
+  | o is Outcome::Done        = None
+  | o is Outcome::TimedOut    = Some "vpilot run: {id} ran out of time and was stopped"
+  | o is Outcome::Terminated  = Some "vpilot run: {id} stopped: terminated (SIGTERM)"
+  | o is Outcome::Failed why  = Some "vpilot run: {id}: {why}"
+
+-- One turn of the session, once it is over: ended, failed (an API error
+-- ended it) or stopped (the session ended first); the message the Stop hook
+-- gave ("" when none came) and the API error.
+@derive Debug Clone PartialEq Eq
+pub data Turn
+  pub outcome String
+  pub text    String
+  pub error   String
+
+-- A watch's count of the session's turns: how many started and ended, the
+-- one running (busy, failed and its error) and the last turn's message.
+-- Every watch replays the session's events from its start, so the counts
+-- are the same whichever watch made them.
+@derive Debug Clone Default PartialEq Eq
+pub data Tally
+  pub starts u32
+  pub ends   u32
+  pub busy   bool
+  pub failed bool
+  pub error  String
+  pub text   String
+
+-- One event of a watch into the tally.
+pub tallied : Tally -> &Value -> Tally
+tallied t v =
+  ev = v["event"].as_str ().unwrap_or ("")
+  state = v["state"].as_str ().unwrap_or ("")
+  mut n = t
+  | ev == "state" && (state == "running" || state == "awaiting-permission") && !n.busy =
+    n.starts += 1
+    n.busy := true
+    n.failed := false
+    n.error := String::new ()
+    n.text := String::new ()
+  | ev == "state" && state == "idle" && n.busy =
+    n.ends += 1
+    n.busy := false
+  | ev == "error" =
+    n.failed := true
+    n.error := (v["message"].as_str ().unwrap_or ("")).to_string ()
+  | ev == "hook" && v["hook"].as_str () == Some "Stop" = n.text := (v["detail"].as_str ().unwrap_or ("")).to_string ()
+  | _ = ()
+  n
+
+-- Whether the watch has ended: the session is over, or the daemon refused it.
+over : &Value -> bool
+over v = v["ok"] == false || v["event"].as_str () == Some "end"
+
+-- The turn a tally says.
+turn_of : &Tally -> &str -> Turn
+turn_of t outcome = Turn {
+  outcome = outcome.to_string (),
+  text = t.text.clone (),
+  error = t.error.clone (),
+}
+
+-- A turn's end as the tally has it: failed after an API error, else ended.
+ended_word : &Tally -> &'static str
+ended_word t =
+  | t.failed = "failed"
+  | _        = "ended"
+
+-- For `ended`: the tally, and turn N once it is over (stopped when the
+-- session ends first).
+pub end_step : u32 -> Tally -> &Value -> (Tally, Option Turn)
+end_step n t v =
+  | over v = (t.clone (), Some $ turn_of (&t) "stopped")
+  | _ =
+    before = t.ends
+    t2 = tallied t v
+    | t2.ends == n && before < n = (t2.clone (), Some $ turn_of (&t2) (ended_word (&t2)))
+    | _                          = (t2, None)
+
+-- For `woke`: the tally, and whether turn N+1 started (true) or the session
+-- ended first (false).
+pub wake_step : u32 -> Tally -> &Value -> (Tally, Option bool)
+wake_step n t v =
+  | over v = (t, Some false)
+  | _ =
+    t2 = tallied t v
+    | t2.starts > n = (t2, Some true)
+    | _             = (t2, None)
+
+-- The last thing a transcript has the assistant say: the text of its last
+-- assistant line with any (a subagent's lines left out); "" when none has.
+pub last_said : &str -> String
+last_said transcript =
+  mut last = String::new ()
+  mut lines = transcript.lines ()
+  loop
+    Some line = lines.next () else break
+    v = (((serde_json::from_str line) : Result Value serde_json::Error).ok ()).unwrap_or Value::Null
+    text = texts_of (&v["message"]["content"])
+    | v["type"] == "assistant" && v["isSidechain"] != true && !text.is_empty () = last := text
+    | _ = ()
+  last
+
+-- A message's text blocks, joined.
+texts_of : &Value -> String
+texts_of content =
+  blocks = ((content.as_array ()).cloned ()).unwrap_or_default ()
+  parts = (((blocks.iter ()).filter (\b -> b["type"] == "text")).filter_map (\b -> (b["text"].as_str ()).map (\s -> s.to_string ()))).collect () : Vec String
+  parts.join "\n"
+
+-- The brief's text: as given, or its file's; an empty one is refused.
+pub brief_text : &Brief -> Result String VpilotError
+brief_text b =
+  text = (brief_read b)?
+  | text.trim ().is_empty () = Err $ Usage $ "run: the brief is empty".to_string ()
+  | _                        = Ok text
+
+brief_read : &Brief -> Result String VpilotError
+brief_read b =
+  | b is Brief::Text t = Ok $ t.clone ()
+  | b is Brief::File f = (std::fs::read_to_string f).map_err (\e -> Usage "run: --brief-file {f}: {e}")
+
+-- DIR made absolute against this process's directory: the daemon has its own.
+pub absolute : &str -> String
+absolute dir = (((std::path::absolute dir).map (\p -> p.to_string_lossy ().to_string ()))).unwrap_or (dir.to_string ())
+
+-- The daemon's sessions, as `run` drives them.
+pub class Runs
+  begun : &Self -> Start -> Effect String VpilotError HNil
+  labelled : &Self -> String -> Effect () Never HNil
+  ready : &Self -> String -> Effect String VpilotError HNil
+  typed : &Self -> String -> String -> Effect () VpilotError HNil
+  ended : &Self -> String -> u32 -> Effect Turn VpilotError HNil
+  woke : &Self -> String -> u32 -> Effect bool VpilotError HNil
+  refusing : &Self -> String -> Effect () Never HNil
+  said : &Self -> String -> Effect String Never HNil
+  halted : &Self -> String -> Effect () Never HNil
+
+-- begun: a session for the start; its id. labelled: the graph told it is a
+--   run's. ready: until it waits for a prompt (idle; stopped when it ended
+--   first). typed: a prompt. ended: until turn N is over. woke: until turn
+--   N+1 starts (true), or the session ends (false). refusing: for as long as
+--   the session lives, every permission prompt answered no (NO_REASON); it
+--   never ends. said: the last assistant message so far (its transcript).
+--   halted: stopped, whatever it was doing.
+
+pub newtype RunsTool = RunsTool (pub Arc (dyn Runs + Send + Sync))
+
+instance Clone RunsTool
+  clone : &Self -> Self
+  clone it = RunsTool $ Arc::clone $ &it.0
+
+-- The turns from N on, until one fails or the session stays idle for
+-- `settle` seconds: the last turn's outcome and message.
+settled : RunsTool -> String -> u64 -> u32 -> Effect Report VpilotError HNil
+settled r id settle n =
+  r2 = r.clone ()
+  id2 = id.clone ()
+  (r.0.ended (id.clone ()) n).flat_map (move \t -> after_turn (r2.clone ()) (id2.clone ()) settle n t)
+
+after_turn : RunsTool -> String -> u64 -> u32 -> Turn -> Effect Report VpilotError HNil
+after_turn r id settle n t =
+  | t.outcome == "failed"  = succeed (Report {
+    id,
+    outcome = Outcome::Failed "the turn failed: {t.error}",
+    text = t.text,
+  })
+  | t.outcome == "stopped" = succeed (Report {
+    id,
+    outcome = Outcome::Failed $ "the session ended before its turn did".to_string (),
+    text = t.text,
+  })
+  | _ =
+    r2 = r.clone ()
+    id2 = id.clone ()
+    done = Report {
+      id,
+      outcome = Outcome::Done,
+      text = t.text,
+    }
+    waking = (r.0.woke (id2.clone ()) n).timeout (Duration::from_secs settle)
+    waking.flat_map (move \w -> woken (r2.clone ()) (id2.clone ()) settle n (done.clone ()) w)
+
+woken : RunsTool -> String -> u64 -> u32 -> Report -> Option bool -> Effect Report VpilotError HNil
+woken r id settle n done w =
+  | w == Some true = settled r id settle (n + 1)
+  | _              = succeed done
+
+-- Ready, the brief typed, the turns waited for.
+worked : RunsTool -> Plan -> String -> String -> Effect Report VpilotError HNil
+worked r plan text id = effect!
+  ~r.0.labelled(id.clone());
+  let readied = r.0.ready(id.clone()).timeout(Duration::from_secs(READY_SECS));
+  let at_box = ~readied;
+  let mut report = Report { id: id.clone(), outcome: Outcome::Failed(unready(&at_box)), text: String::new() };
+  if at_box.as_deref() == Some("idle") {
+      ~r.0.typed(id.clone(), text);
+      report = ~settled(r.clone(), id.clone(), plan.settle, 1);
+  }
+  report
+
+-- Why a session never took its brief.
+unready : &Option String -> String
+unready at =
+  | at.as_deref () == Some "stopped" = "the session ended before it was ready".to_string ()
+  | _                                = "the session was not ready within {READY_SECS}s"
+
+-- The permission prompts answered while the run works: never ends first.
+refusals : RunsTool -> String -> Effect Report VpilotError HNil
+refusals r id = ((r.0.refusing (id.clone ())).widen ()).map (move \_ -> Report {
+  id = id.clone (),
+  outcome = Outcome::Failed $ "the session's events ended".to_string (),
+  text = String::new (),
+})
+
+-- The work within its time, the last message filled in from the transcript
+-- when the turn gave none (or the time ran out).
+bounded : RunsTool -> Plan -> String -> String -> Effect Report VpilotError HNil
+bounded r plan text id = effect!
+  let work = worked(r.clone(), plan.clone(), text, id.clone()).race_first(refusals(r.clone(), id.clone()));
+  let limited = match plan.timeout {
+      Some(secs) => work.timeout(Duration::from_secs(secs)),
+      None => work.map(Some),
+  };
+  let got = ~limited;
+  let mut report = got.unwrap_or_else(|| Report { id: id.clone(), outcome: Outcome::TimedOut, text: String::new() });
+  if report.text.trim().is_empty() {
+      report.text = ~r.0.said(id.clone()).widen::<VpilotError>();
+  }
+  report
+
+-- The run: its session started, worked and stopped however that went.
+pub run : RunsTool -> Plan -> String -> Effect Report VpilotError HNil
+run r plan text =
+  start = Start {
+    dir = plan.dir.clone (),
+    branch = plan.branch.clone (),
+    backend = "host".to_string (),
+    args = plan.args.clone (),
+    vm = None,
+  }
+  r2 = r.clone ()
+  r3 = r.clone ()
+  acquire_use_release (r.0.begun start) (move \id -> bounded (r2.clone ()) (plan.clone ()) (text.clone ()) id) (move \id _kind -> r3.0.halted id)
+
+-- The live sessions: requests to the daemon's API socket.
+@derive Debug Clone
+pub data SocketRuns
+  pub socket String
+
+-- A watch read until `step` says what it waited for (else `none`: the watch
+-- ended first).
+ended_on : String -> String -> u32 -> Effect Turn VpilotError HNil
+ended_on socket id n =
+  got = (crate::server::watching socket id).flat_map (move \events -> ((events.state_scan (Tally::default ()) (move \s v -> end_step n s (&v))).take 1).run_collect ())
+  got.map (\outs -> ((outs.into_iter ()).next ()).unwrap_or (turn_of (&Tally::default ()) "stopped"))
+
+woke_on : String -> String -> u32 -> Effect bool VpilotError HNil
+woke_on socket id n =
+  got = (crate::server::watching socket id).flat_map (move \events -> ((events.state_scan (Tally::default ()) (move \s v -> wake_step n s (&v))).take 1).run_collect ())
+  got.map (\outs -> ((outs.into_iter ()).next ()).unwrap_or false)
+
+-- Every permission prompt of the session's watch answered no, then (the
+-- session over) nothing more, ever: `refusing` never ends first.
+refusing_on : String -> String -> Effect () Never HNil
+refusing_on socket id =
+  s2 = socket.clone ()
+  id2 = id.clone ()
+  asks = (crate::server::watching socket id).flat_map (move \events -> (events.filter (\v -> v["state"] == "awaiting-permission")).run_for_each (move \_ -> refused_one (s2.clone ()) (id2.clone ())))
+  (asks.catch (\_ -> succeed (()))).flat_map (\_ -> sleep (Duration::from_secs FOREVER_SECS))
+
+-- Longer than any run.
+const FOREVER_SECS : u64 = 100 * 365 * 24 * 3600
+
+-- One prompt answered no. The hook can come before the prompt is drawn (and
+-- the answer's keys are read off the screen), so a refusal is asked again,
+-- every ANSWER_MS, for a while.
+refused_one : String -> String -> Effect () VpilotError HNil
+refused_one socket id =
+  ask = move \-> answer_of (socket.clone ()) (Request::Answer (id.clone ()) (Choice::Because (NO_REASON.to_string ())))
+  ((Effect::retry ask ((Schedule::spaced (Duration::from_millis ANSWER_MS)).intersect (Schedule::recurs ANSWER_TRIES))).map (\_ -> ())).catch (\_ -> succeed (()))
+
+-- How often, and how many times, a refusal is asked again.
+const ANSWER_MS : u64 = 200
+const ANSWER_TRIES : u64 = 25
+
+-- A listed session's transcript, and the last thing it has the assistant say.
+said_in : &Value -> &str -> String
+said_in listed id =
+  rows = ((listed["sessions"].as_array ()).cloned ()).unwrap_or_default ()
+  path = (((rows.iter ()).find (\r -> r["id"].as_str () == Some id)).and_then (\r -> (r["transcript"].as_str ()).map (\s -> s.to_string ()))).unwrap_or_default ()
+  | path.is_empty () = String::new ()
+  | _                = last_said (&((std::fs::read_to_string (&path)).unwrap_or_default ()))
+
+begun (it SocketRuns) start = (answer_of (it.socket.clone ()) (Request::Begin start)).map (\v -> (v["id"].as_str ().unwrap_or ("")).to_string ())
+labelled (it SocketRuns) id = ((answer_of (it.socket.clone ()) (Request::Label id (LABEL.to_string ()))).map (\_ -> ())).catch (\_ -> succeed (()))
+ready (it SocketRuns) id = ready_on (it.socket.clone ()) id
+typed (it SocketRuns) id text = (answer_of (it.socket.clone ()) (Request::Send id text)).map (\_ -> ())
+ended (it SocketRuns) id n = ended_on (it.socket.clone ()) id n
+woke (it SocketRuns) id n = woke_on (it.socket.clone ()) id n
+refusing (it SocketRuns) id = refusing_on (it.socket.clone ()) id
+said (it SocketRuns) id = ((answer_of (it.socket.clone ()) Request::List).map (move \v -> said_in (&v) (&id))).catch (\_ -> succeed (String::new ()))
+halted (it SocketRuns) id = ((answer_of (it.socket.clone ()) (Request::Stop id)).map (\_ -> ())).catch (\_ -> succeed (()))
+
+-- SIGTERM, once it comes (the report a terminated run ends with). Installed
+-- when the effect starts; inside `from_async`: the handler needs the reactor.
+pub terminated : Effect () VpilotError HNil
+terminated = rust
+  id_effect::from_async(move || async move {
+      let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).map_err(|e| Io(format!("listening for SIGTERM: {e}")))?;
+      term.recv().await;
+      Ok(())
+  })
+
+-- In memory, for the tests: turn N is turns[N-1] (past the last, a turn that
+-- never ends); `woke` after turn N says true while there is a turn N+1;
+-- `start` refused, a session never ready, a transcript's last words; every
+-- call made, in order.
+@derive Debug Clone Default
+pub data FakeRuns
+  pub turns   (Vec Turn)
+  pub refuse  bool
+  pub unready (Option String)
+  pub words   String
+  pub calls   (Arc (Mutex (Vec String)))
+
+pub calls_of : &Arc (Mutex (Vec String)) -> Vec String
+calls_of c = (c.lock ().map (\v -> v.clone ())).unwrap_or_default ()
+
+noted : &Arc (Mutex (Vec String)) -> String -> ()
+noted calls line =
+  | calls.lock () is Ok held =
+    mut v = held
+    v.push line
+    ()
+  | _ = ()
+
+-- Past any test's patience.
+const LONG_SECS : u64 = 3600
+
+begun (it FakeRuns) start =
+  noted (&it.calls) "begin {start.dir} {start.backend} {start.args.join " "}"
+  | it.refuse = fail $ Usage "{start.dir} is not a directory"
+  | _         = succeed ("v1".to_string ())
+labelled (it FakeRuns) id =
+  noted (&it.calls) "label {id}"
+  succeed (())
+ready (it FakeRuns) _id = succeed ((it.unready.clone ()).unwrap_or ("idle".to_string ()))
+typed (it FakeRuns) id text =
+  noted (&it.calls) "send {id} {text}"
+  succeed (())
+ended (it FakeRuns) id n =
+  noted (&it.calls) "ended {id} {n}"
+  | (it.turns.get (((n - 1) as usize))) is Some t = succeed (t.clone ())
+  | _ = (sleep (Duration::from_secs LONG_SECS)).map (\_ -> turn_of (&Tally::default ()) "late")
+woke (it FakeRuns) _id n =
+  | it.turns.len () > (n as usize) = succeed true
+  | _ = (sleep (Duration::from_secs LONG_SECS)).map (\_ -> false)
+refusing (it FakeRuns) id =
+  noted (&it.calls) "refusing {id}"
+  (sleep (Duration::from_secs LONG_SECS)).map (\_ -> ())
+said (it FakeRuns) _id = succeed (it.words.clone ())
+halted (it FakeRuns) id =
+  noted (&it.calls) "stop {id}"
+  succeed (())
+
+@cfg test
+turn : &str -> &str -> Turn
+turn outcome text = Turn {
+  outcome = outcome.to_string (),
+  text = text.to_string (),
+  error = String::new (),
+}
+
+@cfg test
+plan_of : Option u64 -> Plan
+plan_of timeout = Plan {
+  dir = "/w".to_string (),
+  brief = Brief::Text ("fix it".to_string ()),
+  branch = None,
+  args = ["--permission-mode".to_string (), "dontAsk".to_string ()].to_vec (),
+  timeout,
+  settle = 1,
+}
+
+@cfg test
+ran : FakeRuns -> Option u64 -> Report
+ran f timeout = (id_effect::testing::run_test (run (RunsTool (Arc::new f)) (plan_of timeout) ("fix it".to_string ()))).into_result ().expect "the run"
+
+test "a run: started on the host, labelled, the brief typed, its turn waited for, its last message, then stopped"
+  f = FakeRuns {
+    turns = [turn "ended" "All green."].to_vec (),
+    ...FakeRuns::default ()
+  }
+  calls = f.calls.clone ()
+  r = ran f None
+  assert_eq! \-> r \-> Report {
+    id = "v1".to_string (),
+    outcome = Outcome::Done,
+    text = "All green.".to_string (),
+  }
+  all = calls_of (&calls)
+  assert! \-> all.contains (&"refusing v1".to_string ())
+  got = ((all.into_iter ()).filter (\c -> !c.starts_with "refusing")).collect () : Vec String
+  assert_eq! \-> got \-> (["begin /w host --permission-mode dontAsk", "label v1", "send v1 fix it", "ended v1 1", "stop v1"].map (\s -> s.to_string ())).to_vec ()
+
+test "turns the session starts by itself are waited for: the last one's message is the run's"
+  f = FakeRuns {
+    turns = [turn "ended" "Waiting for the build.", turn "ended" "", turn "ended" "Built; done."].to_vec (),
+    ...FakeRuns::default ()
+  }
+  calls = f.calls.clone ()
+  r = ran f None
+  assert_eq! \-> (r.outcome.clone (), r.text.clone ()) \-> (Outcome::Done, "Built; done.".to_string ())
+  assert! \-> (calls_of (&calls)).contains (&"ended v1 3".to_string ())
+
+test "a turn with no message of its own takes the transcript's last words"
+  f = FakeRuns {
+    turns = [turn "ended" ""].to_vec (),
+    words = "From the transcript.".to_string (),
+    ...FakeRuns::default ()
+  }
+  assert_eq! \-> (ran f None).text \-> "From the transcript."
+
+test "over its time: what it said last, TimedOut, and the session stopped"
+  f = FakeRuns {
+    words = "Half way.".to_string (),
+    ...FakeRuns::default ()
+  }
+  calls = f.calls.clone ()
+  r = ran f (Some 0)
+  assert_eq! \-> (r.outcome.clone (), r.text.clone ()) \-> (Outcome::TimedOut, "Half way.".to_string ())
+  assert! \-> (calls_of (&calls)).contains (&"stop v1".to_string ())
+  assert_eq! \-> code_of (&r.outcome) \-> 124
+
+test "a failed turn, a session that ended first, one never ready: Failed, saying which"
+  failed = Turn {
+    error = "rate limited".to_string (),
+    ...turn "failed" ""
+  }
+  r1 = ran (FakeRuns { turns = [failed].to_vec (), ...FakeRuns::default () }) None
+  assert_eq! \-> r1.outcome \-> Outcome::Failed ("the turn failed: rate limited".to_string ())
+  r2 = ran (FakeRuns { turns = [turn "stopped" "bye"].to_vec (), ...FakeRuns::default () }) None
+  assert_eq! \-> (r2.outcome.clone (), r2.text.clone ()) \-> (Outcome::Failed ("the session ended before its turn did".to_string ()), "bye".to_string ())
+  r3 = ran (FakeRuns { unready = Some ("stopped".to_string ()), ...FakeRuns::default () }) None
+  assert_eq! \-> r3.outcome \-> Outcome::Failed ("the session ended before it was ready".to_string ())
+  r4 = ran (FakeRuns { unready = Some ("starting".to_string ()), ...FakeRuns::default () }) None
+  assert_eq! \-> r4.outcome \-> Outcome::Failed ("the session was not ready within 120s".to_string ())
+  assert_eq! \-> code_of (&r4.outcome) \-> 1
+
+test "a refused start fails the run, and nothing is stopped"
+  f = FakeRuns {
+    refuse = true,
+    ...FakeRuns::default ()
+  }
+  calls = f.calls.clone ()
+  e = id_effect::testing::expect_exit_failure $ id_effect::testing::run_test (run (RunsTool (Arc::new f)) (plan_of None) ("go".to_string ()))
+  assert_eq! \-> e.to_string () \-> "/w is not a directory"
+  assert! \-> !(calls_of (&calls)).contains (&"stop v1".to_string ())
+
+@cfg test
+ev : &str -> &str -> Value
+ev e s = serde_json::json!({"event": e, "state": s})
+
+@cfg test
+hook : &str -> &str -> Value
+hook name detail = serde_json::json!({"event": "hook", "hook": name, "detail": detail})
+
+@cfg test
+scanned : u32 -> &[Value] -> Option Turn
+scanned n events =
+  mut t = Tally::default ()
+  mut out = None
+  mut it = events.iter ()
+  loop
+    Some v = it.next () else break
+    (t2, got) = end_step n t v
+    t := t2
+    | out.is_none () && got.is_some () = out := got
+    | _ = ()
+  out
+
+test "a watch's events count the turns: the Nth ends with its Stop message, failed after an API error, stopped when the session ends"
+  first = [ev "state" "starting", ev "state" "idle", ev "state" "running", hook "Stop" "One.", ev "state" "idle"].to_vec ()
+  assert_eq! \-> scanned 1 (&first) \-> Some (turn "ended" "One.")
+  assert_eq! \-> scanned 2 (&first) \-> None
+  mut both = first.clone ()
+  both.extend ([ev "state" "awaiting-permission", ev "state" "running", serde_json::json!({"event": "error", "message": "API Error: 529"}), ev "state" "idle"].to_vec ())
+  assert_eq! \-> scanned 2 (&both) \-> Some (Turn {
+    outcome = "failed".to_string (),
+    text = String::new (),
+    error = "API Error: 529".to_string (),
+  })
+  mut cut = both.clone ()
+  cut.push (ev "end" "")
+  assert_eq! \-> (scanned 3 (&cut)).map (\t -> t.outcome) \-> Some ("stopped".to_string ())
+  assert_eq! \-> (end_step 1 (Tally::default ()) (&serde_json::json!({"ok": false, "error": "no session v9"}))).1 \-> Some (turn "stopped" "")
+  (t1, w1) = wake_step 1 (Tally::default ()) (&ev "state" "running")
+  assert_eq! \-> w1 \-> None
+  (t2, _) = wake_step 1 t1 (&ev "state" "idle")
+  assert_eq! \-> (wake_step 1 (t2.clone ()) (&ev "state" "running")).1 \-> Some true
+  assert_eq! \-> (wake_step 1 t2 (&ev "end" "")).1 \-> Some false
+
+test "the transcript's last words: the last assistant line with text, not a subagent's"
+  lines = [
+    serde_json::json!({"type": "assistant", "message": {"content": [{"type": "text", "text": "First."}]}}).to_string (),
+    serde_json::json!({"type": "assistant", "message": {"content": [{"type": "text", "text": "Done"}, {"type": "tool_use", "name": "Bash"}, {"type": "text", "text": "here."}]}}).to_string (),
+    serde_json::json!({"type": "assistant", "isSidechain": true, "message": {"content": [{"type": "text", "text": "A subagent."}]}}).to_string (),
+    serde_json::json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Read"}]}}).to_string (),
+    serde_json::json!({"type": "user", "message": {"content": "thanks"}}).to_string (),
+    "not json".to_string (),
+  ].join "\n"
+  assert_eq! \-> last_said (&lines) \-> "Done\nhere."
+  assert_eq! \-> last_said "" \-> ""
+  listed = serde_json::json!({"sessions": [{"id": "v1", "transcript": "/nonexistent/t.jsonl"}, {"id": "v2"}]})
+  assert_eq! \-> said_in (&listed) "v1" \-> ""
+  assert_eq! \-> said_in (&listed) "v2" \-> ""
+
+test "the brief: text as given, a file's text, an empty or missing one refused; DIR made absolute"
+  assert_eq! \-> brief_text (&Brief::Text ("go".to_string ())) \-> Ok ("go".to_string ())
+  assert_eq! \-> brief_text (&Brief::Text (" \n".to_string ())) \-> Err (Usage ("run: the brief is empty".to_string ()))
+  f = (std::env::temp_dir ()).join "vpilot-brief-{std::process::id ()}.md"
+  (std::fs::write (&f) "Fix CI.\n").expect "brief"
+  path = (f.to_string_lossy ()).to_string ()
+  assert_eq! \-> brief_text (&Brief::File (path.clone ())) \-> Ok ("Fix CI.\n".to_string ())
+  (std::fs::remove_file (&f)).ok ()
+  assert! \-> matches!(brief_text (&Brief::File (path.clone ())), Err(Usage(ref m)) if m.starts_with ("run: --brief-file "))
+  assert_eq! \-> absolute "/w/x" \-> "/w/x"
+  assert! \-> (absolute "w").ends_with "/w" && (absolute "w").starts_with "/"
+
+test "exit codes and what stderr says"
+  assert_eq! \-> code_of (&Outcome::Done) \-> 0
+  assert_eq! \-> code_of (&Outcome::Terminated) \-> 143
+  assert_eq! \-> complaint "v1" (&Outcome::Done) \-> None
+  assert_eq! \-> complaint "v1" (&Outcome::TimedOut) \-> Some ("vpilot run: v1 ran out of time and was stopped".to_string ())
+  assert_eq! \-> complaint "v1" (&Outcome::Terminated) \-> Some ("vpilot run: v1 stopped: terminated (SIGTERM)".to_string ())
+  assert_eq! \-> complaint "v1" (&Outcome::Failed ("boom".to_string ())) \-> Some ("vpilot run: v1: boom".to_string ())
