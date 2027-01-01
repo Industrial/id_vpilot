@@ -26,7 +26,7 @@ import crate::common::VpilotError::{Closed, Io, Usage}
 import crate::event::{Hook, HookEvent, name_of, parse_entry, replies_of}
 import crate::fact::{Fact, Facts, Stamped}
 import crate::fsm::{Action, Input, State, awaiting, starting, state_name, step}
-import crate::launch::{COLS, Guest, Launch, ROWS, hook_command, session_id}
+import crate::launch::{COLS, Guest, Launch, ROWS, hook_command, session_id, settings_object}
 import crate::screen::{Choice, Policy, Screen, add_dir_keys, always_rule, api_errors, choice_keys, mcp_keys, partial_of, permission_options, prompt_keys, recognise, replies}
 import crate::dirs::{Outcome, add_dir_line, expanded, settled, usable}
 import crate::fact::dirs_json
@@ -798,6 +798,35 @@ launch_of d s =
     restore = None,
   }
 
+-- The operator's `--settings FILE` made the file's JSON, so the session's
+-- one settings file can hold theirs and vpilot's hooks (launch.vlt's
+-- `operator_settings`: Claude Code reads only the last `--settings`). A file
+-- that cannot be read, or holds no JSON object, refuses the start.
+pub inlined_settings : Vec String -> Result (Vec String) VpilotError
+inlined_settings args =
+  mut out = Vec::new ()
+  mut it = args.into_iter ()
+  loop
+    Some a = it.next () else break
+    | a == "--settings" =
+      t = (settings_text ((it.next ()).unwrap_or_default ()))?
+      out.push a
+      out.push t
+    | a.starts_with "--settings=" =
+      t = (settings_text ((a.split_at 11).1.to_string ()))?
+      out.push "--settings={t}"
+    | _ = out.push a
+  Ok out
+
+-- A `--settings` value as JSON: as given when it is, else its file's.
+settings_text : String -> Result String VpilotError
+settings_text v =
+  | (settings_object (&v)).is_some () = Ok v
+  | _ =
+    text = ((std::fs::read_to_string (&v)).map_err (\e -> Usage "--settings {v}: {e}"))?
+    | settings_object (&text) is Some o = Ok $ o.to_string ()
+    | _                                  = Err $ Usage "--settings {v}: not a JSON object"
+
 fresh_live : Live
 fresh_live = Live {
   state = State::Starting,
@@ -863,6 +892,12 @@ start d s = start_from d s None
 -- A start whose guest gets a branch's transcript first.
 start_from : Daemon -> Start -> Option (String, String) -> Effect Value VpilotError HNil
 start_from d s restore =
+  | inlined_settings (s.args.clone ()) is Err e   = fail e
+  | inlined_settings (s.args.clone ()) is Ok args = started_with d (Start { args, ...s }) restore
+
+-- A start whose operator settings are inlined.
+started_with : Daemon -> Start -> Option (String, String) -> Effect Value VpilotError HNil
+started_with d s restore =
   | backend_named (&d) (&s.backend) is Err e = fail e
   | backend_named (&d) (&s.backend) is Ok b  =
     l = Launch { restore, ...launch_of (&d) (&s) }
