@@ -25,12 +25,11 @@ import std::io::{Read, Seek, SeekFrom}
 @cfg test
 import std::io::Write
 
-import id_effect::{Effect, HNil, Never, suspend}
+import id_effect::{Effect, HNil, Never, from_result, suspend}
 
 import crate::backend::{Backend, Term, in_pty, released_settings, written_settings}
 import crate::common::VpilotError
 import crate::common::VpilotError::{Io, Usage}
-import crate::common::lifted
 import crate::launch::{Guest, Launch, operator_settings, settings_line_for, shell_quote, valid_branch}
 
 -- The relay file's name for a session: hooks-ID.jsonl in /work/.vpilot.
@@ -489,16 +488,16 @@ instance Backend Vm
   name _it = "vm".to_string ()
 
   prepare : &Self -> Launch -> Effect Launch VpilotError HNil
-  prepare _it l = suspend $ move \-> lifted $ (prepared_vm l).map_err (\e -> Usage e)
+  prepare _it l = suspend $ move \-> from_result $ (prepared_vm l).map_err (\e -> Usage e)
 
   spawn : &Self -> Launch -> Effect Term VpilotError HNil
   spawn it l = vm_spawn it l
 
   transcript : &Self -> Launch -> String -> usize -> Effect (Vec String, usize) VpilotError HNil
-  transcript _it l path offset = suspend $ move \-> lifted $ (vm_transcript l path offset).map_err (\e -> Io e)
+  transcript _it l path offset = suspend $ move \-> from_result $ (vm_transcript l path offset).map_err (\e -> Io e)
 
   hooks : &Self -> Launch -> usize -> Effect (Option (Vec String, usize)) VpilotError HNil
-  hooks _it l offset = suspend $ move \-> lifted $ (vm_hooks l offset).map_err (\e -> Io e)
+  hooks _it l offset = suspend $ move \-> from_result $ (vm_hooks l offset).map_err (\e -> Io e)
 
   release : &Self -> Launch -> Effect () Never HNil
   release _it l = released_settings l
@@ -506,7 +505,7 @@ instance Backend Vm
   shared : &Self -> Launch -> String -> Effect String VpilotError HNil
   shared it l dir =
     git = it.git.clone ()
-    suspend $ move \-> lifted $ (shared_vm (&git) (&l) (&dir)).map_err (\e -> Usage e)
+    suspend $ move \-> from_result $ (shared_vm (&git) (&l) (&dir)).map_err (\e -> Usage e)
 
 @cfg test
 sample : String -> Launch

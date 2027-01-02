@@ -24,14 +24,13 @@
 import std::sync::{Arc, Mutex}
 import std::time::Duration
 
-import id_effect::{Concurrency, Effect, HNil, Never, all, effect, fail, succeed, suspend}
+import id_effect::{Concurrency, Effect, HNil, Never, all, effect, fail, from_result, succeed, suspend}
 
 import serde_json::{Value, json}
 
 import crate::api::{Request, Start, Trial}
 import crate::common::VpilotError
 import crate::common::VpilotError::{Io, Usage}
-import crate::common::lifted
 import crate::daemon::ClockTool
 
 -- A run as asked for.
@@ -402,7 +401,7 @@ pub data SocketPilots
 
 -- The one answer to a request; a refusal is its failure.
 pub answer_of : String -> Request -> Effect Value VpilotError HNil
-answer_of socket r = (crate::server::requested socket r).flat_map (\vs -> lifted (first_answer (&vs)))
+answer_of socket r = (crate::server::requested socket r).flat_map (\vs -> from_result (first_answer (&vs)))
 
 first_answer : &[Value] -> Result Value VpilotError
 first_answer vs =
@@ -525,14 +524,14 @@ dropped_now git repo dir branch =
 
 head_of (it HostWorkspace) dir =
   git = it.git.clone ()
-  suspend $ move \-> lifted $ ((output_of (&git) (&["-C", dir.as_str (), "rev-parse", "HEAD"])).map (\s -> s.trim ().to_string ())).map_err (\e -> Usage "{dir} is not a git repository with a commit: {e}")
+  suspend $ move \-> from_result $ ((output_of (&git) (&["-C", dir.as_str (), "rev-parse", "HEAD"])).map (\s -> s.trim ().to_string ())).map_err (\e -> Usage "{dir} is not a git repository with a commit: {e}")
 gated (it HostWorkspace) dir cmd log = suspend $ move \-> succeed (gate_ran (&dir) (&cmd) (&log))
 diffed (it HostWorkspace) dir base =
   git = it.git.clone ()
   suspend $ move \-> succeed (diff_ran (&git) (&dir) (&base))
 kept (it HostWorkspace) run v =
   d = it.dir.clone ()
-  suspend $ move \-> lifted $ (kept_now (&d) (&run) (&v)).map_err (\e -> Io e)
+  suspend $ move \-> from_result $ (kept_now (&d) (&run) (&v)).map_err (\e -> Io e)
 runs (it HostWorkspace) =
   d = it.dir.clone ()
   suspend $ move \-> succeed (runs_now (&d))
