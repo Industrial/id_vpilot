@@ -1,6 +1,6 @@
 [package]
 name = "id_vpilot"
-version = "0.14.0"
+version = "0.14.1"
 edition = "2024"
 authors = ["Industrial"]
 description = "Drive the real interactive Claude Code in a terminal it owns: type for the operator, read hook events and the transcript, serve many sessions over a local socket; written in Voltaic on id_effect"
