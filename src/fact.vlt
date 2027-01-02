@@ -46,6 +46,7 @@ pub data Fact
   | DirsAdded (Vec (String, String))
   | DirRefused String String
   | Labelled String
+  | Provenance String String String
 
 -- SessionStarted: the directory it runs in, the backend, the repository it
 -- was started from (a directory or a URL), the branch and the slot, where known. TurnStarted: the prompt.
@@ -91,6 +92,10 @@ pub data Fact
 --
 -- From a client (`{"op":"label"}`): Labelled: what started the session
 -- (`vpilot run` says `run`).
+-- From a client (`{"op":"provenance"}`): Provenance: where the session came
+-- from (its origin: person, equilibrium, best-of, fork, api, …), what caused
+-- it (a URL or a ref, "" for none) and what it is for (its brief's first
+-- line, "" for none).
 --
 -- From the daemon itself, every few seconds, about no session (`session` is
 -- ""): HostSampled: the host's figures (`sys.*`, src/sysinfo.vlt) that
@@ -142,6 +147,7 @@ kind_of f =
   | f is Fact::DirsAdded _             = "dirs_added"
   | f is Fact::DirRefused _ _          = "dir_refused"
   | f is Fact::Labelled _              = "labelled"
+  | f is Fact::Provenance _ _ _        = "provenance"
 
 fields_of : &Fact -> serde_json::Value
 fields_of f =
@@ -178,6 +184,7 @@ fields_of f =
   | f is Fact::DirsAdded dirs               = serde_json::json!({"dirs": dirs_json(dirs)})
   | f is Fact::DirRefused dir reason        = serde_json::json!({"dir": dir, "reason": reason})
   | f is Fact::Labelled label               = serde_json::json!({"label": label})
+  | f is Fact::Provenance origin cause purpose = serde_json::json!({"origin": origin, "cause": cause, "purpose": purpose})
 
 -- Figures as one JSON object, each a string.
 props_json : &[(String, String)] -> serde_json::Value

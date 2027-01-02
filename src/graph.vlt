@@ -190,6 +190,9 @@ session_predicates = [
   spec "added_dirs" "Session" "str" true,
   spec "dir_refused" "Session" "str" true,
   spec "label" "Session" "str" true,
+  spec "origin" "Session" "str" true,
+  spec "cause" "Session" "str" true,
+  spec "purpose" "Session" "str" true,
   spec "task" "BestOf" "str" true,
   spec "task_ref" "BestOf" "str" true,
   spec "gate" "BestOf" "str" true,
@@ -324,6 +327,7 @@ plan_in known host s =
   | f is Fact::DirsAdded dirs                 = replaced known (&"{me}/added_dirs") (&me) "added_dirs" (text (&dirs_text dirs))
   | f is Fact::DirRefused dir reason          = replaced known (&"{me}/dir_refused") (&me) "dir_refused" (text (&"{s.at_ms}\t{dir}\t{reason}"))
   | f is Fact::Labelled label                 = replaced known (&"{me}/label") (&me) "label" (text label)
+  | f is Fact::Provenance origin cause purpose = provenance known (&me) origin cause purpose
   | f is Fact::ModelSet model effort          = [replaced known (&"{me}/model") (&me) "model" (text model), replaced known (&"{me}/effort") (&me) "effort" (text effort)].concat ()
   | _                                        = Vec::new ()
 
@@ -775,6 +779,13 @@ replaced known st subject pred o = [closed known st, [named st subject pred o].t
 -- directory, a tab, the path the session has it at.
 pub dirs_text : &[(String, String)] -> String
 dirs_text dirs = ((dirs.iter ().map (\d -> "{d.0}\t{d.1}")).collect () : Vec String).join "\n"
+
+-- Where a session came from (Provenance): its origin, cause and purpose, each
+-- one open value on the Session; an empty cause or purpose says nothing.
+provenance : &BTreeSet String -> &str -> &str -> &str -> &str -> Vec Op
+provenance known me origin cause purpose =
+  said = [("origin", origin), ("cause", cause), ("purpose", purpose)].to_vec ()
+  ((((said.into_iter ()).filter (\p -> !p.1.is_empty ())).flat_map (\p -> replaced known (&"{me}/{p.0}") me p.0 (text p.1))).collect ())
 
 -- A start-up dialog answered (#49): `NAME: HOW by BY` on the Session, once
 -- per dialog (a dialog answered again, as MCP's after the imports one is, says nothing new).
@@ -1402,3 +1413,14 @@ test "a session's label: one open value on the Session, a new one replacing it"
   assert_eq! \-> plans[1] \-> [named "s:v1/label" "s:v1" "label" (text "run")].to_vec ()
   assert_eq! \-> plans[2] \-> [Op::End ("s:v1/label".to_string ()), Op::Forget ("s:v1/label".to_string ()), named "s:v1/label" "s:v1" "label" (text "again")].to_vec ()
   assert! \-> (predicates ()).iter ().any (\p -> p.name == "label" && p.domain == "Session" && p.range == "str" && p.one)
+
+test "a session's provenance: its origin, cause and purpose on the Session, an empty one left unsaid"
+  facts = [
+    at 1 (Fact::SessionStarted ("/w".to_string ()) ("host".to_string ()) None None None),
+    at 2 (Fact::Provenance ("equilibrium".to_string ()) ("https://github.com/o/r/pull/7".to_string ()) ("Bump id_effect to 0.15".to_string ())),
+    at 3 (Fact::Provenance ("person".to_string ()) (String::new ()) (String::new ())),
+  ].to_vec ()
+  (plans, _) = replay facts
+  assert_eq! \-> plans[1] \-> [named "s:v1/origin" "s:v1" "origin" (text "equilibrium"), named "s:v1/cause" "s:v1" "cause" (text "https://github.com/o/r/pull/7"), named "s:v1/purpose" "s:v1" "purpose" (text "Bump id_effect to 0.15")].to_vec ()
+  assert_eq! \-> plans[2] \-> [Op::End ("s:v1/origin".to_string ()), Op::Forget ("s:v1/origin".to_string ()), named "s:v1/origin" "s:v1" "origin" (text "person")].to_vec ()
+  assert! \-> ["origin", "cause", "purpose"].iter ().all (\n -> (predicates ()).iter ().any (\p -> p.name == *n && p.domain == "Session" && p.range == "str" && p.one))

@@ -417,6 +417,9 @@ test "a run whose brief is empty, or whose daemon is not there, fails before any
     timeout = None,
     settle = 1,
     cap = Default::default (),
+    origin = "api".to_string (),
+    cause = String::new (),
+    purpose = String::new (),
   }
   e = id_effect::testing::expect_exit_failure $ id_effect::testing::run_test (run_program ("/nonexistent/api.sock".to_string ()) (plan.clone ()) (code.clone ()))
   assert_eq! \-> e.to_string () \-> "run: the brief is empty"

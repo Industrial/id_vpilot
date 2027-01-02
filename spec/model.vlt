@@ -104,6 +104,9 @@ model = model_of $ [
     cli "cli.flag.brief" (&[]),
     cli "cli.flag.brief-file" (&[]),
     cli "cli.flag.settle" (&[]),
+    cli "cli.flag.origin" (&[]),
+    cli "cli.flag.cause" (&[]),
+    cli "cli.flag.purpose" (&[]),
     cli "cli.flag.memory-max" (&[]),
     cli "cli.flag.nice" (&[]),
     cli "cli.flag.unset-env" (&[]),
@@ -133,6 +136,7 @@ model = model_of $ [
     api "api.input" (&[]),
     api "api.tried" (&[]),
     api "api.label" (&[]),
+    api "api.provenance" (&[]),
     -- Claude Code's hook events.
     hook "hook.SessionStart",
     hook "hook.UserPromptSubmit",
@@ -177,6 +181,7 @@ model = model_of $ [
     fact "graph.tried",
     fact "graph.picked",
     fact "graph.labelled",
+    fact "graph.provenance",
     fact "graph.host_sampled",
     -- The screens the parser recognises.
     screen "screen.trust" (&["starting"]),

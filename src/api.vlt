@@ -28,6 +28,9 @@
 --     It is the session's once Claude Code says so: `added_dirs` in list)
 --   {"op":"label","id":I,"label":L}
 --     (what started the session, said in the graph: `vpilot run` says `run`)
+--   {"op":"provenance","id":I,"origin":O,"cause":C?,"purpose":P?}
+--     (where it came from, said in the graph: origin person, equilibrium,
+--     best-of, fork, api, …; cause a URL or ref; purpose its brief's first line)
 --   A prompt sent while a turn runs is queued: held, and sent when the input
 --   box is back ({"queued":N}; the graph shows it as a Pending).
 --
@@ -64,6 +67,17 @@ pub data Request
   | Tried Trial
   | AddDir String String
   | Label String String
+  | Provenance Whence
+
+-- Where a session came from (`{"op":"provenance"}`), for the graph: its
+-- origin (person, equilibrium, best-of, fork, api, …), what caused it (a URL
+-- or a ref, "" for none) and what it is for ("" for none).
+@derive Debug Clone PartialEq Eq
+pub data Whence
+  pub id      String
+  pub origin  String
+  pub cause   String
+  pub purpose String
 
 -- A best-of run's verdict on one of its candidates (`vpilot best-of`), for
 -- the graph: the session, the run, its task and gate command, whether the
@@ -120,6 +134,7 @@ request_of v =
   | op == "tried"  = Ok $ Request::Tried ((trial_of v)?)
   | op == "add-dir" = Ok $ Request::AddDir ((field v "id")?) ((field v "path")?)
   | op == "label"  = Ok $ Request::Label ((field v "id")?) ((field v "label")?)
+  | op == "provenance" = Ok $ Request::Provenance ((whence_of v)?)
   | _              = Err "unknown op \"{op}\""
 
 pub trial_of : &Value -> Result Trial String
@@ -131,6 +146,14 @@ trial_of v = Ok Trial {
   passed = flag v "passed",
   diff = ((v.get "diff").and_then (\x -> x.as_u64 ())).unwrap_or 0,
   picked = flag v "picked",
+}
+
+pub whence_of : &Value -> Result Whence String
+whence_of v = Ok Whence {
+  id = (field v "id")?,
+  origin = (field v "origin")?,
+  cause = (field v "cause").unwrap_or_default (),
+  purpose = (field v "purpose").unwrap_or_default (),
 }
 
 -- The backend a start names, else `vm` when it gives a slot, else `host`.
@@ -218,6 +241,7 @@ request_json r =
   | r is Request::Tried t       = json!({"op": "tried", "id": t.id, "run": t.run, "task": t.task, "gate": t.gate, "passed": t.passed, "diff": t.diff, "picked": t.picked})
   | r is Request::AddDir id p   = json!({"op": "add-dir", "id": id, "path": p})
   | r is Request::Label id l    = json!({"op": "label", "id": id, "label": l})
+  | r is Request::Provenance p  = json!({"op": "provenance", "id": p.id, "origin": p.origin, "cause": p.cause, "purpose": p.purpose})
 
 -- A session's id as this daemon knows it: `ID`, or `HOST/ID` with this host's
 -- name (the id the graph and a remote `ls` give: unique across hosts).
@@ -242,6 +266,10 @@ localized host r =
   | r is Request::Turns id        = Ok $ Request::Turns ((local_id host (&id))?)
   | r is Request::AddDir id p     = Ok $ Request::AddDir ((local_id host (&id))?) p
   | r is Request::Label id l      = Ok $ Request::Label ((local_id host (&id))?) l
+  | r is Request::Provenance p    = Ok $ Request::Provenance Whence {
+    id = (local_id host (&p.id))?,
+    ...p
+  }
   | r is Request::Tried t         = Ok $ Request::Tried Trial {
     id = (local_id host (&t.id))?,
     ...t
@@ -537,3 +565,17 @@ test "a start's cap goes over the wire and back; a vm session refuses one"
   assert_eq! \-> parse_request (&line) \-> Ok capped
   assert! \-> ((parse_request (&json!({"op": "start", "slot": 2, "branch": "b", "memory_max": "8G"}).to_string ())).expect_err "a vm cap").contains "host sessions"
   assert! \-> ((parse_request (&json!({"op": "start", "dir": "/w", "nice": 99}).to_string ())).expect_err "a bad nice").contains "0 to 19"
+
+test "provenance names a session, its origin, and maybe its cause and purpose; it acts, and its id is made local"
+  r = (request_in "drakkar" (&json!({"op": "provenance", "id": "drakkar/v1", "origin": "equilibrium", "cause": "https://github.com/o/r/pull/7"}).to_string ())).expect "provenance is a request"
+  want = Request::Provenance Whence {
+    id = "v1".to_string (),
+    origin = "equilibrium".to_string (),
+    cause = "https://github.com/o/r/pull/7".to_string (),
+    purpose = String::new (),
+  }
+  assert_eq! \-> r \-> want.clone ()
+  assert_eq! \-> parse_request (&((request_json (&want)).to_string ())) \-> Ok (want.clone ())
+  assert! \-> !reads (&r)
+  assert_eq! \-> parse_request (&json!({"op": "provenance", "id": "v1"}).to_string ()) \-> Err ("\"origin\" is required and must be a string".to_string ())
+  assert! \-> (request_in "drakkar" (&json!({"op": "provenance", "id": "muninn/v1", "origin": "person"}).to_string ())).is_err ()

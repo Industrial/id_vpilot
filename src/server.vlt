@@ -18,7 +18,7 @@ import serde_json::Value
 import crate::api::{Request, attached, error_line, request_in}
 import crate::common::VpilotError
 import crate::common::VpilotError::{Closed, Io, Usage}
-import crate::daemon::{Daemon, add_dir, answer, branch, ingest, interrupt, keys, labelled, list, screen_of, send, start, stop, tried, turns, unwatch, watch}
+import crate::daemon::{Daemon, add_dir, answer, branch, ingest, interrupt, keys, labelled, list, provenanced, screen_of, send, start, stop, tried, turns, unwatch, watch}
 
 -- A connection's two halves.
 @derive Clone
@@ -119,6 +119,7 @@ replied d r =
   | r is Request::Tried t       = tried d t
   | r is Request::AddDir id p   = add_dir d id p
   | r is Request::Label id l    = labelled d id l
+  | r is Request::Provenance w  = provenanced d w
   | _                          = fail $ Usage $ "watch is a stream".to_string ()
 
 -- watch: the history, then the live events, until the session ends or the
