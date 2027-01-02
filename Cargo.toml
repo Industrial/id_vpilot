@@ -79,7 +79,7 @@ id_effect_cli = { git = "https://github.com/Industrial/id_effect", rev = "7b38d9
 [dev-dependencies.id_vbdd]
 git = "https://github.com/Industrial/id_vbdd"
 # 0.4.3: the unit layer (id_vbdd::unit), id_effect 0.15.0.
-tag = "v0.4.3"
+tag = "v0.4.4"
 
 # The scenario runner, `cargo test --test vbdd [-- vbdd ARGS]` (spec/suite.vlt): its own main.
 [[test]]
@@ -100,8 +100,8 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("graph"))'
 # crates ship their generated Rust, so no voltaic binary or bootstrap is needed.
 # Pinned exactly (0.2.0 had silent miscompiles). Bump deliberately and re-run the tests.
 [build-dependencies]
-voltaic-driver = "=3.1.0"
-voltaic-diag = "=3.1.0"
+voltaic-driver = "=3.2.0"
+voltaic-diag = "=3.2.0"
 
 [lib]
 name = "id_vpilot"
