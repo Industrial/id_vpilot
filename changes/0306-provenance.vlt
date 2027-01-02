@@ -1,0 +1,17 @@
+-- A session's provenance: where it came from (its origin: person,
+-- equilibrium, best-of, fork, api, …), what caused it (a URL or a ref) and
+-- what it is for (its brief's first line), said in the graph as the
+-- Session's `origin`, `cause` and `purpose` (`graph sessions` prints them).
+--
+-- A client says it with the API's `{"op":"provenance","id":I,"origin":O,
+-- "cause":C?,"purpose":P?}` (the Provenance fact). `vpilot run` says it of
+-- every session it starts: `--origin O` (api by default), `--cause C` ("" by
+-- default) and `--purpose P` (by default the brief's first line that says
+-- anything; at most 200 characters). equilibrium passes `--origin equilibrium
+-- --cause <PR URL> --purpose <its brief's first line>`,
+-- so vatlas's Timeline can group a run's attempts under what caused them.
+
+import id_vbdd::change::{Change, adds, implemented}
+
+pub change : Change
+change = adds (implemented "0306-provenance" "a session's provenance in the graph: origin, cause and purpose; vpilot run --origin --cause --purpose" "vatlas could not tell why a session existed: an equilibrium attempt and a person's session looked the same, and attempts at one PR were not tied together") (&["run/run/done", "run/run/timed-out"])

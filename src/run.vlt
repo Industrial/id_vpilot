@@ -3,9 +3,11 @@
 -- the daemon's like any other, so vatlas shows it while it works and after.
 --
 --   run DIR (--brief-file F | --brief TEXT) [--timeout SECS] [--settle SECS]
---       [--branch B] [--backend host] [-- CLAUDE_ARGS...]
+--       [--branch B] [--backend host] [--origin O] [--cause C] [--purpose P] [-- CLAUDE_ARGS...]
 --
--- A session in DIR (`start`, on the host), labelled `run` in the graph, the
+-- A session in DIR (`start`, on the host), labelled `run` in the graph with
+-- where it came from (provenance: --origin, api by default; --cause; the
+-- brief's first line as its purpose), the
 -- brief typed as its first prompt once its input box is there, and waited
 -- for: its turn, and every turn it starts by itself within SETTLE seconds of
 -- going idle (a background task's result), until it waits for someone to
@@ -52,6 +54,13 @@ pub data Plan
   pub settle  u64
   -- The session's cap (`--memory-max`, `--nice`, `--unset-env`).
   pub cap     crate::launch::Cap
+  -- Where the session came from (`--origin`, api by default) and what caused
+  -- it (`--cause`, a URL or ref; "" for none), said in the graph with its
+  -- purpose, the brief's first line.
+  pub origin  String
+  pub cause   String
+  -- What it is for (`--purpose`); "" for the brief's first line.
+  pub purpose String
 
 -- How long a session that went idle is watched for a turn it starts by
 -- itself, in seconds, by default.
@@ -220,7 +229,7 @@ absolute dir = (((std::path::absolute dir).map (\p -> p.to_string_lossy ().to_st
 -- The daemon's sessions, as `run` drives them.
 pub class Runs
   begun : &Self -> Start -> Effect String VpilotError HNil
-  labelled : &Self -> String -> Effect () Never HNil
+  labelled : &Self -> crate::api::Whence -> Effect () Never HNil
   ready : &Self -> String -> Effect String VpilotError HNil
   typed : &Self -> String -> String -> Effect () VpilotError HNil
   ended : &Self -> String -> u32 -> Effect Turn VpilotError HNil
@@ -230,7 +239,7 @@ pub class Runs
   halted : &Self -> String -> Effect () Never HNil
 
 -- begun: a session for the start; its id. labelled: the graph told it is a
---   run's. ready: until it waits for a prompt (idle; stopped when it ended
+--   run's, and where it came from. ready: until it waits for a prompt (idle; stopped when it ended
 --   first). typed: a prompt. ended: until turn N is over. woke: until turn
 --   N+1 starts (true), or the session ends (false). refusing: for as long as
 --   the session lives, every permission prompt answered no (NO_REASON); it
@@ -282,7 +291,7 @@ woken r id settle n done w =
 -- Ready, the brief typed, the turns waited for.
 worked : RunsTool -> Plan -> String -> String -> Effect Report VpilotError HNil
 worked r plan text id = effect!
-  ~r.0.labelled(id.clone());
+  ~r.0.labelled(whence(&plan, &text, &id));
   let readied = r.0.ready(id.clone()).timeout(Duration::from_secs(READY_SECS));
   let at_box = ~readied;
   let mut report = Report { id: id.clone(), outcome: Outcome::Failed(unready(&at_box)), text: String::new() };
@@ -291,6 +300,24 @@ worked r plan text id = effect!
       report = ~settled(r.clone(), id.clone(), plan.settle, 1);
   }
   report
+
+-- Where a run's session came from: its plan's origin and cause, and its
+-- brief's first line that says anything (at most 200 characters),
+-- or the plan's own purpose (a brief that only points at a file says nothing).
+pub whence : &Plan -> &str -> &str -> crate::api::Whence
+whence plan text id = crate::api::Whence {
+  id = id.to_string (),
+  origin = plan.origin.clone (),
+  cause = plan.cause.clone (),
+  purpose =
+    | plan.purpose.is_empty () = first_line text
+    | _                        = first_line (&plan.purpose),
+}
+
+first_line : &str -> String
+first_line text =
+  line = ((((text.lines ()).map (\l -> l.trim ())).find (\l -> !l.is_empty ())).unwrap_or "")
+  ((line.chars ()).take 200).collect ()
 
 -- Why a session never took its brief.
 unready : &Option String -> String
@@ -387,7 +414,10 @@ said_in listed id =
   | _                = last_said (&((std::fs::read_to_string (&path)).unwrap_or_default ()))
 
 begun (it SocketRuns) start = (answer_of (it.socket.clone ()) (Request::Begin start)).map (\v -> (v["id"].as_str ().unwrap_or ("")).to_string ())
-labelled (it SocketRuns) id = ((answer_of (it.socket.clone ()) (Request::Label id (LABEL.to_string ()))).map (\_ -> ())).catch (\_ -> succeed (()))
+labelled (it SocketRuns) w =
+  socket = it.socket.clone ()
+  label = (answer_of (it.socket.clone ()) (Request::Label (w.id.clone ()) (LABEL.to_string ()))).catch (\_ -> succeed (Value::Null))
+  (label.flat_map (move \_ -> (answer_of socket (Request::Provenance w)).catch (\_ -> succeed (Value::Null)))).map (\_ -> ())
 ready (it SocketRuns) id = ready_on (it.socket.clone ()) id
 typed (it SocketRuns) id text = (answer_of (it.socket.clone ()) (Request::Send id text)).map (\_ -> ())
 ended (it SocketRuns) id n = ended_on (it.socket.clone ()) id n
@@ -436,8 +466,8 @@ begun (it FakeRuns) start =
   noted (&it.calls) "begin {start.dir} {start.backend} {start.args.join " "}"
   | it.refuse = fail $ Usage "{start.dir} is not a directory"
   | _         = succeed ("v1".to_string ())
-labelled (it FakeRuns) id =
-  noted (&it.calls) "label {id}"
+labelled (it FakeRuns) w =
+  noted (&it.calls) "label {w.id} {w.origin} [{w.cause}] {w.purpose}"
   succeed (())
 ready (it FakeRuns) _id = succeed ((it.unready.clone ()).unwrap_or ("idle".to_string ()))
 typed (it FakeRuns) id text =
@@ -470,6 +500,9 @@ turn outcome text = Turn {
 plan_of : Option u64 -> Plan
 plan_of timeout = Plan {
   cap = Default::default (),
+  origin = "api".to_string (),
+  cause = String::new (),
+  purpose = String::new (),
   dir = "/w".to_string (),
   brief = Brief::Text ("fix it".to_string ()),
   branch = None,
@@ -497,7 +530,7 @@ test "a run: started on the host, labelled, the brief typed, its turn waited for
   all = calls_of (&calls)
   assert! \-> all.contains (&"refusing v1".to_string ())
   got = ((all.into_iter ()).filter (\c -> !c.starts_with "refusing")).collect () : Vec String
-  assert_eq! \-> got \-> (["begin /w host --permission-mode dontAsk", "label v1", "send v1 fix it", "ended v1 1", "stop v1"].map (\s -> s.to_string ())).to_vec ()
+  assert_eq! \-> got \-> (["begin /w host --permission-mode dontAsk", "label v1 api [] fix it", "send v1 fix it", "ended v1 1", "stop v1"].map (\s -> s.to_string ())).to_vec ()
 
 test "turns the session starts by itself are waited for: the last one's message is the run's"
   f = FakeRuns {
@@ -630,3 +663,17 @@ test "exit codes and what stderr says"
   assert_eq! \-> complaint "v1" (&Outcome::TimedOut) \-> Some ("vpilot run: v1 ran out of time and was stopped".to_string ())
   assert_eq! \-> complaint "v1" (&Outcome::Terminated) \-> Some ("vpilot run: v1 stopped: terminated (SIGTERM)".to_string ())
   assert_eq! \-> complaint "v1" (&Outcome::Failed ("boom".to_string ())) \-> Some ("vpilot run: v1: boom".to_string ())
+
+test "a run says where its session came from: its origin and cause, and its brief's first line that says anything"
+  plan = Plan {
+    origin = "equilibrium".to_string (),
+    cause = "https://github.com/o/r/pull/7".to_string (),
+    ...plan_of None
+  }
+  w = whence (&plan) "\n  Bump id_effect to 0.15  \nThen run the gate." "v1"
+  assert_eq! \-> (w.id.clone (), w.origin.clone (), w.cause.clone (), w.purpose.clone ()) \-> ("v1".to_string (), "equilibrium".to_string (), "https://github.com/o/r/pull/7".to_string (), "Bump id_effect to 0.15".to_string ())
+  long = "x".repeat 300
+  assert_eq! \-> ((whence (&plan) (&long) "v1").purpose.chars ()).count () \-> 200
+  assert_eq! \-> (whence (&plan) "  \n" "v1").purpose \-> ""
+  told = Plan { purpose = "Port to id_effect 0.15".to_string (), ...plan }
+  assert_eq! \-> (whence (&told) "Your task is in the file /w.brief.md." "v1").purpose \-> "Port to id_effect 0.15"

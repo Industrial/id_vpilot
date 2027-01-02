@@ -1322,6 +1322,18 @@ labelled d id label =
     l2 = label.clone ()
     ((record d id (Fact::Labelled label)).map (move \_ -> ok_with (json!({"id": id2, "label": l2})))).widen ()
 
+-- provenance: where a session came from, said in the graph (Provenance):
+-- `vpilot run --origin --cause` says it. The session must be one of this
+-- daemon's, and still running; the origin is a word.
+pub provenanced : Daemon -> crate::api::Whence -> Effect Value VpilotError HNil
+provenanced d w =
+  | cell_of (&d) (&w.id) is Err e   = fail e
+  | w.origin.trim ().is_empty ()    = fail $ Usage $ "an origin needs a word".to_string ()
+  | _ =
+    id2 = w.id.clone ()
+    o2 = w.origin.clone ()
+    ((record d (w.id.clone ()) (Fact::Provenance w.origin w.cause w.purpose)).map (move \_ -> ok_with (json!({"id": id2, "origin": o2})))).widen ()
+
 -- Every session stopped, for the daemon's own release.
 -- Lazy: nothing happens until the effect runs.
 pub stop_all : Daemon -> Effect () Never HNil
@@ -2699,6 +2711,21 @@ test "a label is said of a running session (Labelled, with the start's own inlin
   assert_eq! \-> e.to_string () \-> "a label needs a word"
   e2 = id_effect::testing::expect_exit_failure $ id_effect::testing::run_test (labelled (d.clone ()) ("v9".to_string ()) ("run".to_string ()))
   assert_eq! \-> e2.to_string () \-> "no session v9"
+  -- Its provenance, too: an origin is a word, the session one of this daemon's.
+  w = crate::api::Whence {
+    id = id.clone (),
+    origin = "equilibrium".to_string (),
+    cause = "https://github.com/o/r/pull/7".to_string (),
+    purpose = "Bump id_effect".to_string (),
+  }
+  told = id_effect::testing::run_test (provenanced (d.clone ()) (w.clone ()))
+  assert! \-> matches!(told, id_effect::Exit::Success(ref v) if v["origin"] == "equilibrium")
+  came = (recorded_of (&rec)).into_iter ().find (\s -> kind_of (&s.fact) == "provenance")
+  assert_eq! \-> came.map (\s -> s.fact) \-> Some (Fact::Provenance ("equilibrium".to_string ()) ("https://github.com/o/r/pull/7".to_string ()) ("Bump id_effect".to_string ()))
+  e3 = id_effect::testing::expect_exit_failure $ id_effect::testing::run_test (provenanced (d.clone ()) (crate::api::Whence { origin = " ".to_string (), ...w.clone () }))
+  assert_eq! \-> e3.to_string () \-> "an origin needs a word"
+  e4 = id_effect::testing::expect_exit_failure $ id_effect::testing::run_test (provenanced (d.clone ()) (crate::api::Whence { id = "v9".to_string (), ...w }))
+  assert_eq! \-> e4.to_string () \-> "no session v9"
   bad = Start { args = ["--settings".to_string (), "/no/such/settings.json".to_string ()].to_vec (), ...req }
   refused = id_effect::testing::expect_exit_failure $ id_effect::testing::run_test (start (d.clone ()) bad)
   assert! \-> (refused.to_string ()).starts_with "--settings /no/such/settings.json: "
