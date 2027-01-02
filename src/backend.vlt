@@ -23,11 +23,10 @@ import std::io::{Read, Seek, SeekFrom}
 import std::os::unix::fs::PermissionsExt
 import std::sync::{Arc, Mutex}
 
-import id_effect::{Effect, HNil, Never, Queue, fail, succeed, suspend}
+import id_effect::{Effect, HNil, Never, Queue, fail, from_result, succeed, suspend}
 
 import crate::common::VpilotError
 import crate::common::VpilotError::{Io, Spawn, Usage}
-import crate::common::lifted
 import crate::event::complete_lines
 import crate::launch::{Launch, claude_argv, clean_env, scoped_argv, settings_for, valid_branch, without_env, worktree_of}
 
@@ -147,17 +146,17 @@ name (it Host) = "host".to_string ()
 
 prepare (it Host) l =
   h = it.clone ()
-  suspend $ move \-> lifted $ (prepared h l).map_err (\e -> Usage e)
+  suspend $ move \-> from_result $ (prepared h l).map_err (\e -> Usage e)
 
 spawn (it Host) l = spawned (it.systemd_run.clone ()) l
 
-transcript (it Host) _l path offset = suspend $ move \-> lifted $ (read_from (&path) offset).map_err (\e -> Io e)
+transcript (it Host) _l path offset = suspend $ move \-> from_result $ (read_from (&path) offset).map_err (\e -> Io e)
 
 hooks (it Host) _l _offset = succeed None
 
 release (it Host) l = released_settings l
 
-shared (it Host) _l dir = suspend $ move \-> lifted $ (host_dir dir).map_err (\e -> Usage e)
+shared (it Host) _l dir = suspend $ move \-> from_result $ (host_dir dir).map_err (\e -> Usage e)
 
 -- A directory of this machine's, for a session on it: itself, by its real
 -- path (links resolved: the path Claude Code answers about).

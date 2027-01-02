@@ -1,6 +1,4 @@
--- What every vpilot module shares: the error type and the Result-to-Effect lift.
-
-import id_effect::{Effect, HNil, fail, succeed}
+-- What every vpilot module shares: the error type.
 
 -- Why a request or a session failed, by what the caller does about it:
 -- `Usage` is the operator's to fix (a bad argument, a missing directory, an
@@ -31,12 +29,6 @@ instance std::fmt::Display VpilotError
 instance std::fmt::Debug VpilotError
   fmt : &Self -> &mut std::fmt::Formatter<'_> -> std::fmt::Result
   fmt it f = write! \-> f \-> "{message it}"
-
--- An effect for a computed result: the planned failure stays typed.
-pub lifted : given <A: Send + 'static> Result A VpilotError -> Effect A VpilotError HNil
-lifted r =
-  | r is Ok a  = succeed a
-  | r is Err e = fail e
 
 -- One line written and flushed: Ok true, or Ok false when the reader has
 -- gone (EPIPE: `vpilot watch … | head` once head exits), which ends the

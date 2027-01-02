@@ -1597,7 +1597,7 @@ origin_lines d id o =
 
 ended_lines : &Daemon -> &Origin -> Effect (Vec String) VpilotError HNil
 ended_lines d o =
-  | !o.saved.is_empty () = crate::common::lifted ((((crate::backend::read_from (&o.saved) 0)).map (\got -> got.0)).map_err (\e -> Io e))
+  | !o.saved.is_empty () = id_effect::from_result ((((crate::backend::read_from (&o.saved) 0)).map (\got -> got.0)).map_err (\e -> Io e))
   | _ = backend_lines d o
 
 backend_lines : &Daemon -> &Origin -> Effect (Vec String) VpilotError HNil

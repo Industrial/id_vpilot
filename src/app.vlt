@@ -255,7 +255,7 @@ run_program socket plan code =
     outcome = crate::run::Outcome::Terminated,
     text = String::new (),
   })
-  briefed = crate::common::lifted (crate::run::brief_text (&plan.brief))
+  briefed = id_effect::from_result (crate::run::brief_text (&plan.brief))
   (briefed.flat_map (move \text -> (crate::run::run r plan2 text).race_first stopped)).flat_map (move \rep -> run_reported code rep)
 
 -- A run's end, said: the message on stdout, the complaint on stderr, the code kept.
@@ -282,7 +282,7 @@ pub const UNSET : u8 = 255
 pub run_code : String -> crate::run::Plan -> std::process::ExitCode
 run_code socket plan =
   code = Arc::new (std::sync::atomic::AtomicU8::new UNSET)
-  ran = id_effect_cli::run_main (supervised $ run_program socket plan (code.clone ())) HNil (id_effect_cli::RunMainConfig::default ())
+  ran = id_effect_cli::run_main (id_effect_cli::on_executor $ run_program socket plan (code.clone ())) HNil (id_effect_cli::RunMainConfig::default ())
   exit_of ran (code.load std::sync::atomic::Ordering::SeqCst)
 
 -- run_main's code, or the run's when it set one.
@@ -308,17 +308,11 @@ program parsed =
   | parsed is Ok (Command::BestOfClean records) = best_of_clean records
   | parsed is Ok (Command::Run socket plan)   = run_program socket plan (Arc::new (std::sync::atomic::AtomicU8::new UNSET))
 
--- On a fiber of the runtime's executor: `run_main` polls its root outside
+-- The process. The program runs on_executor: `run_main` polls its root outside
 -- the executor's context, and the sockets need the reactor. Ctrl-C (and
 -- systemd's stop, which sends SIGINT) interrupts the program: the daemon's
 -- release runs (sessions stopped, sockets removed) and it exits 130, as
 -- id_effect_cli does for every interrupt.
-supervised : Effect () VpilotError HNil -> Effect () VpilotError HNil
-supervised eff = effect!
-  let child = ~eff.fork();
-  ~child.join::<HNil>()
-
--- The process.
 pub main_code : std::process::ExitCode
 main_code =
   args   = ((std::env::args ()).skip 1).collect () : Vec String
@@ -331,7 +325,7 @@ main_code =
     (crate::common::stdout_line (&crate::cli::version_text ())).ok ()
     std::process::ExitCode::SUCCESS
   | parsed is Ok (Command::Run socket plan) = run_code socket plan
-  | _                         = id_effect_cli::run_main (supervised $ program parsed) HNil (id_effect_cli::RunMainConfig::default ())
+  | _                         = id_effect_cli::run_main (id_effect_cli::on_executor $ program parsed) HNil (id_effect_cli::RunMainConfig::default ())
 
 test "ls prints a table"
   v = serde_json::json!({"ok": true, "sessions": [{"id": "v1", "state": "idle", "backend": "host", "dir": "/w"}]})
