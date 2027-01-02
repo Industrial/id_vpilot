@@ -862,7 +862,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1443,11 +1443,27 @@ source = "git+https://github.com/Industrial/id_effect?rev=69ed6993aac902f680fa10
 dependencies = [
  "flume 0.12.0",
  "futures",
- "id_effect_macro",
- "id_effect_proc_macro",
+ "id_effect_macro 0.13.0",
+ "id_effect_proc_macro 0.13.0",
  "jiff",
  "rayon",
  "serde_json",
+ "sysinfo",
+ "tokio",
+]
+
+[[package]]
+name = "id_effect"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "41c45ffdb1b1fe34ab12f599cc098a18c584054cac86e7de4916dd9c01ebd3a9"
+dependencies = [
+ "flume 0.12.0",
+ "futures",
+ "id_effect_macro 0.15.0",
+ "id_effect_proc_macro 0.15.0",
+ "jiff",
+ "rayon",
  "sysinfo",
  "tokio",
 ]
@@ -1458,7 +1474,7 @@ version = "0.13.0"
 source = "git+https://github.com/Industrial/id_effect?rev=69ed6993aac902f680fa10801408478bf3c19f82#69ed6993aac902f680fa10801408478bf3c19f82"
 dependencies = [
  "axum",
- "id_effect",
+ "id_effect 0.13.0",
  "id_effect_axum",
  "serde",
  "serde_json",
@@ -1481,7 +1497,7 @@ dependencies = [
  "httpdate",
  "hyper",
  "hyper-util",
- "id_effect",
+ "id_effect 0.13.0",
  "id_effect_config",
  "id_effect_platform",
  "id_effect_resilience",
@@ -1501,11 +1517,12 @@ dependencies = [
 
 [[package]]
 name = "id_effect_cli"
-version = "0.13.0"
-source = "git+https://github.com/Industrial/id_effect?rev=69ed6993aac902f680fa10801408478bf3c19f82#69ed6993aac902f680fa10801408478bf3c19f82"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "13572e89d91e46567c1c76aa5b6727cf10f846f576ac39f0ef42153e61b654a4"
 dependencies = [
  "clap",
- "id_effect",
+ "id_effect 0.15.0",
  "tokio",
 ]
 
@@ -1515,7 +1532,7 @@ version = "0.13.0"
 source = "git+https://github.com/Industrial/id_effect?rev=69ed6993aac902f680fa10801408478bf3c19f82#69ed6993aac902f680fa10801408478bf3c19f82"
 dependencies = [
  "figment",
- "id_effect",
+ "id_effect 0.13.0",
  "pear",
  "serde",
  "subtle",
@@ -1528,7 +1545,7 @@ name = "id_effect_events"
 version = "0.13.0"
 source = "git+https://github.com/Industrial/id_effect?rev=69ed6993aac902f680fa10801408478bf3c19f82#69ed6993aac902f680fa10801408478bf3c19f82"
 dependencies = [
- "id_effect",
+ "id_effect 0.13.0",
  "id_effect_sql",
  "serde",
  "serde_json",
@@ -1541,7 +1558,7 @@ name = "id_effect_graph"
 version = "0.13.0"
 source = "git+https://github.com/Industrial/id_effect?rev=69ed6993aac902f680fa10801408478bf3c19f82#69ed6993aac902f680fa10801408478bf3c19f82"
 dependencies = [
- "id_effect",
+ "id_effect 0.13.0",
  "id_effect_authz",
  "id_effect_events",
  "id_effect_rpc",
@@ -1557,6 +1574,12 @@ version = "0.13.0"
 source = "git+https://github.com/Industrial/id_effect?rev=69ed6993aac902f680fa10801408478bf3c19f82#69ed6993aac902f680fa10801408478bf3c19f82"
 
 [[package]]
+name = "id_effect_macro"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7d5b382d2d05e20adc5c069e93f2643fc7074c2d4ec008be1f5645a3831f8564"
+
+[[package]]
 name = "id_effect_node"
 version = "0.13.0"
 source = "git+https://github.com/Industrial/id_effect?rev=69ed6993aac902f680fa10801408478bf3c19f82#69ed6993aac902f680fa10801408478bf3c19f82"
@@ -1566,7 +1589,7 @@ dependencies = [
  "flume 0.11.1",
  "foca",
  "hmac",
- "id_effect",
+ "id_effect 0.13.0",
  "id_effect_platform",
  "id_effect_process",
  "postcard",
@@ -1587,7 +1610,7 @@ source = "git+https://github.com/Industrial/id_effect?rev=69ed6993aac902f680fa10
 dependencies = [
  "bytes",
  "http",
- "id_effect",
+ "id_effect 0.13.0",
  "quinn",
  "quinn-proto",
  "rcgen",
@@ -1615,11 +1638,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "id_effect_proc_macro"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b454a6589fdd5a64e5d22abb5e0302fb3e0c567d51b4c0b5574aeed2f827c361"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "id_effect_process"
 version = "0.13.0"
 source = "git+https://github.com/Industrial/id_effect?rev=69ed6993aac902f680fa10801408478bf3c19f82#69ed6993aac902f680fa10801408478bf3c19f82"
 dependencies = [
- "id_effect",
+ "id_effect 0.13.0",
 ]
 
 [[package]]
@@ -1627,7 +1661,7 @@ name = "id_effect_resilience"
 version = "0.13.0"
 source = "git+https://github.com/Industrial/id_effect?rev=69ed6993aac902f680fa10801408478bf3c19f82#69ed6993aac902f680fa10801408478bf3c19f82"
 dependencies = [
- "id_effect",
+ "id_effect 0.13.0",
 ]
 
 [[package]]
@@ -1640,7 +1674,7 @@ dependencies = [
  "futures-util",
  "http",
  "http-body-util",
- "id_effect",
+ "id_effect 0.13.0",
  "id_effect_axum",
  "id_effect_config",
  "id_effect_node",
@@ -1678,8 +1712,8 @@ name = "id_effect_sql"
 version = "0.13.0"
 source = "git+https://github.com/Industrial/id_effect?rev=69ed6993aac902f680fa10801408478bf3c19f82#69ed6993aac902f680fa10801408478bf3c19f82"
 dependencies = [
- "id_effect",
- "id_effect_proc_macro",
+ "id_effect 0.13.0",
+ "id_effect_proc_macro 0.13.0",
  "jiff",
  "rust_decimal",
  "serde",
@@ -1692,16 +1726,16 @@ name = "id_effect_tokio"
 version = "0.13.0"
 source = "git+https://github.com/Industrial/id_effect?rev=69ed6993aac902f680fa10801408478bf3c19f82#69ed6993aac902f680fa10801408478bf3c19f82"
 dependencies = [
- "id_effect",
+ "id_effect 0.13.0",
  "tokio",
 ]
 
 [[package]]
 name = "id_vbdd"
-version = "0.4.2"
-source = "git+https://github.com/Industrial/id_vbdd?tag=v0.4.2#fce43aa855a2db073931188d1481e9e10667f957"
+version = "0.4.3"
+source = "git+https://github.com/Industrial/id_vbdd?tag=v0.4.3#88331d72ebcf3745dea93e8f1c9b14114a5fd058"
 dependencies = [
- "id_effect",
+ "id_effect 0.15.0",
  "id_effect_cli",
  "serde_json",
  "voltaic-diag",
@@ -1713,7 +1747,7 @@ name = "id_vpilot"
 version = "0.14.0"
 dependencies = [
  "axum",
- "id_effect",
+ "id_effect 0.15.0",
  "id_effect_authz",
  "id_effect_axum",
  "id_effect_cli",
@@ -2507,7 +2541,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2790,7 +2824,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2848,7 +2882,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4294,3 +4328,8 @@ name = "zmij"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
+
+[[patch.unused]]
+name = "id_effect_cli"
+version = "0.13.0"
+source = "git+https://github.com/Industrial/id_effect?rev=69ed6993aac902f680fa10801408478bf3c19f82#69ed6993aac902f680fa10801408478bf3c19f82"
